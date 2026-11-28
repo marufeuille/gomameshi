@@ -1,0 +1,429 @@
+// 食品名 ↔ 食品マスタ の照合。Space 版（`server/src/actions.ts`）の
+// 実装をそのまま移したもので、正規化・別名・スコアの規則は一字も
+// 変えていない（検索精度を変えないため）。
+//
+// 器に依存しないよう、受け取る食品は Drizzle の行そのものではなく
+// 「照合に必要な列だけ」の形（`MatchableFood`）にしてある。呼び出し側は
+// 自分の行の型をそのまま渡して、同じ型で受け取れる。
+//
+// 並び順は呼び出し側の関心なので、ここでは触らない（`topFoodMatches`
+// はスコア順に返すだけ）。
+
+/** 照合に使う食品マスタの列。 */
+export interface MatchableFood {
+  id: number;
+  name: string;
+  tableNo: string | null;
+}
+
+/**
+ * The match key for ingredient↔master matching: the food's identity with
+ * all classification noise removed. Composition-table names look like
+ * "にわとり ［若どり・主品目］ むね 皮なし 生" or "だいず ［豆腐・油揚げ類］
+ * 木綿豆腐" — the ＜群＞・（〜類）tokens and the ［分類］brackets say which
+ * shelf the food sits on, not what it is, and they broke naive substring
+ * matching (an ingredient "鶏もも肉" never appears verbatim inside them).
+ * What remains ("にわとりむね皮なし生", "だいず木綿豆腐") is what recipes
+ * actually name.
+ */
+/** Fold katakana to hiragana (recipes and the table mix the two freely). */
+export function foldKana(s: string): string {
+  return s.replace(/[ァ-ヶ]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0x60),
+  );
+}
+
+/**
+ * Bracket contents in table names are classification noise when they say
+ * which shelf/grade the food sits on （［若どり・主品目］, ［豆腐・油揚げ
+ * 類］, ［大型種肉］, ［水稲めし］) — but sometimes the bracket IS the
+ * food （［ひき肉］, ［小麦粉］). Only the classification forms are
+ * dropped; everything else stays as part of the name.
+ */
+function isClassificationBracket(content: string): boolean {
+  return /品目|種肉|種・|水稲めし|陸稲めし/.test(content) || content.endsWith("類");
+}
+
+export function coreMatchKey(s: string): string {
+  return foldKana(
+    s
+      .replace(/＜[^＞]*＞/g, "")
+      .replace(/［([^］]*)］/g, (_m, c: string) =>
+        isClassificationBracket(c) ? "" : c,
+      )
+      .replace(/\[([^\]]*)\]/g, (_m, c: string) =>
+        isClassificationBracket(c) ? "" : c,
+      )
+      .replace(/（[^）]*類）/g, "")
+      .replace(/\([^)]*\)/g, "")
+      .toLowerCase(),
+  )
+    .replace(/[\s　・,、]+/g, "")
+    .replace(/[（）()]/g, "");
+}
+
+/**
+ * Preparation words that make a table entry a different food from the raw
+ * ingredient a recipe names. When the ingredient doesn't mention them, a
+ * candidate carrying them is probably a cooked/processed variant and is
+ * penalized, so 玉ねぎ lands on たまねぎ（生）rather than たまねぎ（ゆで）.
+ */
+const PREP_MARKERS = [
+  "ゆで",
+  "焼き",
+  "蒸し",
+  "揚げ",
+  "油いため",
+  "素揚げ",
+  "水煮",
+  "缶詰",
+  "塩蔵",
+  "干し",
+  "乾燥",
+  "味付け",
+  "加工品",
+  "フライ",
+  "ロースト",
+  "燻製",
+  "水さらし",
+  "電子レンジ調理",
+  "おろし",
+  "粉",
+  "ソース",
+  "ジュース",
+  "ペースト",
+  "ジャム",
+  "ピューレー",
+  "漬",
+  "ケチャップ",
+  "スプレッド",
+  "ケーキ",
+  "ドレッシング",
+  "ドライ",
+  "塩ざけ",
+  "いくら",
+  "すじこ",
+];
+
+/**
+ * State/part words that may follow the head noun in a table name without
+ * changing which food it is: たまねぎ りん茎 生, にわとり もも 皮つき 生.
+ * A prefix match only counts as tier 1 when the remainder is built from
+ * these; when another noun follows （しろさけ イクラ, トマトケチャップ,
+ * バターケーキ) the candidate is a different product and drops to the
+ * plain containment tier.
+ */
+const STATE_SUFFIXES = [
+  "皮下脂肪なし",
+  "淡色辛みそ",
+  "脂身つき",
+  "脂身なし",
+  "赤色辛みそ",
+  "皮つき",
+  "皮なし",
+  "甘みそ",
+  "普通酒",
+  "根茎",
+  "りん茎",
+  "塊茎",
+  "結球葉",
+  "まさば",
+  "軟白",
+  "果実",
+  "全卵",
+  "ゆで",
+  "焼き",
+  "蒸し",
+  "生",
+  "乾",
+  "根",
+  "葉",
+  "茎",
+  "皮",
+];
+
+function isStateRemainder(rest: string): boolean {
+  // Strip one suffix at a time, always scanning from the top of the
+  // list (longest first): "根茎皮なし生" must consume 根茎, then 皮なし,
+  // then 生 — never let the shorter 皮 eat the head of 皮なし.
+  let r = rest;
+  while (r.length > 0) {
+    const w = STATE_SUFFIXES.find((s) => r.startsWith(s));
+    if (!w) return false;
+    r = r.slice(w.length);
+  }
+  return true;
+}
+
+/**
+ * Part words that signal a secondary part of the plant/animal. Only a
+ * soft penalty: 大根 should land on the root, not だいこん葉 — but when
+ * every candidate carries the part （ねぎ 葉）, the penalty is uniform
+ * and changes nothing.
+ */
+const PART_MARKERS = ["葉"];
+
+/**
+ * How recipes write ingredients vs how the composition table names them.
+ * Each entry maps a common written form to the table's form; both the
+ * original and the rewritten query are tried, so an alias can only add
+ * matches, never remove them.
+ */
+const INGREDIENT_ALIASES: Array<[string, string]> = [
+  ["玉ねぎ", "たまねぎ"],
+  ["玉葱", "たまねぎ"],
+  ["人参", "にんじん"],
+  ["生姜", "しょうが"],
+  ["大根", "だいこん"],
+  ["白菜", "はくさい"],
+  ["茄子", "なす"],
+  ["胡瓜", "きゅうり"],
+  ["牛蒡", "ごぼう"],
+  ["蓮根", "れんこん"],
+  ["筍", "たけのこ"],
+  ["椎茸", "しいたけ"],
+  ["鶏", "にわとり"],
+  ["豚", "ぶた"],
+  ["牛", "うし"],
+  ["卵", "鶏卵"],
+  ["醤油", "しょうゆ"],
+  ["醤油", "こいくちしょうゆ"],
+  ["味噌", "みそ"],
+  ["味噌", "米みそ"],
+  ["鮭", "さけ"],
+  ["鮭", "しろさけ"],
+  ["鮭", "しろざけ"],
+  ["ねぎ", "根深ねぎ"],
+  ["酒", "清酒"],
+  ["小麦粉", "薄力粉"],
+  ["砂糖", "上白糖"],
+  ["塩", "食塩"],
+  ["油", "調合油"],
+  ["ごはん", "ご飯"],
+  ["米", "こめ"],
+  ["片栗粉", "じゃがいもでん粉"],
+];
+
+/**
+ * Query variants for matching: alias rewrites first, then the raw query.
+ * A deliberate rewrite （醤油 → しょうゆ, 塩 → 食塩） should outrank the
+ * raw form, whose characters can coincidentally appear inside an
+ * unrelated food （醤油 inside 魚醤油）. The raw form still gets its
+ * chance — an alias can only add matches, never remove them. Each
+ * variant is flagged: a hit through an alias rewrite earns a bonus in
+ * scoring, because the rewrite states what the recipe actually means.
+ */
+export function queryVariants(
+  rawName: string,
+): Array<{ text: string; alias: boolean }> {
+  const base = coreMatchKey(rawName);
+  const pool = new Set<string>();
+  if (base) pool.add(base);
+  for (const [from, to] of INGREDIENT_ALIASES) {
+    for (const v of [...pool]) {
+      if (v.includes(from)) pool.add(v.replaceAll(from, to));
+    }
+  }
+  const rewritten = [...pool].filter((v) => v !== base);
+  const ordered: Array<{ text: string; alias: boolean }> = [
+    ...rewritten.map((text) => ({ text, alias: true })),
+    ...(base ? [{ text: base, alias: false }] : []),
+  ];
+  // Recipe style "鶏もも肉" vs table style "にわとり もも": a trailing
+  // 肉 is packaging, not identity.
+  for (const v of [...ordered]) {
+    if (v.text.length > 2 && v.text.endsWith("肉")) {
+      ordered.push({ text: v.text.slice(0, -1), alias: v.alias });
+    }
+  }
+  const seen = new Set<string>();
+  return ordered.filter((v) => {
+    if (seen.has(v.text)) return false;
+    seen.add(v.text);
+    return true;
+  });
+}
+
+/**
+ * All match cores for a food name: the full core plus each bracketed
+ * alias spelled out in the name — 鮭（しろざけ・生）must be findable as
+ * しろざけ, not only as 鮭しろざけ生.
+ */
+export function foodCores(name: string): string[] {
+  const cores = [coreMatchKey(name)];
+  for (const m of name.matchAll(/[（(]([^）)]+)[）)]/g)) {
+    const alt = coreMatchKey(m[1] ?? "");
+    if (alt.length >= 2 && !cores.includes(alt)) cores.push(alt);
+  }
+  return cores;
+}
+
+/**
+ * Score one master food against an ingredient's query variants; lower is
+ * better, null is no match. Tiers: exact core equality; a prefix hit
+ * whose remainder is only state words （しょうが → しょうが 根茎 皮なし
+ * 生, but not しろさけ イクラ）; plain containment either way. A
+ * cooked/processed variant the recipe didn't ask for （ゆで・缶詰・粉・
+ * ソース…) costs half a tier, so 玉ねぎ lands on たまねぎ（生）rather
+ * than たまねぎ（ゆで）without ever outweighing a tier difference.
+ * Alias hits earn a small bonus — an exact alias hit （油 → 調合油）
+ * must beat a loose substring hit on the raw query （ごま油）.
+ * One-character queries match only on exact equality: 水 must not land
+ * on 水あめ. When cores tie exactly （にわとり もも 皮つき 生 exists for
+ * both 若どり and 親）, the everyday 若どり wins over the specialty 親.
+ */
+function scoreForCore(
+  variants: Array<{ text: string; alias: boolean }>,
+  rawQuery: string,
+  foodName: string,
+  foodCore: string,
+  tableNo: string | null,
+  isPrimaryCore: boolean,
+): number | null {
+  let best: number | null = null;
+  for (const { text: v, alias } of variants) {
+    if (!v || !foodCore) continue;
+    let tier: number | null = null;
+    if (foodCore === v) tier = 0;
+    else if (
+      v.length >= 2 &&
+      foodCore.startsWith(v) &&
+      isStateRemainder(foodCore.slice(v.length))
+    )
+      tier = 1;
+    else if (v.length >= 2 && foodCore.includes(v)) tier = 2;
+    else if (v.length >= 2 && v.includes(foodCore) && foodCore.length >= 2)
+      tier = 3;
+    if (tier == null) continue;
+    // The prep penalty separates raw from cooked forms of the same food
+    // （たまねぎ 生 vs ゆで — both tier 1), so it must stay smaller than
+    // a whole tier: a tier-1 hit with a prep word （うどん ゆで, the
+    // canonical form) still beats a tier-2 hit without one.
+    const prepPenalty = PREP_MARKERS.some((m) => {
+      const fm = foldKana(m);
+      return foodCore.includes(fm) && !foldKana(rawQuery).includes(fm);
+    })
+      ? 500
+      : 0;
+    const partPenalty = PART_MARKERS.some((m) => {
+      const fm = foldKana(m);
+      return foodCore.includes(fm) && !foldKana(rawQuery).includes(fm);
+    })
+      ? 50
+      : 0;
+    // Sweets （菓子類， group 15) are almost never what a recipe means by
+    // a staple name: バター must not land on バタースコッチ and 小麦粉
+    // must not land on 小麦粉あられ. A query that itself names a sweet
+    // is exempt.
+    const sweetsPenalty =
+      tableNo != null &&
+      tableNo.startsWith("15") &&
+      !/ケーキ|クッキー|チョコ|あめ|飴|菓子|せんべい|あられ|ビスケット|プリン|ゼリー|アイス/.test(
+        rawQuery,
+      )
+        ? 1500
+        : 0;
+    const specialtyPenalty = foodName.includes("［親") ? 50 : 0;
+    // A hit through an alias rewrite （塩 → 食塩） states the recipe's
+    // intent; a raw-form hit can be a coincidence inside a longer name
+    // （砂糖 inside 黒砂糖, さけ inside しろさけ めふん's rivals). The
+    // bonus is small — it only breaks near-ties.
+    const aliasBonus = alias ? -30 : 0;
+    // A food whose name literally starts with the ingredient as written
+    // is the canonical entry for it （鮭（しろざけ・生）for 鮭, the user's
+    // own 鶏むね肉（皮なし）for 鶏むね肉）. When that form carries no
+    // preparation word the bonus is large — it must outrank a cooked
+    // table form （しろさけ 焼き）; when it does carry one （うどん ゆで)
+    // the bonus stays small, and products like トマトケチャップ (which
+    // carry a marker) never earn the large form.
+    const rawCore = coreMatchKey(rawQuery);
+    let rawPrefixBonus = 0;
+    if (
+      isPrimaryCore &&
+      rawCore.length >= 2 &&
+      foodCore.startsWith(rawCore)
+    ) {
+      rawPrefixBonus = prepPenalty > 0 ? -50 : -600;
+    }
+    const score =
+      tier * 1000 +
+      prepPenalty +
+      partPenalty +
+      sweetsPenalty +
+      specialtyPenalty +
+      aliasBonus +
+      rawPrefixBonus +
+      foodCore.length;
+    if (best == null || score < best) best = score;
+  }
+  return best;
+}
+
+/** Best score across all of a food's cores (full name + bracket aliases).
+ * Bracket aliases cost a little: （しろざけ・生）must make 鮭 findable,
+ * but （砂糖入り）on きな粉 must not outrank the real 砂糖. */
+function matchScore(
+  variants: Array<{ text: string; alias: boolean }>,
+  rawQuery: string,
+  foodName: string,
+  cores: string[],
+  tableNo: string | null,
+): number | null {
+  let best: number | null = null;
+  for (let i = 0; i < cores.length; i++) {
+    const core = cores[i];
+    if (core == null) continue;
+    const s = scoreForCore(variants, rawQuery, foodName, core, tableNo, i === 0);
+    if (s == null) continue;
+    const total = s + (i === 0 ? 0 : 100);
+    if (best == null || total < best) best = total;
+  }
+  return best;
+}
+
+
+/** The single best master food for a free-text ingredient name, or
+ * undefined when nothing scores. `cores` is foodCores per food, aligned
+ * with `foods`. */
+export function bestFoodMatch<F extends MatchableFood>(
+  name: string,
+  foods: F[],
+  cores: string[][],
+): F | undefined {
+  const variants = queryVariants(name);
+  let best: F | undefined;
+  let bestScore = Infinity;
+  for (let i = 0; i < foods.length; i++) {
+    const food = foods[i];
+    const foodCoreList = cores[i];
+    if (!food || foodCoreList == null) continue;
+    const score = matchScore(variants, name, food.name, foodCoreList, food.tableNo);
+    if (score != null && score < bestScore) {
+      bestScore = score;
+      best = food;
+    }
+  }
+  return best;
+}
+
+/** The best-scoring master foods for a free-text name, best first (at
+ * most `n`). Used to build the candidate pool for AI-assist logging,
+ * where the model — not the score — makes the final pick. */
+export function topFoodMatches<F extends MatchableFood>(
+  name: string,
+  foods: F[],
+  cores: string[][],
+  n: number,
+): F[] {
+  const variants = queryVariants(name);
+  const scored: Array<{ food: F; score: number }> = [];
+  for (let i = 0; i < foods.length; i++) {
+    const food = foods[i];
+    const foodCoreList = cores[i];
+    if (!food || foodCoreList == null) continue;
+    const score = matchScore(variants, name, food.name, foodCoreList, food.tableNo);
+    if (score != null) scored.push({ food, score });
+  }
+  scored.sort((a, b) => a.score - b.score);
+  return scored.slice(0, n).map((s) => s.food);
+}
