@@ -13,8 +13,10 @@
 // Where the code lives （二段構え化, P1）:
 // - 共通コア `packages/core/src` — the Drizzle schema, the nutrient
 //   calculation (マスタ食品 × 量), the read-time aggregation, the
-//   validation rules, and the 食事記録 use cases. No host SDK, so the
-//   ちゃんと版（スマホ）が同じコードを使える。
+//   validation rules, the 食事記録 use cases, the ingredient↔master
+//   matching （`matching/`）, the 似ている食品の提案, and the recipe /
+//   blend calculations. No host SDK, so the ちゃんと版（スマホ）が同じ
+//   コードを使える。
 // - this file — the host boundary: action definitions (request/response
 //   zod for Muse), inference / ctx.agent / web 取得, 画面の更新通知, and
 //   Space 版だけの関心（利用回数のカウンタ、ai_metrics、期限切れ処理）。
@@ -34,29 +36,34 @@ import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
+  bestFoodMatch,
+  computeBlend,
   dateToDays,
   daysToDate,
   emptyMicros,
   fillMicros,
-  fmtNum,
+  foodCores,
   latestTargetEntry,
+  matchIngredients,
   microsFromInput,
   microsFromTuple,
   microsOf,
   nutrientsForGrams,
+  perServingOf,
+  recipeBasis,
+  recomputeLines,
+  relatedFoodSuggestions,
   round0,
   round1,
   round2,
   sameMicros,
   sameTargets,
-  scaleMicros,
   stringifyStoredJson,
+  sumIngredients,
   sumMicros,
   todayJstStr,
+  topFoodMatches,
   unwrapStoredJson,
-  MICRO_KEYS,
-  MICRO_ROUND,
-  type MicroKey,
   type MicroValues,
   type TargetValues,
 } from "../../packages/core/src/index";
@@ -385,234 +392,6 @@ function normName(s: string): string {
     .toLowerCase()
     .replace(/[\s　]+/g, "")
     .replace(/[（）()]/g, "");
-}
-
-/**
- * The match key for ingredient↔master matching: the food's identity with
- * all classification noise removed. Composition-table names look like
- * "にわとり ［若どり・主品目］ むね 皮なし 生" or "だいず ［豆腐・油揚げ類］
- * 木綿豆腐" — the ＜群＞・（〜類）tokens and the ［分類］brackets say which
- * shelf the food sits on, not what it is, and they broke naive substring
- * matching (an ingredient "鶏もも肉" never appears verbatim inside them).
- * What remains ("にわとりむね皮なし生", "だいず木綿豆腐") is what recipes
- * actually name.
- */
-/** Fold katakana to hiragana (recipes and the table mix the two freely). */
-function foldKana(s: string): string {
-  return s.replace(/[ァ-ヶ]/g, (ch) =>
-    String.fromCharCode(ch.charCodeAt(0) - 0x60),
-  );
-}
-
-/**
- * Bracket contents in table names are classification noise when they say
- * which shelf/grade the food sits on （［若どり・主品目］, ［豆腐・油揚げ
- * 類］, ［大型種肉］, ［水稲めし］) — but sometimes the bracket IS the
- * food （［ひき肉］, ［小麦粉］). Only the classification forms are
- * dropped; everything else stays as part of the name.
- */
-function isClassificationBracket(content: string): boolean {
-  return /品目|種肉|種・|水稲めし|陸稲めし/.test(content) || content.endsWith("類");
-}
-
-function coreMatchKey(s: string): string {
-  return foldKana(
-    s
-      .replace(/＜[^＞]*＞/g, "")
-      .replace(/［([^］]*)］/g, (_m, c: string) =>
-        isClassificationBracket(c) ? "" : c,
-      )
-      .replace(/\[([^\]]*)\]/g, (_m, c: string) =>
-        isClassificationBracket(c) ? "" : c,
-      )
-      .replace(/（[^）]*類）/g, "")
-      .replace(/\([^)]*\)/g, "")
-      .toLowerCase(),
-  )
-    .replace(/[\s　・,、]+/g, "")
-    .replace(/[（）()]/g, "");
-}
-
-/**
- * Preparation words that make a table entry a different food from the raw
- * ingredient a recipe names. When the ingredient doesn't mention them, a
- * candidate carrying them is probably a cooked/processed variant and is
- * penalized, so 玉ねぎ lands on たまねぎ（生）rather than たまねぎ（ゆで）.
- */
-const PREP_MARKERS = [
-  "ゆで",
-  "焼き",
-  "蒸し",
-  "揚げ",
-  "油いため",
-  "素揚げ",
-  "水煮",
-  "缶詰",
-  "塩蔵",
-  "干し",
-  "乾燥",
-  "味付け",
-  "加工品",
-  "フライ",
-  "ロースト",
-  "燻製",
-  "水さらし",
-  "電子レンジ調理",
-  "おろし",
-  "粉",
-  "ソース",
-  "ジュース",
-  "ペースト",
-  "ジャム",
-  "ピューレー",
-  "漬",
-  "ケチャップ",
-  "スプレッド",
-  "ケーキ",
-  "ドレッシング",
-  "ドライ",
-  "塩ざけ",
-  "いくら",
-  "すじこ",
-];
-
-/**
- * State/part words that may follow the head noun in a table name without
- * changing which food it is: たまねぎ りん茎 生, にわとり もも 皮つき 生.
- * A prefix match only counts as tier 1 when the remainder is built from
- * these; when another noun follows （しろさけ イクラ, トマトケチャップ,
- * バターケーキ) the candidate is a different product and drops to the
- * plain containment tier.
- */
-const STATE_SUFFIXES = [
-  "皮下脂肪なし",
-  "淡色辛みそ",
-  "脂身つき",
-  "脂身なし",
-  "赤色辛みそ",
-  "皮つき",
-  "皮なし",
-  "甘みそ",
-  "普通酒",
-  "根茎",
-  "りん茎",
-  "塊茎",
-  "結球葉",
-  "まさば",
-  "軟白",
-  "果実",
-  "全卵",
-  "ゆで",
-  "焼き",
-  "蒸し",
-  "生",
-  "乾",
-  "根",
-  "葉",
-  "茎",
-  "皮",
-];
-
-function isStateRemainder(rest: string): boolean {
-  // Strip one suffix at a time, always scanning from the top of the
-  // list (longest first): "根茎皮なし生" must consume 根茎, then 皮なし,
-  // then 生 — never let the shorter 皮 eat the head of 皮なし.
-  let r = rest;
-  while (r.length > 0) {
-    const w = STATE_SUFFIXES.find((s) => r.startsWith(s));
-    if (!w) return false;
-    r = r.slice(w.length);
-  }
-  return true;
-}
-
-/**
- * Part words that signal a secondary part of the plant/animal. Only a
- * soft penalty: 大根 should land on the root, not だいこん葉 — but when
- * every candidate carries the part （ねぎ 葉）, the penalty is uniform
- * and changes nothing.
- */
-const PART_MARKERS = ["葉"];
-
-/**
- * How recipes write ingredients vs how the composition table names them.
- * Each entry maps a common written form to the table's form; both the
- * original and the rewritten query are tried, so an alias can only add
- * matches, never remove them.
- */
-const INGREDIENT_ALIASES: Array<[string, string]> = [
-  ["玉ねぎ", "たまねぎ"],
-  ["玉葱", "たまねぎ"],
-  ["人参", "にんじん"],
-  ["生姜", "しょうが"],
-  ["大根", "だいこん"],
-  ["白菜", "はくさい"],
-  ["茄子", "なす"],
-  ["胡瓜", "きゅうり"],
-  ["牛蒡", "ごぼう"],
-  ["蓮根", "れんこん"],
-  ["筍", "たけのこ"],
-  ["椎茸", "しいたけ"],
-  ["鶏", "にわとり"],
-  ["豚", "ぶた"],
-  ["牛", "うし"],
-  ["卵", "鶏卵"],
-  ["醤油", "しょうゆ"],
-  ["醤油", "こいくちしょうゆ"],
-  ["味噌", "みそ"],
-  ["味噌", "米みそ"],
-  ["鮭", "さけ"],
-  ["鮭", "しろさけ"],
-  ["鮭", "しろざけ"],
-  ["ねぎ", "根深ねぎ"],
-  ["酒", "清酒"],
-  ["小麦粉", "薄力粉"],
-  ["砂糖", "上白糖"],
-  ["塩", "食塩"],
-  ["油", "調合油"],
-  ["ごはん", "ご飯"],
-  ["米", "こめ"],
-  ["片栗粉", "じゃがいもでん粉"],
-];
-
-/**
- * Query variants for matching: alias rewrites first, then the raw query.
- * A deliberate rewrite （醤油 → しょうゆ, 塩 → 食塩） should outrank the
- * raw form, whose characters can coincidentally appear inside an
- * unrelated food （醤油 inside 魚醤油）. The raw form still gets its
- * chance — an alias can only add matches, never remove them. Each
- * variant is flagged: a hit through an alias rewrite earns a bonus in
- * scoring, because the rewrite states what the recipe actually means.
- */
-function queryVariants(
-  rawName: string,
-): Array<{ text: string; alias: boolean }> {
-  const base = coreMatchKey(rawName);
-  const pool = new Set<string>();
-  if (base) pool.add(base);
-  for (const [from, to] of INGREDIENT_ALIASES) {
-    for (const v of [...pool]) {
-      if (v.includes(from)) pool.add(v.replaceAll(from, to));
-    }
-  }
-  const rewritten = [...pool].filter((v) => v !== base);
-  const ordered: Array<{ text: string; alias: boolean }> = [
-    ...rewritten.map((text) => ({ text, alias: true })),
-    ...(base ? [{ text: base, alias: false }] : []),
-  ];
-  // Recipe style "鶏もも肉" vs table style "にわとり もも": a trailing
-  // 肉 is packaging, not identity.
-  for (const v of [...ordered]) {
-    if (v.text.length > 2 && v.text.endsWith("肉")) {
-      ordered.push({ text: v.text.slice(0, -1), alias: v.alias });
-    }
-  }
-  const seen = new Set<string>();
-  return ordered.filter((v) => {
-    if (seen.has(v.text)) return false;
-    seen.add(v.text);
-    return true;
-  });
 }
 
 const researchOut = z.object({
@@ -1315,39 +1094,6 @@ async function computeConsumption(
   };
 }
 
-/** Per-100 g nutrient vector for similarity; null when not derivable. */
-function nutrientVector(food: FoodRow): number[] | null {
-  let k = 1;
-  if (food.basisType === "serving") {
-    if (food.unitGrams == null || food.unitGrams <= 0) return null;
-    k = 100 / food.unitGrams;
-  }
-  return [
-    food.proteinG * k,
-    food.fatG * k,
-    food.carbsG * k,
-    (food.kcal * k) / 10,
-    (food.saltG ?? 0) * k * 10,
-    (food.fiberG ?? 0) * k,
-  ];
-}
-
-/** Character bigrams of the folded core name, for name similarity. */
-function nameBigrams(name: string): Set<string> {
-  const core = coreMatchKey(name);
-  const out = new Set<string>();
-  for (let i = 0; i + 1 < core.length; i += 1) out.add(core.slice(i, i + 2));
-  if (core.length === 1) out.add(core);
-  return out;
-}
-
-function jaccard(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  let inter = 0;
-  for (const x of a) if (b.has(x)) inter += 1;
-  return inter / (a.size + b.size - inter);
-}
-
 const consumptionGroupOut = z.object({
   id: z.number(),
   name: z.string(),
@@ -1538,6 +1284,11 @@ async function appendSettingsChangeToHistory(db: Db): Promise<void> {
 //   unmatched estimate the user then filled in).
 // - basisMode 'unknown': no trustworthy basis yet; nutrients are null
 //   and the line is excluded from the recipe totals.
+//
+// The matching and the arithmetic both live in the shared core
+// （`packages/core/src/matching/foodMatch.ts` と
+// `packages/core/src/nutrition/recipe.ts`）; what stays here is the
+// stored/response shape (the zod schemas below) and the DB access.
 // ---------------------------------------------------------------------------
 
 const ingredientSchema = z.object({
@@ -1580,327 +1331,6 @@ const recipeTotalsSchema = z.object({
   complete: z.boolean(),
 });
 
-type RecipeTotals = z.infer<typeof recipeTotalsSchema>;
-
-function sumIngredients(lines: Ingredient[]): RecipeTotals {
-  let kcal = 0,
-    p = 0,
-    f = 0,
-    c = 0,
-    salt = 0,
-    hasSalt = false,
-    complete = true;
-  const knownLines: Ingredient[] = [];
-  for (const l of lines) {
-    if (l.kcal == null || l.proteinG == null || l.fatG == null || l.carbsG == null) {
-      complete = false;
-      continue;
-    }
-    knownLines.push(l);
-    kcal += l.kcal;
-    p += l.proteinG;
-    f += l.fatG;
-    c += l.carbsG;
-    if (l.saltG != null) {
-      salt += l.saltG;
-      hasSalt = true;
-    }
-  }
-  return {
-    kcal: Math.round(kcal),
-    proteinG: round1(p),
-    fatG: round1(f),
-    carbsG: round1(c),
-    saltG: hasSalt ? round2(salt) : null,
-    // Like salt: sum the lines that carry a value, null when none do.
-    ...sumMicros(knownLines.map((l) => microsOf(l))),
-    complete,
-  };
-}
-
-function perServingOf(
-  totals: RecipeTotals,
-  servings: number | null,
-): RecipeTotals | null {
-  if (servings == null || servings <= 0) return null;
-  return {
-    kcal: Math.round(totals.kcal / servings),
-    proteinG: round1(totals.proteinG / servings),
-    fatG: round1(totals.fatG / servings),
-    carbsG: round1(totals.carbsG / servings),
-    saltG: totals.saltG == null ? null : round2(totals.saltG / servings),
-    ...scaleMicros(microsOf(totals), 1 / servings),
-    complete: totals.complete,
-  };
-}
-
-/**
- * Recompute one line from its matched master food. A 'food' line whose
- * food vanished or whose grams are unknown degrades to 'unknown' rather
- * than keeping numbers nobody can stand behind.
- */
-function recomputeLine(line: Ingredient, foodById: Map<number, FoodRow>): Ingredient {
-  if (line.basisMode !== "food") return line;
-  const food = line.matchedFoodId != null ? foodById.get(line.matchedFoodId) : undefined;
-  if (!food || line.grams == null) {
-    return {
-      ...line,
-      basisMode: "unknown",
-      kcal: null,
-      proteinG: null,
-      fatG: null,
-      carbsG: null,
-      saltG: null,
-      ...emptyMicros(),
-    };
-  }
-  const n = nutrientsForGrams(food, line.grams);
-  if (!n) {
-    return {
-      ...line,
-      basisMode: "unknown",
-      kcal: null,
-      proteinG: null,
-      fatG: null,
-      carbsG: null,
-      saltG: null,
-      ...emptyMicros(),
-    };
-  }
-  return { ...line, matchedFoodName: food.name, ...n };
-}
-
-function recomputeLines(
-  lines: Ingredient[],
-  foodById: Map<number, FoodRow>,
-): Ingredient[] {
-  return lines.map((l) => recomputeLine(l, foodById));
-}
-
-/**
- * All match cores for a food name: the full core plus each bracketed
- * alias spelled out in the name — 鮭（しろざけ・生）must be findable as
- * しろざけ, not only as 鮭しろざけ生.
- */
-function foodCores(name: string): string[] {
-  const cores = [coreMatchKey(name)];
-  for (const m of name.matchAll(/[（(]([^）)]+)[）)]/g)) {
-    const alt = coreMatchKey(m[1] ?? "");
-    if (alt.length >= 2 && !cores.includes(alt)) cores.push(alt);
-  }
-  return cores;
-}
-
-/**
- * Score one master food against an ingredient's query variants; lower is
- * better, null is no match. Tiers: exact core equality; a prefix hit
- * whose remainder is only state words （しょうが → しょうが 根茎 皮なし
- * 生, but not しろさけ イクラ）; plain containment either way. A
- * cooked/processed variant the recipe didn't ask for （ゆで・缶詰・粉・
- * ソース…) costs half a tier, so 玉ねぎ lands on たまねぎ（生）rather
- * than たまねぎ（ゆで）without ever outweighing a tier difference.
- * Alias hits earn a small bonus — an exact alias hit （油 → 調合油）
- * must beat a loose substring hit on the raw query （ごま油）.
- * One-character queries match only on exact equality: 水 must not land
- * on 水あめ. When cores tie exactly （にわとり もも 皮つき 生 exists for
- * both 若どり and 親）, the everyday 若どり wins over the specialty 親.
- */
-function scoreForCore(
-  variants: Array<{ text: string; alias: boolean }>,
-  rawQuery: string,
-  foodName: string,
-  foodCore: string,
-  tableNo: string | null,
-  isPrimaryCore: boolean,
-): number | null {
-  let best: number | null = null;
-  for (const { text: v, alias } of variants) {
-    if (!v || !foodCore) continue;
-    let tier: number | null = null;
-    if (foodCore === v) tier = 0;
-    else if (
-      v.length >= 2 &&
-      foodCore.startsWith(v) &&
-      isStateRemainder(foodCore.slice(v.length))
-    )
-      tier = 1;
-    else if (v.length >= 2 && foodCore.includes(v)) tier = 2;
-    else if (v.length >= 2 && v.includes(foodCore) && foodCore.length >= 2)
-      tier = 3;
-    if (tier == null) continue;
-    // The prep penalty separates raw from cooked forms of the same food
-    // （たまねぎ 生 vs ゆで — both tier 1), so it must stay smaller than
-    // a whole tier: a tier-1 hit with a prep word （うどん ゆで, the
-    // canonical form) still beats a tier-2 hit without one.
-    const prepPenalty = PREP_MARKERS.some((m) => {
-      const fm = foldKana(m);
-      return foodCore.includes(fm) && !foldKana(rawQuery).includes(fm);
-    })
-      ? 500
-      : 0;
-    const partPenalty = PART_MARKERS.some((m) => {
-      const fm = foldKana(m);
-      return foodCore.includes(fm) && !foldKana(rawQuery).includes(fm);
-    })
-      ? 50
-      : 0;
-    // Sweets （菓子類， group 15) are almost never what a recipe means by
-    // a staple name: バター must not land on バタースコッチ and 小麦粉
-    // must not land on 小麦粉あられ. A query that itself names a sweet
-    // is exempt.
-    const sweetsPenalty =
-      tableNo != null &&
-      tableNo.startsWith("15") &&
-      !/ケーキ|クッキー|チョコ|あめ|飴|菓子|せんべい|あられ|ビスケット|プリン|ゼリー|アイス/.test(
-        rawQuery,
-      )
-        ? 1500
-        : 0;
-    const specialtyPenalty = foodName.includes("［親") ? 50 : 0;
-    // A hit through an alias rewrite （塩 → 食塩） states the recipe's
-    // intent; a raw-form hit can be a coincidence inside a longer name
-    // （砂糖 inside 黒砂糖, さけ inside しろさけ めふん's rivals). The
-    // bonus is small — it only breaks near-ties.
-    const aliasBonus = alias ? -30 : 0;
-    // A food whose name literally starts with the ingredient as written
-    // is the canonical entry for it （鮭（しろざけ・生）for 鮭, the user's
-    // own 鶏むね肉（皮なし）for 鶏むね肉）. When that form carries no
-    // preparation word the bonus is large — it must outrank a cooked
-    // table form （しろさけ 焼き）; when it does carry one （うどん ゆで)
-    // the bonus stays small, and products like トマトケチャップ (which
-    // carry a marker) never earn the large form.
-    const rawCore = coreMatchKey(rawQuery);
-    let rawPrefixBonus = 0;
-    if (
-      isPrimaryCore &&
-      rawCore.length >= 2 &&
-      foodCore.startsWith(rawCore)
-    ) {
-      rawPrefixBonus = prepPenalty > 0 ? -50 : -600;
-    }
-    const score =
-      tier * 1000 +
-      prepPenalty +
-      partPenalty +
-      sweetsPenalty +
-      specialtyPenalty +
-      aliasBonus +
-      rawPrefixBonus +
-      foodCore.length;
-    if (best == null || score < best) best = score;
-  }
-  return best;
-}
-
-/** Best score across all of a food's cores (full name + bracket aliases).
- * Bracket aliases cost a little: （しろざけ・生）must make 鮭 findable,
- * but （砂糖入り）on きな粉 must not outrank the real 砂糖. */
-function matchScore(
-  variants: Array<{ text: string; alias: boolean }>,
-  rawQuery: string,
-  foodName: string,
-  cores: string[],
-  tableNo: string | null,
-): number | null {
-  let best: number | null = null;
-  for (let i = 0; i < cores.length; i++) {
-    const core = cores[i];
-    if (core == null) continue;
-    const s = scoreForCore(variants, rawQuery, foodName, core, tableNo, i === 0);
-    if (s == null) continue;
-    const total = s + (i === 0 ? 0 : 100);
-    if (best == null || total < best) best = total;
-  }
-  return best;
-}
-
-/**
- * Match raw extracted ingredients (name + printed amount + gram estimate)
- * against the food master. A name match with a known gram amount becomes
- * a 'food' line with real master nutrients; anything else stays
- * 'unknown' for the user to resolve in the editor — values are never
- * guessed. The master is the full composition table (~2,500 foods), so
- * matching runs on core names with recipe/table alias rewrites (see
- * coreMatchKey / INGREDIENT_ALIASES) instead of raw substring equality.
- */
-/** The single best master food for a free-text ingredient name, or
- * undefined when nothing scores. `cores` is foodCores per food, aligned
- * with `foods`. */
-function bestFoodMatch(
-  name: string,
-  foods: FoodRow[],
-  cores: string[][],
-): FoodRow | undefined {
-  const variants = queryVariants(name);
-  let best: FoodRow | undefined;
-  let bestScore = Infinity;
-  for (let i = 0; i < foods.length; i++) {
-    const food = foods[i];
-    const foodCoreList = cores[i];
-    if (!food || foodCoreList == null) continue;
-    const score = matchScore(variants, name, food.name, foodCoreList, food.tableNo);
-    if (score != null && score < bestScore) {
-      bestScore = score;
-      best = food;
-    }
-  }
-  return best;
-}
-
-/** The best-scoring master foods for a free-text name, best first (at
- * most `n`). Used to build the candidate pool for AI-assist logging,
- * where the model — not the score — makes the final pick. */
-function topFoodMatches(
-  name: string,
-  foods: FoodRow[],
-  cores: string[][],
-  n: number,
-): FoodRow[] {
-  const variants = queryVariants(name);
-  const scored: Array<{ food: FoodRow; score: number }> = [];
-  for (let i = 0; i < foods.length; i++) {
-    const food = foods[i];
-    const foodCoreList = cores[i];
-    if (!food || foodCoreList == null) continue;
-    const score = matchScore(variants, name, food.name, foodCoreList, food.tableNo);
-    if (score != null) scored.push({ food, score });
-  }
-  scored.sort((a, b) => a.score - b.score);
-  return scored.slice(0, n).map((s) => s.food);
-}
-
-function matchIngredients(
-  raw: Array<{ name: string; amountText?: string; grams?: number | null }>,
-  foods: FoodRow[],
-): Ingredient[] {
-  const cores = foods.map((f) => foodCores(f.name));
-  return raw.map((r) => {
-    const name = r.name.trim();
-    const grams = r.grams != null && r.grams > 0 ? r.grams : null;
-    const best = bestFoodMatch(name, foods, cores);
-    const base: Ingredient = {
-      name,
-      amount: grams,
-      unit: grams != null ? "g" : "",
-      amountText: (r.amountText ?? "").slice(0, 60),
-      grams,
-      matchedFoodId: best?.id ?? null,
-      matchedFoodName: best?.name ?? null,
-      basisMode: "unknown",
-      kcal: null,
-      proteinG: null,
-      fatG: null,
-      carbsG: null,
-      saltG: null,
-      ...emptyMicros(),
-    };
-    if (best && grams != null) {
-      return recomputeLine({ ...base, basisMode: "food" }, new Map([[best.id, best]]));
-    }
-    return base;
-  });
-}
-
 const recipeDraftSchema = z.object({
   title: z.string(),
   servings: z.number().nullable(),
@@ -1934,35 +1364,6 @@ const recipeOut = z.object({
 });
 
 type RecipeRow = typeof schema.recipes.$inferSelect;
-
-/** The distinct estimation bases behind a recipe, for display. */
-function recipeBasis(
-  lines: Ingredient[],
-  foodById: Map<number, FoodRow>,
-): Array<z.infer<typeof recipeBasisEntry>> {
-  const seen = new Map<string, z.infer<typeof recipeBasisEntry>>();
-  for (const l of lines) {
-    if (l.basisMode !== "food" || l.matchedFoodId == null) continue;
-    const food = foodById.get(l.matchedFoodId);
-    if (!food) continue;
-    const label =
-      food.source === "table"
-        ? "日本食品標準成分表"
-        : food.source === "ai"
-          ? "AI調査（食品マスタ）"
-          : food.source === "label"
-            ? "栄養成分表示の写真（食品マスタ）"
-            : "食品マスタ（手入力）";
-    const key = `${label}:${food.sourceUrl ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.set(key, {
-      label,
-      sourceName: food.sourceName,
-      sourceUrl: food.sourceUrl,
-    });
-  }
-  return [...seen.values()];
-}
 
 function toRecipeOut(row: RecipeRow, foodById: Map<number, FoodRow>): z.infer<typeof recipeOut> {
   let lines: Ingredient[] = [];
@@ -2620,94 +2021,21 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const foodById = await loadFoodMap(db);
-      const total = args.totalGrams;
-      let kcal = 0,
-        p = 0,
-        f = 0,
-        c = 0,
-        salt = 0,
-        saltComplete = true;
-      // Micronutrients follow the salt rule, per nutrient: a value is
-      // only stored when EVERY part carries it — a partial sum would
-      // read as a confirmed (too small) total, so any gap makes that
-      // nutrient null (unknown) for the blend.
-      const microSums = {} as Record<MicroKey, number>;
-      const microComplete = {} as Record<MicroKey, boolean>;
-      for (const key of MICRO_KEYS) {
-        microSums[key] = 0;
-        microComplete[key] = true;
-      }
-      const basisParts: BlendBasis["parts"] = [];
-      for (const part of args.parts) {
-        const food = foodById.get(part.foodId);
-        if (!food) {
-          throw new Error("部品の食品がマスタに見つかりませんでした");
-        }
-        const n = nutrientsForGrams(food, part.grams);
-        if (!n) {
-          throw new Error(
-            `「${food.name}」はグラム換算できない食品のため部品にできません`,
-          );
-        }
-        kcal += n.kcal;
-        p += n.proteinG;
-        f += n.fatG;
-        c += n.carbsG;
-        if (n.saltG == null) saltComplete = false;
-        else salt += n.saltG;
-        for (const key of MICRO_KEYS) {
-          const v = n[key];
-          if (v == null) microComplete[key] = false;
-          else microSums[key] += v;
-        }
-        const k = 100 / total;
-        basisParts.push({
-          foodId: food.id,
-          foodName: food.name,
-          grams: part.grams,
-          kcal: Math.round(n.kcal * k),
-          proteinG: round1(n.proteinG * k),
-          fatG: round1(n.fatG * k),
-          carbsG: round1(n.carbsG * k),
-          saltG: n.saltG == null ? null : round2(n.saltG * k),
-          ...scaleMicros(microsOf(n), k),
-        });
-      }
-      const k = 100 / total;
-      const note = (args.note ?? "").trim();
-      const basisLine =
-        "配合計算：" +
-        basisParts
-          .map((bp) => `${bp.foodName} ${fmtNum(bp.grams)}g`)
-          .join(" ＋ ") +
-        `（全${fmtNum(total)}g）` +
-        (note ? `／${note}` : "");
+      // 配合の計算は共通コア（出来上がり重量での 100g 換算、塩分・微量栄養素を
+      // 「部品の全部に値があるときだけ」入れる規則）。ここは保存だけを行う。
+      const blend = computeBlend(
+        { totalGrams: args.totalGrams, note: args.note, parts: args.parts },
+        foodById,
+      );
       const values = {
         name: args.name.trim(),
         basisType: "per100g" as const,
         basisLabel: "100gあたり",
-        kcal: Math.round(kcal * k),
-        proteinG: round1(p * k),
-        fatG: round1(f * k),
-        carbsG: round1(c * k),
-        saltG: saltComplete ? round2(salt * k) : null,
-        ...(() => {
-          const out = {} as MicroValues;
-          for (const key of MICRO_KEYS) {
-            out[key] = microComplete[key]
-              ? MICRO_ROUND[key](microSums[key] * k)
-              : null;
-          }
-          return out;
-        })(),
+        ...blend.nutrients,
         source: "blend" as const,
-        sourceName: basisLine.slice(0, 200),
+        sourceName: blend.basisLine.slice(0, 200),
         sourceUrl: null,
-        blendJson: stringifyStoredJson({
-          note,
-          totalGrams: total,
-          parts: basisParts,
-        } satisfies BlendBasis),
+        blendJson: stringifyStoredJson(blend.basis satisfies BlendBasis),
         tableNo: null,
         defaultAmount: args.defaultAmount,
         defaultUnit: "g",
@@ -5330,63 +4658,14 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const selected = new Set(args.foodIds);
       const rows = await db.select().from(schema.foods);
-      const byId = new Map(rows.map((f) => [f.id, f]));
-      const bases = args.foodIds
-        .map((id) => byId.get(id))
-        .filter((f): f is FoodRow => f != null)
-        .map((f) => ({
-          name: f.name,
-          vec: nutrientVector(f),
-          grams: nameBigrams(f.name),
-        }))
-        .filter(
-          (b): b is { name: string; vec: number[]; grams: Set<string> } =>
-            b.vec != null,
-        );
-      if (bases.length === 0) return { suggestions: [] };
-      const scored: Array<{
-        food: FoodRow;
-        score: number;
-        similarTo: string;
-      }> = [];
-      for (const cand of rows) {
-        if (selected.has(cand.id)) continue;
-        const vec = nutrientVector(cand);
-        if (vec == null) continue;
-        const candGrams = nameBigrams(cand.name);
-        let best = 0;
-        let bestName = "";
-        for (const base of bases) {
-          let dot = 0,
-            na = 0,
-            nb = 0;
-          for (let i = 0; i < vec.length; i += 1) {
-            const a = vec[i] ?? 0;
-            const b = base.vec[i] ?? 0;
-            dot += a * b;
-            na += a * a;
-            nb += b * b;
-          }
-          const cos = na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
-          const score = cos * 0.7 + jaccard(candGrams, base.grams) * 0.3;
-          if (score > best) {
-            best = score;
-            bestName = base.name;
-          }
-        }
-        if (best >= 0.35) {
-          scored.push({ food: cand, score: best, similarTo: bestName });
-        }
-      }
-      scored.sort(
-        (a, b) => b.score - a.score || b.food.useCount - a.food.useCount,
-      );
+      // 似ている度の計算（栄養プロファイルの余弦類似度＋名前の近さ、しきい値、
+      // 件数、並び順）は共通コア。ここは読み出しと出力の整形だけ。
+      const suggestions = relatedFoodSuggestions(rows, args.foodIds);
       return {
-        suggestions: scored.slice(0, 10).map((s) => ({
+        suggestions: suggestions.map((s) => ({
           food: toFoodOut(s.food),
-          score: Math.round(s.score * 100) / 100,
+          score: s.score,
           similarTo: s.similarTo,
         })),
       };
