@@ -5,13 +5,14 @@
 // GET  /auth/google/callback   finish sign-in: register on first visit,
 //                              start a session, go back to return_to
 // POST /auth/logout            end the session
-// GET  /account                minimal account page (status, sign out)
+// GET  /account                minimal account page (status, plan, sign out)
 //
 // In selfhost mode these paths answer 404.
 
 import type { Context, Hono } from "hono";
 import { signInWithGoogle, type Account } from "./accounts";
-import { appMode, saasConfig, type AppEnv, type SaasConfig } from "./config";
+import { checkoutPlan, settleAccount } from "./billing";
+import { appMode, billingConfig, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
 import { escapeHtml, jstDate, page, redirect } from "./html";
 import {
@@ -75,12 +76,67 @@ export function statusLine(account: Account, now = Date.now()): string {
     case "canceled":
       return "ご契約は終了しました";
     case "expired":
+      if (account.compUntil != null && account.compUntil <= now) return "無料ご招待の期間は終了しました";
       return account.trialEndsAt == null
         ? "無料トライアルは既にご利用済みです"
         : "無料トライアルは終了しました";
+    case "comped":
+      if (account.compUntil == null) return "無料ご招待でご利用中";
+      return now < account.compUntil
+        ? `無料ご招待でご利用中（${jstDate(account.compUntil)}まで）`
+        : "無料ご招待の期間は終了しました";
     default:
       return "";
   }
+}
+
+/** Dates that matter for this account: renewal, end of trial or comp, data deletion. */
+export function accountDetails(a: Account, now = Date.now()): string {
+  const lines: string[] = [];
+  if ((a.billingStatus === "active" || a.billingStatus === "past_due") && a.currentPeriodEnd != null) {
+    lines.push(
+      a.cancelAtPeriodEnd
+        ? `ご契約は${jstDate(a.currentPeriodEnd)}に終了します（自動更新されません）`
+        : `次回の更新日: ${jstDate(a.currentPeriodEnd)}`,
+    );
+  }
+  if (a.billingStatus === "past_due") {
+    lines.push('<span class="warn">お支払い方法をご確認ください。決済が確認できないままだと、ご契約は終了します。</span>');
+  }
+  if (a.billingStatus === "comped" && a.cancelAtPeriodEnd && a.currentPeriodEnd != null && a.currentPeriodEnd > now) {
+    lines.push(`以前の有料プランは${jstDate(a.currentPeriodEnd)}に終了し、それ以降の請求はありません`);
+  }
+  if ((a.billingStatus === "expired" || a.billingStatus === "canceled") && a.graceEndsAt != null) {
+    lines.push(`記録の自動削除予定日: ${jstDate(a.graceEndsAt)}（それまでにご契約いただければ記録はそのまま使えます）`);
+  }
+  return lines.map((l) => `<p>${l}</p>`).join("");
+}
+
+/** The plan offer (with what is being agreed to) and the customer portal button. */
+export function billingForms(a: Account, csrf: string, monthlyYen: number, now = Date.now()): string {
+  const price = `月額${monthlyYen.toLocaleString("ja-JP")}円（税込）`;
+  const token = `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">`;
+  const parts: string[] = [];
+  const plan = checkoutPlan(a, now);
+  if (plan.ok) {
+    const start =
+      plan.trialEnd != null
+        ? `お支払いは無料トライアルが終わる${jstDate(plan.trialEnd * 1000)}から始まります（それまでは無料のままです）`
+        : "お支払いはお申し込み日から始まります";
+    parts.push(`<form method="post" action="/billing/checkout" class="box">${token}
+<p><strong>${price}で契約する</strong></p>
+<ul><li>料金: ${price}。毎月自動で更新されます</li>
+<li>${escapeHtml(start)}</li>
+<li>解約はこの画面からいつでもできます。解約しても、お支払い済みの期間の終わりまで使えます</li>
+<li>お支払いは Stripe の画面でカードを登録して行います</li></ul>
+<p><label><input type="checkbox" name="agree" value="1" required> 上記の内容で申し込みます</label></p>
+<button class="approve">申し込む</button></form>`);
+  }
+  if (a.stripeCustomerId) {
+    parts.push(`<form method="post" action="/billing/portal">${token}
+<button class="deny">お支払い方法の変更・解約・領収書</button></form>`);
+  }
+  return parts.join("\n");
 }
 
 function logoutForm(token: string): string {
@@ -195,18 +251,27 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     return redirect("/", { "set-cookie": clearSessionCookie() }, 303);
   });
 
-  // The account page proper (billing, export, delete) comes later; for now
-  // it shows the status and lets the user sign out.
+  // The account page proper (export, delete, connected AI) comes later;
+  // for now it shows the status, the plan, and lets the user sign out.
   app.get("/account", async (c) => {
     const cfg = requireSaas(c);
     if (cfg instanceof Response) return cfg;
     const current = await readSession(cfg.db, c.req.raw, { rotate: true });
     if (!current) return redirect(signInPath("/account"));
+    const now = Date.now();
+    const account = await settleAccount(cfg.db, current.session.account, now);
+    const csrf = await csrfToken(cfg.sessionSecret, current.session);
+    const billing = billingConfig(c.env);
+    const notice =
+      c.req.query("checkout") === "done"
+        ? '<p class="box">お申し込みを受け付けました。反映まで少し時間がかかることがあります。</p>'
+        : "";
     return page(
       "アカウント | ごまめし",
       `<h1>アカウント</h1>
-<div class="box"><p>${escapeHtml(statusLine(current.session.account))}</p></div>
-${logoutForm(await csrfToken(cfg.sessionSecret, current.session))}`,
+${notice}<div class="box"><p><strong>${escapeHtml(statusLine(account, now))}</strong></p>${accountDetails(account, now)}</div>
+${billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : ""}
+${logoutForm(csrf)}`,
       200,
       current.setCookie ? { "set-cookie": current.setCookie } : undefined,
     );

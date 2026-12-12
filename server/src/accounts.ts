@@ -10,32 +10,56 @@ import { hmacHex } from "./tokens";
 export const TRIAL_DAYS = 14;
 /** Data of an unpaid account is deleted this long after its trial (or sign-up) ends. */
 export const TRIAL_GRACE_DAYS = 30;
-const DAY_MS = 86_400_000;
+export const DAY_MS = 86_400_000;
 
-export type BillingStatus = "trialing" | "active" | "past_due" | "canceled" | "expired" | "deleted";
+export type BillingStatus =
+  | "trialing"
+  | "active"
+  | "past_due"
+  | "canceled"
+  | "expired"
+  /** Free by invitation (no Stripe), until compUntil or with no end. */
+  | "comped"
+  | "deleted";
 
 export interface Account {
   id: string;
   billingStatus: BillingStatus;
   trialEndsAt: number | null;
   graceEndsAt: number | null;
+  stripeCustomerId: string | null;
+  stripeSubscriptionId: string | null;
+  currentPeriodEnd: number | null;
+  cancelAtPeriodEnd: boolean;
+  compUntil: number | null;
 }
 
-interface AccountRow {
+export interface AccountRow {
   id: string;
   billing_status: BillingStatus;
   trial_ends_at: number | null;
   grace_ends_at: number | null;
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  current_period_end: number | null;
+  cancel_at_period_end: number;
+  comp_until: number | null;
 }
 
-const toAccount = (r: AccountRow): Account => ({
+export const toAccount = (r: AccountRow): Account => ({
   id: r.id,
   billingStatus: r.billing_status,
   trialEndsAt: r.trial_ends_at,
   graceEndsAt: r.grace_ends_at,
+  stripeCustomerId: r.stripe_customer_id,
+  stripeSubscriptionId: r.stripe_subscription_id,
+  currentPeriodEnd: r.current_period_end,
+  cancelAtPeriodEnd: r.cancel_at_period_end === 1,
+  compUntil: r.comp_until,
 });
 
-const ACCOUNT_COLUMNS = "id, billing_status, trial_ends_at, grace_ends_at";
+export const ACCOUNT_COLUMNS =
+  "id, billing_status, trial_ends_at, grace_ends_at, stripe_customer_id, stripe_subscription_id, current_period_end, cancel_at_period_end, comp_until";
 
 export function subjectHash(pepper: string, sub: string): Promise<string> {
   return hmacHex(pepper, `google:${sub}`);

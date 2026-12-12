@@ -75,12 +75,69 @@ Google でサインインした誰でも使えるようにする。メールア�
 
 流れ: AI が `/authorize` を開く → セッションが無ければ `/auth/google` から Google でサインイン → 同意画面に戻る → 許可するとトークンが発行される。初めてのサインインでアカウントができ、14日間の無料トライアルが始まる（カード登録なし）。トライアルを使ったことがある Google アカウントは、作り直してもトライアルは付かない。
 
+### Stripe（月額課金）
+
+カードを登録しない14日間の無料トライアルのあと、月額のサブスクリプション（税込の定額。以下の例は 290 円）で使い続けてもらう。トライアル中に申し込んだ場合、残りが48時間以上あれば残りのトライアルを引き継ぐ（課金はトライアル終了日から）。48時間を切っていれば申し込み日から課金する（Stripe の Checkout が48時間未満のトライアルを受け付けないため）。
+
+Stripe の SDK は使わず、REST API を `fetch` で呼び、Webhook の署名は Web Crypto で検証する（`server/src/stripe.ts`）。API バージョンは `STRIPE_API_VERSION` に固定している。
+
+1. 商品と価格を作る。日本円・月次（例: 290 円）。税込価格なので、Stripe Tax を使う場合は `tax_behavior=inclusive` にする。
+   ```sh
+   stripe products create --name="ごまめし 月額プラン"
+   stripe prices create --product=<prod_...> --currency=jpy --unit-amount=290 \
+     -d "recurring[interval]=month" -d tax_behavior=inclusive
+   ```
+2. カスタマーポータル（Stripe ダッシュボード → 設定 → Billing → カスタマーポータル）で次を有効にする。
+   - 支払い方法の更新
+   - サブスクリプションのキャンセル: **請求期間の終了時**（即時キャンセルにはしない）
+   - 請求書履歴
+3. 決済失敗時の再試行（Smart Retries）が尽きたら、サブスクリプションを**キャンセル**する設定にする（「未払いのままにする」だと `unpaid` のまま残る。`unpaid` もこちらでは契約終了として扱う）。
+4. Webhook のエンドポイントを `<MCP のホスト>/webhooks/stripe` で作り、次のイベントを選ぶ。
+   - `checkout.session.completed`
+   - `customer.subscription.created` / `customer.subscription.updated` / `customer.subscription.deleted`
+   - `invoice.payment_failed`
+5. シークレットと変数を入れる。
+
+   | 名前 | 中身 |
+   |---|---|
+   | `STRIPE_SECRET_KEY` | シークレットキー（`sk_test_...` / `sk_live_...`）。制限付きキー（`rk_...`）なら Customers・Checkout Sessions・Customer portal・Subscriptions の書き込み権限 |
+   | `STRIPE_WEBHOOK_SECRET` | 4. のエンドポイントの署名シークレット（`whsec_...`） |
+   | `STRIPE_PRICE_ID` | 1. の価格 ID（`price_...`） |
+   | `PLAN_MONTHLY_YEN` | 1. の価格（税込の円。例: `290`）。申し込み前の確認表示と `/mcp` の案内に出す。Stripe の価格と必ず揃える |
+
+   どれかが欠けているあいだ、申し込み・ポータル・Webhook は 503 を返す（サインインとトライアルは使える）。
+
+こちらからはメールアドレスも名前も Stripe に送らない。顧客は `metadata.user_id`（内部 ID）だけで作り、メールアドレスは Checkout で本人が Stripe に入力する。有料の利用者に個別に連絡するときは、`users.stripe_customer_id` から Stripe 側のメールアドレスを見る。
+
+#### 契約状態と `/mcp`
+
+| 状態 | `/mcp` | 記録の自動削除 |
+|---|---|---|
+| `trialing`（14日間） | 使える | — |
+| `active`（期末解約の予約中も含む） | 使える | — |
+| `past_due`（更新の決済に失敗し、Stripe が再試行中） | 使える | — |
+| `comped`（招待による無料。期限 `comp_until` は任意） | 使える | — |
+| `expired`（トライアル終了・招待の終了や解除） | 使えない | 終了から30日後 |
+| `canceled`（有料契約が終わった） | 使えない | 終了から90日後 |
+
+使えないとき、`/mcp` は 401 を返さない（AI のクライアントが OAuth のやり直しを繰り返すだけになるため）。接続（`initialize`）とツール一覧は通し、ツール呼び出しには `isError` の結果で「契約が必要」「記録の保存期限」「アカウント画面の URL」を返す。それ以外の要求は 403。セルフホストでは課金の確認をしない。
+
+トライアルと招待の期限切れは、`/mcp` やアカウント画面を使った時点で `expired` に切り替わる。使われないままのアカウントも、毎日の Cron で切り替わる（削除予定日が付く）。
+
+Webhook は、同じイベントの再送を `stripe_events` で一度しか処理しない。イベントの本文は「どのサブスクリプションが変わったか」を知るためだけに使い、状態は毎回 Stripe から取り直して書く。そのうえで、
+- 今のサブスクリプションと違う、終わったサブスクリプションの遅れた通知では書き換えない（解約→再契約のあとに古い解約通知が届いても戻らない）
+- 一度終わったサブスクリプションを、古い時点の状態で生き返らせない
+- `deleted` と `comped` のアカウントは Stripe の通知で変えない
+
+招待による無料化（`comped`）では Stripe を使わない（顧客も作らない）。有料契約中の人を無料化するときは、先にサブスクリプションを期末解約にしてから切り替える（`compAccount`）。無料化を外すと（`uncompAccount`）`expired` になり、30日後に記録が消える。ただし、払い済みの期間が残っていればその期間は使える。招待コードの入力と管理者による付与・解除の入口は別途。
+
 管理用 D1 のテーブル（`drizzle-control/`）:
 
-- `users`: 内部 ID（UUID。UserDb の名前・OAuth の `userId`・監査ログの `user_id`）、`sub` のハッシュ、契約状態
+- `users`: 内部 ID（UUID。UserDb の名前・OAuth の `userId`・監査ログの `user_id`）、`sub` のハッシュ、契約状態（Stripe の顧客・サブスクリプション ID、更新日、招待の期限、記録の削除予定日）
 - `trial_fingerprints`: トライアルを使った `sub` のハッシュ（退会後も残す）
 - `blocked_subjects`: 締め出した `sub` のハッシュ（新規登録もサインインも断る）
 - `sessions`: ブラウザのセッション（Cookie `__Host-session` のトークンの SHA-256。30日、1日ごとに入れ替え）
+- `stripe_events`: 処理済みの Stripe Webhook イベント ID（再送を二度処理しない）
 
 ## AI からつなぐ
 

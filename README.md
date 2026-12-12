@@ -40,9 +40,13 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 | `server/src/google.ts` | Google の OpenID Connect（PKCE・ID トークンの検証） |
 | `server/src/accounts.ts` | アカウント登録・トライアル・締め出し（管理用 D1、saas） |
 | `server/src/session.ts` | ブラウザのセッション・CSRF・戻り先の検証（saas） |
+| `server/src/billing.ts` | 契約状態（トライアル・有料・招待による無料）と `/mcp` の利用可否、Stripe との同期（saas） |
+| `server/src/billingRoutes.ts` | Stripe Checkout・カスタマーポータル・Webhook の各ルート（saas） |
+| `server/src/stripe.ts` | Stripe の REST API 呼び出しと Webhook 署名の検証（SDK なし、Web Crypto） |
+| `server/src/mcpGate.ts` | 契約が無いときの `/mcp` の断り方（接続とツール一覧は通し、ツール呼び出しに案内を返す） |
 | `server/src/actions.ts` | 記録・集計・マスタのロジック（UserDb の SQLite + Drizzle） |
 | `drizzle/` | 単一ユーザー時代の D1 のマイグレーション（移行元。もう増やさない） |
-| `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション） |
+| `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション・契約・処理済み Webhook） |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
 | `test/` | Vitest（Workers ランタイム上で Durable Object・OAuth・MCP を通しで動かす） |
 

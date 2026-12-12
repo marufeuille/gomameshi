@@ -1,0 +1,165 @@
+// Billing routes (saas mode only; 404 in selfhost mode).
+//
+// POST /billing/checkout   start the monthly plan in Stripe Checkout
+// POST /billing/portal     Stripe's customer portal: card, cancel, receipts
+// POST /webhooks/stripe    Stripe Webhook (signature checked, each event once)
+
+import type { Context, Hono } from "hono";
+import {
+  checkoutPlan,
+  createCheckoutSession,
+  createPortalSession,
+  ensureCustomer,
+  handleStripeEvent,
+  settleAccount,
+} from "./billing";
+import { appMode, billingConfig, saasConfig, type BillingConfig } from "./config";
+import { page, redirect } from "./html";
+import { requireSaas, signInPath, type HonoEnv } from "./saasAuth";
+import { checkCsrfToken, isSameOriginRequest, readSession, type Session } from "./session";
+import { StripeError, stripeClient, verifyStripeSignature, type StripeEvent } from "./stripe";
+
+type C = Context<HonoEnv>;
+
+/** Webhook bodies larger than this are refused unread. */
+const MAX_WEBHOOK_BYTES = 1_000_000;
+
+const notReady = () =>
+  page("ごまめし", "<p>お支払いの受付を準備中です。しばらくしてからお試しください。</p>", 503);
+const badRequest = () => page("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+const stripeDown = () =>
+  page(
+    "ごまめし",
+    '<p class="warn">決済サービスとの通信に失敗しました。しばらくしてからお試しください。</p><p><a href="/account">アカウントへ戻る</a></p>',
+    502,
+  );
+
+function requireBilling(c: C): BillingConfig | Response {
+  const b = billingConfig(c.env);
+  if (!b.ok) {
+    console.error(JSON.stringify({ msg: "billing is missing settings", missing: b.missing }));
+    return notReady();
+  }
+  return b.config;
+}
+
+/** The session behind a billing form POST, or the Response refusing it. */
+async function formSession(
+  c: C,
+  db: D1Database,
+  origin: string,
+  secret: string,
+): Promise<{ session: Session; form: FormData } | Response> {
+  if (!isSameOriginRequest(c.req.raw, origin)) return badRequest();
+  const current = await readSession(db, c.req.raw);
+  if (!current) return redirect(signInPath("/account"), undefined, 303);
+  const form = await c.req.raw.formData();
+  if (!(await checkCsrfToken(secret, current.session, form.get("csrf")))) return badRequest();
+  return { session: current.session, form };
+}
+
+export function registerBillingRoutes(app: Hono<HonoEnv>): void {
+  const saasOnly = async (c: C, next: () => Promise<void>) => {
+    if (appMode(c.env) !== "saas") return c.notFound();
+    await next();
+  };
+  app.use("/billing/*", saasOnly);
+  app.use("/webhooks/*", saasOnly);
+
+  app.post("/billing/checkout", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const billing = requireBilling(c);
+    if (billing instanceof Response) return billing;
+    const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
+    if (got instanceof Response) return got;
+    if (got.form.get("agree") !== "1") {
+      return page(
+        "ごまめし",
+        '<p class="warn">お申し込み内容への同意が確認できませんでした。</p><p><a href="/account">アカウントへ戻る</a></p>',
+        400,
+      );
+    }
+
+    const now = Date.now();
+    const account = await settleAccount(cfg.db, got.session.account, now);
+    const plan = checkoutPlan(account, now);
+    // Already paying (or comped): nothing to buy; the account page says why.
+    if (!plan.ok) return redirect("/account", undefined, 303);
+
+    const stripe = stripeClient(billing.stripeSecretKey);
+    try {
+      const customerId = await ensureCustomer(cfg.db, stripe, account);
+      const url = await createCheckoutSession(stripe, {
+        accountId: account.id,
+        customerId,
+        priceId: billing.priceId,
+        origin: cfg.origin,
+        trialEnd: plan.trialEnd,
+      });
+      return redirect(url, undefined, 303);
+    } catch (e) {
+      if (!(e instanceof StripeError)) throw e;
+      console.error(JSON.stringify({ msg: "checkout failed", status: e.status, code: e.code, error: e.message }));
+      return stripeDown();
+    }
+  });
+
+  app.post("/billing/portal", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const billing = requireBilling(c);
+    if (billing instanceof Response) return billing;
+    const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
+    if (got instanceof Response) return got;
+    const customerId = got.session.account.stripeCustomerId;
+    if (!customerId) return redirect("/account", undefined, 303);
+    try {
+      return redirect(await createPortalSession(stripeClient(billing.stripeSecretKey), customerId, cfg.origin), undefined, 303);
+    } catch (e) {
+      if (!(e instanceof StripeError)) throw e;
+      console.error(JSON.stringify({ msg: "portal failed", status: e.status, code: e.code, error: e.message }));
+      return stripeDown();
+    }
+  });
+
+  app.post("/webhooks/stripe", async (c) => {
+    const cfg = saasConfig(c.env);
+    const billing = billingConfig(c.env);
+    if (!cfg.ok || !billing.ok) {
+      console.error(
+        JSON.stringify({ msg: "stripe webhook refused: settings missing", missing: [...(cfg.ok ? [] : cfg.missing), ...(billing.ok ? [] : billing.missing)] }),
+      );
+      return Response.json({ error: "not_configured" }, { status: 503 });
+    }
+    const length = Number(c.req.header("content-length") ?? "0");
+    if (length > MAX_WEBHOOK_BYTES) return Response.json({ error: "too_large" }, { status: 413 });
+    const payload = await c.req.text();
+    if (payload.length > MAX_WEBHOOK_BYTES) return Response.json({ error: "too_large" }, { status: 413 });
+    if (!(await verifyStripeSignature(billing.config.webhookSecret, c.req.header("stripe-signature") ?? null, payload))) {
+      return Response.json({ error: "invalid_signature" }, { status: 400 });
+    }
+
+    let event: StripeEvent;
+    try {
+      event = JSON.parse(payload) as StripeEvent;
+    } catch {
+      return Response.json({ error: "invalid_payload" }, { status: 400 });
+    }
+    if (typeof event?.id !== "string" || typeof event.type !== "string" || typeof event.data?.object !== "object") {
+      return Response.json({ error: "invalid_payload" }, { status: 400 });
+    }
+
+    try {
+      const outcome = await handleStripeEvent(cfg.config.db, stripeClient(billing.config.stripeSecretKey), event);
+      console.log(JSON.stringify({ msg: "stripe event", id: event.id, type: event.type, outcome }));
+      return Response.json({ received: true, outcome });
+    } catch (e) {
+      // Not recorded as processed: Stripe sends it again later.
+      console.error(
+        JSON.stringify({ msg: "stripe event failed", id: event.id, type: event.type, error: e instanceof Error ? e.message : String(e) }),
+      );
+      return Response.json({ error: "processing_failed" }, { status: 500 });
+    }
+  });
+}

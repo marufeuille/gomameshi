@@ -25,6 +25,14 @@ export interface OptionalBindings {
    * without losing them.
    */
   TRIAL_HASH_PEPPER?: string;
+  /** Stripe secret key (sk_test_... / sk_live_...), saas only. */
+  STRIPE_SECRET_KEY?: string;
+  /** Signing secret of the Stripe Webhook endpoint (whsec_...). */
+  STRIPE_WEBHOOK_SECRET?: string;
+  /** The Price of the monthly plan (price_...). */
+  STRIPE_PRICE_ID?: string;
+  /** That Price in yen, tax included, as shown before checkout (e.g. "290"). */
+  PLAN_MONTHLY_YEN?: string;
 }
 
 export type AppEnv = Env & OptionalBindings;
@@ -80,6 +88,40 @@ export function saasConfig(env: AppEnv): { ok: true; config: SaasConfig } | { ok
       sessionSecret: env.SESSION_SECRET!,
       pepper: env.TRIAL_HASH_PEPPER!,
       origin,
+    },
+  };
+}
+
+export interface BillingConfig {
+  stripeSecretKey: string;
+  webhookSecret: string;
+  priceId: string;
+  /** Shown on the account page and in /mcp's messages; must match the Stripe Price. */
+  monthlyYen: number;
+}
+
+/**
+ * The Stripe settings, or the names of the missing ones. Sign-in and trials
+ * work without them; checkout, the customer portal and the Webhook answer
+ * 503 until they are set.
+ */
+export function billingConfig(env: AppEnv): { ok: true; config: BillingConfig } | { ok: false; missing: string[] } {
+  const missing: string[] = [];
+  if (!env.STRIPE_SECRET_KEY?.startsWith("sk_") && !env.STRIPE_SECRET_KEY?.startsWith("rk_")) {
+    missing.push("STRIPE_SECRET_KEY");
+  }
+  if (!env.STRIPE_WEBHOOK_SECRET?.startsWith("whsec_")) missing.push("STRIPE_WEBHOOK_SECRET");
+  if (!env.STRIPE_PRICE_ID?.startsWith("price_")) missing.push("STRIPE_PRICE_ID");
+  const yen = Number(env.PLAN_MONTHLY_YEN);
+  if (!/^\d+$/.test(env.PLAN_MONTHLY_YEN ?? "") || !Number.isSafeInteger(yen) || yen <= 0) missing.push("PLAN_MONTHLY_YEN");
+  if (missing.length > 0) return { ok: false, missing };
+  return {
+    ok: true,
+    config: {
+      stripeSecretKey: env.STRIPE_SECRET_KEY!,
+      webhookSecret: env.STRIPE_WEBHOOK_SECRET!,
+      priceId: env.STRIPE_PRICE_ID!,
+      monthlyYen: yen,
     },
   };
 }
