@@ -11,7 +11,7 @@ export default defineConfig({
       return {
         wrangler: { configPath: "./wrangler.jsonc" },
         miniflare: {
-          bindings: { TEST_MIGRATIONS: migrations },
+          bindings: { TEST_MIGRATIONS: migrations, ACCESS_DEV_BYPASS: "1" },
         },
       };
     }),
