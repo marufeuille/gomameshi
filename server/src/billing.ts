@@ -87,16 +87,24 @@ export function mcpAccess(a: Account, now = Date.now()): McpAccess {
 
 /** What /mcp tells the AI (and so the person) when it refuses a tool call. */
 export function deniedMessage(reason: DenyReason, a: Account, accountUrl: string, monthlyYen: number | null): string {
+  const plan = monthlyYen != null ? `月額${monthlyYen.toLocaleString("ja-JP")}円（税込）` : "有料プラン";
+  if (reason === "no_plan") {
+    return `ごまめしをご利用いただくには、アカウント画面から${plan}のご契約が必要です。\nアカウント画面: ${accountUrl}`;
+  }
   const head = {
     trial_ended: "ごまめしの無料トライアル期間が終了しています。",
-    comp_ended: "ごまめしの無料ご招待の期間が終了しています。",
+    comp_ended: "ごまめしの招待による無料利用が終了しています。",
     canceled: "ごまめしのご契約が終了しています。",
-    no_plan: "ごまめしをご利用いただくには、ご契約が必要です。",
   }[reason];
   const kept =
-    a.graceEndsAt != null ? `これまでの記録は${jstDate(a.graceEndsAt)}まで保存しています。` : "";
-  const plan = monthlyYen != null ? `月額${monthlyYen.toLocaleString("ja-JP")}円（税込）で` : "";
-  return `${head}${kept}続けてご利用いただくには、アカウント画面から${plan}ご契約ください。\nアカウント画面: ${accountUrl}`;
+    a.graceEndsAt != null
+      ? `\nこれまでの記録は ${jstDate(a.graceEndsAt)} まで保管されます（期限を過ぎると削除されます）。`
+      : "";
+  const cta =
+    reason === "canceled"
+      ? `\n再開するには、アカウント画面から${plan}でご契約ください。`
+      : `\n続けてご利用いただくには、アカウント画面から${plan}でご契約ください。`;
+  return `${head}${kept}${cta}\nアカウント画面: ${accountUrl}`;
 }
 
 const SETTLE_SQL = `UPDATE users SET
@@ -248,8 +256,6 @@ export function subscriptionOfEvent(event: StripeEvent): { subscriptionId: strin
   }
 }
 
-type BillingRow = AccountRow & { stripe_subscription_status: StripeSubscriptionStatus | null };
-
 export type SyncOutcome =
   | "updated"
   /** No account has this subscription or customer. */
@@ -265,14 +271,13 @@ export type SyncOutcome =
   /** An older view of a subscription that has since ended. */
   | "stale";
 
-async function findBillingRow(db: D1Database, sub: StripeSubscription, accountId: string | null): Promise<BillingRow | null> {
-  const cols = `${ACCOUNT_COLUMNS}, stripe_subscription_status`;
+async function findBillingRow(db: D1Database, sub: StripeSubscription, accountId: string | null): Promise<AccountRow | null> {
   const id = sub.metadata?.user_id ?? accountId;
   if (id) {
-    const byId = await db.prepare(`SELECT ${cols} FROM users WHERE id = ?`).bind(id).first<BillingRow>();
+    const byId = await db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM users WHERE id = ?`).bind(id).first<AccountRow>();
     if (byId) return byId;
   }
-  return db.prepare(`SELECT ${cols} FROM users WHERE stripe_customer_id = ?`).bind(sub.customer).first<BillingRow>();
+  return db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM users WHERE stripe_customer_id = ?`).bind(sub.customer).first<AccountRow>();
 }
 
 /**

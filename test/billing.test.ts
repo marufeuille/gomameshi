@@ -14,6 +14,7 @@ import {
   settleLapsedAccounts,
   uncompAccount,
 } from "../server/src/billing";
+import { jstDateTime } from "../server/src/html";
 import { createSession } from "../server/src/session";
 import {
   signStripePayload,
@@ -431,7 +432,7 @@ describe("checkout and portal", () => {
     await env.DB.prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?").bind(Date.now() + 47 * 3_600_000, a.id).run();
     const jar = await signedIn(a);
     const page = await accountPage(jar);
-    expect(page.html).toContain("お支払いはお申し込み日から始まります");
+    expect(page.html).toContain("初回のお支払い: お申し込み時（残りの無料期間は終了となります）");
     expect((await checkout(jar)).status).toBe(303);
     expect(stripe.checkouts[0]!.has("subscription_data[trial_end]")).toBe(false);
   });
@@ -475,13 +476,42 @@ describe("checkout and portal", () => {
     expect(stripe.portals[0]!.get("return_url")).toBe(`${ORIGIN}/account`);
   });
 
-  it("has no portal before there is a Stripe customer", async () => {
-    const jar = await signedIn(await newAccount());
-    const { html, csrf } = await accountPage(jar);
-    expect(html).not.toContain('action="/billing/portal"');
-    const res = await postForm(jar, "/billing/portal", { csrf });
-    expect(res.headers.get("location")).toBe("/account");
+  it("has no portal before there is a Stripe subscription, even after starting checkout", async () => {
+    const a = await newAccount();
+    const jar = await signedIn(a);
+    const before = await accountPage(jar);
+    expect(before.html).not.toContain('action="/billing/portal"');
+    const resBefore = await postForm(jar, "/billing/portal", { csrf: before.csrf });
+    expect(resBefore.headers.get("location")).toBe("/account");
     expect(stripe.portals).toHaveLength(0);
+
+    // Abandoned checkout: stripeCustomerId exists, stripeSubscriptionId is still null.
+    await checkout(jar);
+    const after = await accountPage(jar);
+    expect(after.html).not.toContain('action="/billing/portal"');
+    const resAfter = await postForm(jar, "/billing/portal", { csrf: after.csrf });
+    expect(resAfter.headers.get("location")).toBe("/account");
+    expect(stripe.portals).toHaveLength(0);
+  });
+
+  it("shows pending notice before webhook and thank-you notice once active on ?checkout=done", async () => {
+    const a = await newAccount();
+    const jar = await signedIn(a);
+    await checkout(jar);
+
+    const pending = await (await call("/account?checkout=done", { headers: { cookie: jar.header() } })).text();
+    expect(pending).toContain("反映まで数秒かかる場合があります");
+    expect(pending).not.toContain("ご契約ありがとうございます");
+
+    await completeCheckout(a, "active");
+    const active = await (await call("/account?checkout=done", { headers: { cookie: jar.header() } })).text();
+    expect(active).toContain("ご契約ありがとうございます。");
+    expect(active).not.toContain("反映まで数秒かかる場合があります");
+  });
+
+  it("formats JST date-time with 24-hour clock", () => {
+    expect(jstDateTime(Date.UTC(2026, 11, 26, 15, 0))).toBe("2026年12月27日 00:00 JST");
+    expect(jstDateTime(Date.UTC(2026, 11, 26, 21, 25))).toBe("2026年12月27日 06:25 JST");
   });
 });
 
@@ -500,6 +530,10 @@ describe("the whole life of a subscription", () => {
     expect(r.stripe_subscription_id).toBe(sub.id);
     expect(r.grace_ends_at).toBeNull();
     expect(r.current_period_end).toBe(sub.items!.data[0]!.current_period_end! * 1000);
+    const trialingSubHtml = (await accountPage(jar)).html;
+    expect(trialingSubHtml).toContain("無料トライアル中（有料プラン申し込み済み）");
+    expect(trialingSubHtml).toContain("課金が始まります");
+    expect(trialingSubHtml).not.toContain("次回のお支払い日時");
     await expectAllowed(token);
 
     // Renewal.
@@ -514,7 +548,10 @@ describe("the whole life of a subscription", () => {
     r = (await row(a.id))!;
     expect(r.billing_status).toBe("active");
     expect(r.cancel_at_period_end).toBe(1);
-    expect((await accountPage(jar)).html).toContain("自動更新されません");
+    const cancelingHtml = (await accountPage(jar)).html;
+    expect(cancelingHtml).toContain("ご契約中（解約予約済み）");
+    expect(cancelingHtml).toContain("以降の請求はありません");
+    expect(cancelingHtml).toContain("JST");
     await expectAllowed(token);
 
     // The period ends.
@@ -531,7 +568,10 @@ describe("the whole life of a subscription", () => {
     const list = await mcp(token, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
     expect(list.status).toBe(200);
     expect(await list.text()).toContain("get_profile");
-    expect((await accountPage(jar)).html).toContain("記録の自動削除予定日");
+    const canceledHtml = (await accountPage(jar)).html;
+    expect(canceledHtml).toContain("まで保管されます");
+    expect(canceledHtml).toContain("お支払い履歴・領収書");
+    expect(canceledHtml).not.toContain("お支払い・契約の管理");
 
     // Subscribe again: billed at once, a new subscription.
     expect((await checkout(jar)).status).toBe(303);
@@ -583,6 +623,19 @@ describe("the whole life of a subscription", () => {
     sub.status = "active";
     await sendEvent("customer.subscription.updated", { ...sub });
     expect((await row(a.id))!.billing_status).toBe("active");
+  });
+
+  it("shows no-charge copy when a Stripe-trialing subscription is canceled early", async () => {
+    const a = await newAccount();
+    const jar = await signedIn(a);
+    await checkout(jar);
+    const sub = await completeCheckout(a, "trialing");
+    sub.cancel_at_period_end = true;
+    await sendEvent("customer.subscription.updated", { ...sub });
+
+    const html = (await accountPage(jar)).html;
+    expect(html).toContain("無料トライアル中（解約予約済み）");
+    expect(html).toContain("課金は発生しません。");
   });
 });
 
@@ -708,7 +761,16 @@ describe("the /mcp billing gate", () => {
     const body = (await batch.json()) as { error: string; account_url: string };
     expect(body.error).toBe("subscription_required");
     expect(body.account_url).toBe(`${ORIGIN}/account`);
-    expect(await expectRefused(token)).toContain("ご契約が必要です");
+    const noPlanMessage = await expectRefused(token);
+    expect(noPlanMessage).toContain("ご契約が必要です");
+    expect(noPlanMessage).not.toContain("これまでの記録は");
+    expect(noPlanMessage).not.toContain("続けてご利用いただくには");
+
+    const jar = await signedIn(a);
+    const noPlanHtml = (await accountPage(jar)).html;
+    expect(noPlanHtml).toContain("未契約");
+    expect(noPlanHtml).toContain("無料トライアルは初回のみ");
+    expect(noPlanHtml).not.toContain("保管されます");
   });
 
   it("is bypassed in selfhost mode", async () => {
@@ -783,13 +845,13 @@ describe("comped accounts", () => {
     await expectAllowed(token);
     const jar = await signedIn(a);
     const page = await accountPage(jar);
-    expect(page.html).toContain("無料ご招待でご利用中");
+    expect(page.html).toContain("無料利用中（招待");
     expect(page.html).not.toContain('action="/billing/checkout"');
     expect((await postForm(jar, "/billing/checkout", { csrf: page.csrf, agree: "1" })).headers.get("location")).toBe("/account");
 
     const lapsed = Date.now() - 1000;
     await env.DB.prepare("UPDATE users SET comp_until = ? WHERE id = ?").bind(lapsed, a.id).run();
-    expect(await expectRefused(token)).toContain("無料ご招待の期間が終了しています");
+    expect(await expectRefused(token)).toContain("招待による無料利用が終了しています");
     const r = (await row(a.id))!;
     expect(r.billing_status).toBe("expired");
     expect(r.grace_ends_at).toBe(lapsed + 30 * DAY);

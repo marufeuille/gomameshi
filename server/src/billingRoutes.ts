@@ -76,7 +76,7 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     if (got.form.get("agree") !== "1") {
       return page(
         "ごまめし",
-        '<p class="warn">お申し込み内容への同意が確認できませんでした。</p><p><a href="/account">アカウントへ戻る</a></p>',
+        '<p class="warn">確認欄にチェックを入れてからお進みください。</p><p><a href="/account">アカウントへ戻る</a></p>',
         400,
       );
     }
@@ -113,7 +113,7 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
     const customerId = got.session.account.stripeCustomerId;
-    if (!customerId) return redirect("/account", undefined, 303);
+    if (!customerId || !got.session.account.stripeSubscriptionId) return redirect("/account", undefined, 303);
     try {
       return redirect(await createPortalSession(stripeClient(billing.stripeSecretKey), customerId, cfg.origin), undefined, 303);
     } catch (e) {

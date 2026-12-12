@@ -14,7 +14,7 @@ import { signInWithGoogle, type Account } from "./accounts";
 import { checkoutPlan, settleAccount } from "./billing";
 import { appMode, billingConfig, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
-import { escapeHtml, jstDate, page, redirect } from "./html";
+import { escapeHtml, jstDate, jstDateTime, page, redirect } from "./html";
 import {
   checkCsrfToken,
   clearSessionCookie,
@@ -47,7 +47,7 @@ const stateCookie = (value: string, maxAge: number) =>
   `${STATE_COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
 
 export const misconfigured = () =>
-  page("ごまめし", "<p>サーバーの設定が完了していません。しばらくしてからお試しください。</p>", 503);
+  page("ごまめし", "<p>現在ご利用いただけません。しばらくしてからお試しください。</p>", 503);
 
 /** The saas settings, or the 503 page when anything is missing. */
 export function requireSaas(c: C): SaasConfig | Response {
@@ -63,51 +63,72 @@ export function signInPath(returnTo: string): string {
   return `/auth/google?${new URLSearchParams({ return_to: returnTo })}`;
 }
 
+const isReSignupWithoutTrial = (a: Account, now: number) =>
+  a.billingStatus === "expired" && a.trialEndsAt == null && !(a.compUntil != null && a.compUntil <= now);
+
 export function statusLine(account: Account, now = Date.now()): string {
   switch (account.billingStatus) {
     case "trialing":
       return account.trialEndsAt != null && now < account.trialEndsAt
-        ? `無料トライアル中（${jstDate(account.trialEndsAt)}まで）`
-        : "無料トライアルは終了しました";
+        ? `無料トライアル中（${jstDateTime(account.trialEndsAt)} まで）`
+        : "無料トライアル終了";
     case "active":
-      return "ご契約中";
+      if (account.stripeSubscriptionStatus === "trialing") {
+        return account.cancelAtPeriodEnd
+          ? "無料トライアル中（解約予約済み）"
+          : "無料トライアル中（有料プラン申し込み済み）";
+      }
+      return account.cancelAtPeriodEnd ? "ご契約中（解約予約済み）" : "ご契約中";
     case "past_due":
-      return "お支払いが確認できていません";
+      return "お支払いの確認が必要です";
     case "canceled":
-      return "ご契約は終了しました";
+      return "解約済み";
     case "expired":
-      if (account.compUntil != null && account.compUntil <= now) return "無料ご招待の期間は終了しました";
-      return account.trialEndsAt == null
-        ? "無料トライアルは既にご利用済みです"
-        : "無料トライアルは終了しました";
+      if (account.compUntil != null && account.compUntil <= now) return "招待による無料利用は終了しました";
+      return account.trialEndsAt == null ? "未契約" : "無料トライアル終了";
     case "comped":
-      if (account.compUntil == null) return "無料ご招待でご利用中";
+      if (account.compUntil == null) return "無料利用中（招待）";
       return now < account.compUntil
-        ? `無料ご招待でご利用中（${jstDate(account.compUntil)}まで）`
-        : "無料ご招待の期間は終了しました";
+        ? `無料利用中（招待・${jstDateTime(account.compUntil)} まで）`
+        : "招待による無料利用は終了しました";
     default:
       return "";
   }
 }
 
 /** Dates that matter for this account: renewal, end of trial or comp, data deletion. */
-export function accountDetails(a: Account, now = Date.now()): string {
+export function accountDetails(a: Account, now = Date.now(), monthlyYen: number | null = null): string {
   const lines: string[] = [];
-  if ((a.billingStatus === "active" || a.billingStatus === "past_due") && a.currentPeriodEnd != null) {
+  if (a.billingStatus === "active" && a.stripeSubscriptionStatus === "trialing") {
+    if (a.currentPeriodEnd != null) {
+      if (a.cancelAtPeriodEnd) {
+        lines.push(`${jstDateTime(a.currentPeriodEnd)} まで無料でご利用いただけます。課金は発生しません。`);
+      } else {
+        const price = monthlyYen != null ? `月額${monthlyYen.toLocaleString("ja-JP")}円（税込）` : "有料プラン";
+        lines.push(`${jstDateTime(a.currentPeriodEnd)} まで無料でご利用いただけます。以降、${price}の課金が始まります。`);
+      }
+    }
+  } else if ((a.billingStatus === "active" || a.billingStatus === "past_due") && a.currentPeriodEnd != null) {
     lines.push(
       a.cancelAtPeriodEnd
-        ? `ご契約は${jstDate(a.currentPeriodEnd)}に終了します（自動更新されません）`
-        : `次回の更新日: ${jstDate(a.currentPeriodEnd)}`,
+        ? `${jstDateTime(a.currentPeriodEnd)} までご利用いただけます。以降の請求はありません。`
+        : `次回のお支払い日時: ${jstDateTime(a.currentPeriodEnd)}`,
     );
   }
   if (a.billingStatus === "past_due") {
-    lines.push('<span class="warn">お支払い方法をご確認ください。決済が確認できないままだと、ご契約は終了します。</span>');
+    lines.push(
+      '<span class="warn">現在もご利用いただけますが、決済が確認できないまま期限を過ぎると解約となります。「お支払い・契約の管理」からお支払い方法をご確認ください。</span>',
+    );
   }
   if (a.billingStatus === "comped" && a.cancelAtPeriodEnd && a.currentPeriodEnd != null && a.currentPeriodEnd > now) {
-    lines.push(`以前の有料プランは${jstDate(a.currentPeriodEnd)}に終了し、それ以降の請求はありません`);
+    lines.push("以前の有料プランは解約済みです（以降の請求はありません）。");
   }
-  if ((a.billingStatus === "expired" || a.billingStatus === "canceled") && a.graceEndsAt != null) {
-    lines.push(`記録の自動削除予定日: ${jstDate(a.graceEndsAt)}（それまでにご契約いただければ記録はそのまま使えます）`);
+  if (isReSignupWithoutTrial(a, now)) {
+    lines.push("ご利用いただくには有料プランのご契約が必要です（無料トライアルは初回のみ）。");
+  } else if ((a.billingStatus === "expired" || a.billingStatus === "canceled") && a.graceEndsAt != null) {
+    lines.push(
+      `これまでの記録は ${jstDate(a.graceEndsAt)} まで保管されます。期限を過ぎると削除されますが、それまでにご契約いただければそのまま引き継げます。`,
+    );
   }
   return lines.map((l) => `<p>${l}</p>`).join("");
 }
@@ -119,22 +140,30 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
   const parts: string[] = [];
   const plan = checkoutPlan(a, now);
   if (plan.ok) {
-    const start =
+    const inTrial = a.billingStatus === "trialing" && a.trialEndsAt != null && now < a.trialEndsAt;
+    const firstCharge =
       plan.trialEnd != null
-        ? `お支払いは無料トライアルが終わる${jstDate(plan.trialEnd * 1000)}から始まります（それまでは無料のままです）`
-        : "お支払いはお申し込み日から始まります";
+        ? `初回のお支払い: ${jstDateTime(plan.trialEnd * 1000)}（それまでは無料です）`
+        : inTrial
+          ? "初回のお支払い: お申し込み時（残りの無料期間は終了となります）"
+          : "初回のお支払い: お申し込み時";
     parts.push(`<form method="post" action="/billing/checkout" class="box">${token}
-<p><strong>${price}で契約する</strong></p>
-<ul><li>料金: ${price}。毎月自動で更新されます</li>
-<li>${escapeHtml(start)}</li>
-<li>解約はこの画面からいつでもできます。解約しても、お支払い済みの期間の終わりまで使えます</li>
-<li>お支払いは Stripe の画面でカードを登録して行います</li></ul>
-<p><label><input type="checkbox" name="agree" value="1" required> 上記の内容で申し込みます</label></p>
-<button class="approve">申し込む</button></form>`);
+<p><strong>有料プランを申し込む（${price}）</strong></p>
+<ul><li>料金: ${price}／毎月自動更新（最低利用期間はありません）</li>
+<li>お支払い方法: クレジットカードなど（次の決済画面で選択できます）</li>
+<li>${escapeHtml(firstCharge)}</li>
+<li>利用開始: 手続き完了後すぐにご利用いただけます</li>
+<li>解約・返金: アカウント画面からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、日割りや返金はありません</li></ul>
+<p><label><input type="checkbox" name="agree" value="1" required> 上記の内容を確認しました</label></p>
+<button class="approve">お支払い手続きへ進む</button></form>`);
   }
-  if (a.stripeCustomerId) {
+  if (a.stripeCustomerId && a.stripeSubscriptionId) {
+    const portalLabel =
+      a.billingStatus === "active" || a.billingStatus === "past_due"
+        ? "お支払い・契約の管理"
+        : "お支払い履歴・領収書";
     parts.push(`<form method="post" action="/billing/portal">${token}
-<button class="deny">お支払い方法の変更・解約・領収書</button></form>`);
+<button class="deny">${portalLabel}</button></form>`);
   }
   return parts.join("\n");
 }
@@ -264,12 +293,14 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     const billing = billingConfig(c.env);
     const notice =
       c.req.query("checkout") === "done"
-        ? '<p class="box">お申し込みを受け付けました。反映まで少し時間がかかることがあります。</p>'
+        ? account.billingStatus === "active"
+          ? '<p class="box">ご契約ありがとうございます。</p>'
+          : '<p class="box">お申し込みを受け付けました。反映まで数秒かかる場合があります。しばらくしてからページを再読み込みしてください。</p>'
         : "";
     return page(
       "アカウント | ごまめし",
       `<h1>アカウント</h1>
-${notice}<div class="box"><p><strong>${escapeHtml(statusLine(account, now))}</strong></p>${accountDetails(account, now)}</div>
+${notice}<div class="box"><p><strong>${escapeHtml(statusLine(account, now))}</strong></p>${accountDetails(account, now, billing.ok ? billing.config.monthlyYen : null)}</div>
 ${billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : ""}
 ${logoutForm(csrf)}`,
       200,
