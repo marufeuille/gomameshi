@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023"],
+    "types": ["@cloudflare/vitest-plugin/types"],
+    "noEmit": true,
+    "tsBuildInfoFile": "./.tsbuildinfo.test"
+  },
+  "include": ["./**/*.ts", "../server/src/**/*", "../server/worker-configuration.d.ts"]
+}
