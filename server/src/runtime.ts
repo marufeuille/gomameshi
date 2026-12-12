@@ -1,15 +1,14 @@
-// Server-side action runtime: builds the Ctx over D1 and runs one action
-// with its request/response schemas enforced.
+// Server-side action runtime: builds the Ctx over the user's database and
+// runs one action with its request/response schemas enforced.
 
-import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
+import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { z } from "zod";
 import type { ActionsModule, Ctx } from "./sdk";
 
-export function createCtx(d1: D1Database, schema: Record<string, unknown>): Ctx {
-  const db = drizzle(d1, { schema });
+export function createCtx(db: DrizzleSqliteDODatabase<Record<string, unknown>>): Ctx {
   return {
     db: <TSchema extends Record<string, unknown>>() =>
-      db as unknown as DrizzleD1Database<TSchema>,
+      db as unknown as DrizzleSqliteDODatabase<TSchema>,
     invalidateQueries: () => {},
   };
 }

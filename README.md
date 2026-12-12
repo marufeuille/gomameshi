@@ -13,10 +13,10 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 
 | 種類 | ツール |
 |---|---|
-| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
+| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標と利用者のメモ）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
 | 記録 | `log_meal`（食品×量／レシピ×人前／複合料理の構成要素）、`update_meal_log`、`delete_meal_log` |
 | マスタ | `create_food`、`update_food`、`delete_food`、`create_blend_food`、`create_recipe`、`update_recipe`、`delete_recipe` |
-| 目標など | `set_target`、`delete_target`、`save_consumption_group`、`delete_consumption_group` |
+| 目標など | `set_target`、`delete_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |
 
 - 栄養値は「食品マスタの値 × 量」からサーバーが計算する。AI は数値を作らない。
 - 写真の読み取りや栄養価の調べものは各 AI がやる。記録の決まりは MCP の instructions（[skills/meal-logging](skills/meal-logging/SKILL.md) と同じ内容）で全 AI に渡す。
@@ -27,29 +27,33 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 
 | パス | 中身 |
 |---|---|
-| `server/src/worker.ts` | Worker の入口。OAuth 2.1 プロバイダの内側に `/mcp` |
+| `server/src/worker.ts` | Worker の入口。OAuth 2.1 プロバイダの内側に `/mcp`（利用者の UserDb の中で動く） |
+| `server/src/userDb.ts` | 利用者ごとのデータベース（Durable Object の SQLite）。エクスポート・削除・取り込み |
+| `server/src/userMigrations.ts` | UserDb のスキーマ。起動時に未適用分だけ自動で当たる |
+| `server/src/catalog.ts` | 共有の食品マスタ（日本食品標準成分表。全利用者が読み取り専用で使う） |
+| `server/src/userData.ts` | スナップショット形式と、単一ユーザー時代の D1 からの移行計画 |
 | `server/src/mcp.ts` | MCP ツール（監査ログ・書き込み制限・日付制限） |
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
 | `server/src/access.ts` | Cloudflare Access の JWT 検証（同意画面の本人確認） |
-| `server/src/actions.ts` | 記録・集計・マスタのロジック（D1 + Drizzle） |
-| `drizzle/` | D1 マイグレーション |
-| `test/` | Vitest（Workers ランタイム上で D1・OAuth・MCP を通しで動かす） |
+| `server/src/actions.ts` | 記録・集計・マスタのロジック（UserDb の SQLite + Drizzle） |
+| `drizzle/` | 単一ユーザー時代の D1 のマイグレーション（移行元。もう増やさない） |
+| `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
+| `test/` | Vitest（Workers ランタイム上で Durable Object・OAuth・MCP を通しで動かす） |
 
 ## 開発
 
 ```sh
 bun install
 bun run check            # typecheck + test
-bun run db:migrate:local
 printf 'ACCESS_DEV_BYPASS=1\nMCP_RESOURCE_URL=http://localhost:8787/mcp\n' > .dev.vars
 bun run dev              # http://localhost:8787/mcp
 ```
 
 ## デプロイ
 
-`main` に入ると GitHub Actions が D1 マイグレーションを当ててから `wrangler deploy` する。手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
+`main` に入ると GitHub Actions が `wrangler deploy` する（UserDb のスキーマは起動時に自動で当たる）。手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
 
 ## データについて
 
-- 個人の食事ログ・目標値などの実データは含まない（D1 にだけある）。
-- 食品マスタの初期データは公的な成分表に基づく（`server/src/foodTableData.ts`）。
+- 個人の食事ログ・目標値などの実データは含まない（利用者ごとの UserDb にだけある）。
+- 共有の食品マスタは公的な成分表に基づく（`server/src/foodTableData.ts`）。

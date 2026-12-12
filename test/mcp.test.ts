@@ -1,3 +1,4 @@
+import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { assertRecentDate } from "../server/src/mcp";
@@ -96,6 +97,17 @@ async function authorize(scope = "read write"): Promise<string> {
   expect(tok.status).toBe(200);
   return ((await tok.json()) as { access_token: string }).access_token;
 }
+
+/** Runs one SQL query inside the self-host UserDb (the single user's data). */
+async function userSql<T>(query: string, ...binds: unknown[]): Promise<T[]> {
+  const stub = env.USER_DB.get(env.USER_DB.idFromName("selfhost"));
+  return runInDurableObject(stub, async (_instance, state) =>
+    state.storage.sql.exec(query, ...binds).toArray() as unknown as T[],
+  );
+}
+
+/** ご飯（精白米）: 食品番号 01088 in the shared catalog, 156 kcal per 100 g. */
+const RICE_ID = 1_001_088;
 
 let rpcId = 0;
 async function rpc(token: string, method: string, params: unknown = {}) {
@@ -218,19 +230,20 @@ describe("OAuth + MCP", () => {
         "create_recipe",
         "set_target",
         "list_audit_logs",
+        "get_profile",
+        "set_note",
       ]),
     );
+    expect(names).not.toContain("import_food_table");
   });
 
   it("records, edits, soft-deletes and audits a meal", async () => {
-    // Seed the staples straight through the action layer's table.
-    await env.DB.prepare(
-      "INSERT INTO foods (name, basis_type, basis_label, kcal, protein_g, fat_g, carbs_g, salt_g, source, default_amount, default_unit, use_count, created_at, updated_at) VALUES ('テスト白米', 'per100g', '100gあたり', 156, 2.5, 0.3, 37.1, 0, 'table', 150, 'g', 0, 0, 0)",
-    ).run();
+    // The composition table is there without any import step.
     const found = await tool<{ foods: Array<{ id: number; name: string }> }>(token, "search_foods", {
-      query: "テスト白米",
+      query: "ご飯",
     });
-    const rice = found.data.foods[0]!;
+    const rice = found.data.foods.find((f) => f.id === RICE_ID)!;
+    expect(rice.name).toBe("ご飯（精白米）");
 
     const custom = await tool<{ id: number }>(token, "create_food", {
       name: "テストプロテインバー",
@@ -294,9 +307,10 @@ describe("OAuth + MCP", () => {
 
     const del = await tool(token, "delete_meal_log", { id: riceId });
     expect(del.isError).toBe(false);
-    const row = await env.DB.prepare("SELECT deleted_at FROM meal_logs WHERE id = ?")
-      .bind(riceId)
-      .first<{ deleted_at: number | null }>();
+    const [row] = await userSql<{ deleted_at: number | null }>(
+      "SELECT deleted_at FROM meal_logs WHERE id = ?",
+      riceId,
+    );
     expect(row?.deleted_at).not.toBeNull();
 
     const listed = await tool<{ entries: Array<{ id: number }> }>(token, "list_meal_logs", {
@@ -323,9 +337,9 @@ describe("OAuth + MCP", () => {
       items: [{ type: "food", foodId: 1, quantity: 1, unit: "g" }],
     });
     expect(old.isError).toBe(true);
-    const failed = await env.DB.prepare(
+    const [failed] = await userSql<{ ok: number }>(
       "SELECT ok FROM audit_logs WHERE tool = 'log_meal' ORDER BY id DESC LIMIT 1",
-    ).first<{ ok: number }>();
+    );
     expect(failed?.ok).toBe(0);
   });
 
@@ -352,12 +366,11 @@ describe("OAuth + MCP", () => {
   });
 
   it("builds a recipe from master foods and logs a serving", async () => {
-    const found = await tool<{ foods: Array<{ id: number }> }>(token, "search_foods", { query: "テスト白米" });
     const recipe = await tool<{ id: number }>(token, "create_recipe", {
       title: "テスト丼",
       servings: 2,
       ingredients: [
-        { name: "ご飯", foodId: found.data.foods[0]!.id, grams: 400 },
+        { name: "ご飯", foodId: RICE_ID, grams: 400 },
         { name: "たれ", foodId: null, grams: 30, manual: { kcal: 60, proteinG: 1, fatG: 0, carbsG: 14, saltG: 2 } },
         { name: "謎の粉", foodId: null, grams: 1 },
       ],
@@ -371,12 +384,111 @@ describe("OAuth + MCP", () => {
     expect(logged.data.entries[0]!.kcal).toBe(Math.round((624 + 60) / 2));
   });
 
+  it("serves the shared catalog read-only, with per-user use counts", async () => {
+    const egg = await tool<{ foods: Array<{ id: number; defaultUnit: string; unitGrams: number }> }>(
+      token,
+      "get_foods",
+      { ids: [1_012_004] },
+    );
+    expect(egg.data.foods[0]).toMatchObject({ defaultUnit: "個", unitGrams: 50 });
+    const logged = await tool<{ entries: Array<{ kcal: number; foodId: number }> }>(token, "log_meal", {
+      date: today,
+      slot: "breakfast",
+      items: [{ type: "food", foodId: 1_012_004, quantity: 2, unit: "個" }],
+    });
+    expect(logged.data.entries[0]).toMatchObject({ foodId: 1_012_004, kcal: 142 });
+    const frequent = await tool<{ foods: Array<{ id: number; useCount: number }> }>(
+      token,
+      "list_frequent_foods",
+      {},
+    );
+    expect(frequent.data.foods.find((f) => f.id === 1_012_004)?.useCount).toBe(1);
+    const [usage] = await userSql<{ use_count: number }>(
+      "SELECT use_count FROM catalog_food_usage WHERE food_id = ?",
+      1_012_004,
+    );
+    expect(usage?.use_count).toBe(1);
+
+    const upd = await tool(token, "update_food", {
+      id: 1_012_004,
+      name: "改ざん",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 1,
+      proteinG: 1,
+      fatG: 1,
+      carbsG: 1,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "g",
+    });
+    expect(upd.isError).toBe(true);
+    expect(upd.text).toContain("公式マスタ");
+    const del = await tool(token, "delete_food", { id: 1_012_004 });
+    expect(del.isError).toBe(true);
+    expect(del.text).toContain("公式マスタ");
+  });
+
+  it("keeps per-user notes and returns them with the targets", async () => {
+    const saved = await tool<{ note: { id: number; content: string } }>(token, "set_note", {
+      key: "portion.rice",
+      category: "portion",
+      content: "ご飯はいつも茶碗1杯 150g",
+    });
+    expect(saved.isError).toBe(false);
+    const replaced = await tool<{ note: { id: number; content: string }; before: { content: string } }>(
+      token,
+      "set_note",
+      { key: "portion.rice", category: "portion", content: "ご飯はいつも 180g" },
+    );
+    expect(replaced.data.note.id).toBe(saved.data.note.id);
+    expect(replaced.data.before.content).toBe("ご飯はいつも茶碗1杯 150g");
+    await tool(token, "set_note", { key: "staple.protein", category: "staple", content: "プロテインは水割り" });
+
+    const profile = await tool<{ notes: Array<{ key: string; content: string }>; targets: unknown }>(
+      token,
+      "get_profile",
+      {},
+    );
+    expect(profile.data.targets).toBeTruthy();
+    expect(profile.data.notes.map((n) => [n.key, n.content])).toEqual([
+      ["portion.rice", "ご飯はいつも 180g"],
+      ["staple.protein", "プロテインは水割り"],
+    ]);
+
+    const missing = await tool(token, "set_note", { key: "habit.x", category: "habit" });
+    expect(missing.isError).toBe(true);
+
+    const removed = await tool(token, "set_note", { key: "staple.protein", remove: true });
+    expect(removed.isError).toBe(false);
+    const after = await tool<{ notes: Array<{ key: string }> }>(token, "get_profile", {});
+    expect(after.data.notes.map((n) => n.key)).toEqual(["portion.rice"]);
+    const rows = await userSql<{ deleted_at: number | null }>(
+      "SELECT deleted_at FROM user_notes WHERE key = 'staple.protein'",
+    );
+    expect(rows[0]?.deleted_at).not.toBeNull();
+
+    const audit = await tool<{ logs: Array<{ tool: string; ok: boolean }> }>(token, "list_audit_logs", {});
+    expect(audit.data.logs.filter((l) => l.tool === "set_note").map((l) => l.ok)).toEqual([
+      true,
+      false,
+      true,
+      true,
+      true,
+    ]);
+  });
+
   it("refuses writes to a read-only grant", async () => {
     const readOnly = await authorize("read");
     const res = await tool(readOnly, "delete_food", { id: 1 });
     expect(res.isError).toBe(true);
     expect(res.text).toContain("write");
+    const note = await tool(readOnly, "set_note", { key: "k", category: "other", content: "x" });
+    expect(note.isError).toBe(true);
+    expect(note.text).toContain("write");
     const ok = await tool(readOnly, "get_targets", {});
     expect(ok.isError).toBe(false);
+    const profile = await tool(readOnly, "get_profile", {});
+    expect(profile.isError).toBe(false);
   });
 });

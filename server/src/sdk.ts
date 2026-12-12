@@ -1,19 +1,17 @@
 // Minimal replacement for the parts of @hatch/space-sdk this app used.
 //
 // An action is a zod-typed request/response pair plus a handler. The
-// handler gets a Ctx whose db() returns a Drizzle client over D1, so the
-// action bodies in actions.ts run unchanged on Workers.
-//
-// This file is imported (type-only) by the client, so it must not touch
-// Workers globals such as D1Database; those live in runtime.ts.
+// handler gets a Ctx whose db() returns a Drizzle client over the user's
+// own SQLite database (the UserDb Durable Object), so every action only
+// ever sees one user's rows.
 
-import type { DrizzleD1Database } from "drizzle-orm/d1";
+import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { z } from "zod";
 
 export { z };
 
 export interface Ctx {
-  db<TSchema extends Record<string, unknown>>(): DrizzleD1Database<TSchema>;
+  db<TSchema extends Record<string, unknown>>(): DrizzleSqliteDODatabase<TSchema>;
   /**
    * Kept for source compatibility with the Space runtime. The client
    * refetches through React Query after every mutation, so there is

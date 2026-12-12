@@ -59,9 +59,6 @@ jobs:
           bun-version-file: package.json
       - if: steps.ready.outputs.ok == 'true'
         run: bun install --frozen-lockfile
-      - name: Apply D1 migrations
-        if: steps.ready.outputs.ok == 'true'
-        run: bunx wrangler d1 migrations apply DB --remote
       - name: Ensure Cloudflare Access protects the consent page
         id: access
         if: steps.ready.outputs.ok == 'true'

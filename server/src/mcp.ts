@@ -7,11 +7,14 @@
 // - is recorded in audit_logs (who, which tool, input, result or error),
 // - removes rows by soft delete only (deleted_at), never by DELETE.
 // Meal-log writes are limited to the last 7 days (6 days ago – today, JST).
+//
+// The server runs inside one user's UserDb Durable Object and is handed
+// that user's database, so a tool can only ever reach the caller's rows.
 
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { and, desc, eq, gte, isNull } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/d1";
+import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { Actions } from "./actions";
@@ -95,9 +98,10 @@ function sanitize(value: unknown): unknown {
   return value;
 }
 
-export function buildServer(grant: Grant): McpServer {
-  const db = drizzle(env.DB, { schema });
-  const ctx = createCtx(env.DB, schema);
+export type UserDatabase = DrizzleSqliteDODatabase<typeof schema>;
+
+export function buildServer(grant: Grant, db: UserDatabase): McpServer {
+  const ctx = createCtx(db as DrizzleSqliteDODatabase<Record<string, unknown>>);
 
   async function call<K extends ActionName>(
     name: K,
@@ -245,7 +249,7 @@ export function buildServer(grant: Grant): McpServer {
     {
       title: "食品マスタの検索",
       description:
-        "食品マスタ（日本食品標準成分表の全食品＋登録した市販品など）を名前の部分一致で探す。よく使う順。source で出どころを絞り、offset と limit（既定20・最大100）でページ送りする。total は該当件数。",
+        "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前の部分一致で探す。よく使う順。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。",
       inputSchema: z.object({
         query: z.string().max(100).optional(),
         source: z.enum(["table", "label", "manual", "ai", "blend"]).optional(),
@@ -342,6 +346,25 @@ export function buildServer(grant: Grant): McpServer {
       annotations: readOnly,
     },
     () => read(() => call("listConsumptionGroups", {})),
+  );
+
+  server.registerTool(
+    "get_profile",
+    {
+      title: "利用者のプロフィール",
+      description:
+        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・ポーションの既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。",
+      inputSchema: z.object({}),
+      annotations: readOnly,
+    },
+    () =>
+      read(async () => {
+        const [targets, { notes }] = await Promise.all([
+          call("getSettings", {}),
+          call("listUserNotes", {}),
+        ]);
+        return { targets, notes };
+      }),
   );
 
   server.registerTool(
@@ -764,18 +787,21 @@ export function buildServer(grant: Grant): McpServer {
   );
 
   server.registerTool(
-    "import_food_table",
+    "set_note",
     {
-      title: "成分表を取り込む",
+      title: "メモを保存",
       description:
-        "日本食品標準成分表（八訂）増補2023 の全食品（約2,500件、100gあたり）を食品マスタに入れる。食品番号で冪等で、登録済みの市販品などには触れない。新しい環境の初期設定で1回だけ使う。",
-      inputSchema: z.object({}),
-      annotations: additive,
+        "利用者ごとのメモを key で追加・置き換えする（remove: true で削除。論理削除）。常用品（staple）・量の既定（portion、例: ご飯はいつも茶碗1杯 150g）・記録の癖（habit）など、どの AI でも同じに記録するための前提だけを書く。病名・健診や検査の結果・医師などの指導は書かない。",
+      inputSchema: Actions.setUserNote.request,
+      annotations: changing,
     },
-    () =>
-      write("import_food_table", {}, "food", async () => ({
-        result: await call("importFoodTable", {}),
-      })),
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("set_note", args, "user_note", async () => {
+        const result = await call("setUserNote", args);
+        return { result, targetId: result.note?.id ?? result.before?.id ?? null };
+      });
+    },
   );
 
   return server;
@@ -791,4 +817,7 @@ function grantOf(authInfo: AuthInfo | undefined): Grant {
   };
 }
 
-export const mcpHandler = createMcpHandler((ctx) => buildServer(grantOf(ctx.authInfo)));
+/** The MCP endpoint over one user's database. */
+export function createUserMcpHandler(db: UserDatabase) {
+  return createMcpHandler((ctx) => buildServer(grantOf(ctx.authInfo), db));
+}

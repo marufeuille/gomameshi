@@ -1,6 +1,13 @@
-// Drizzle schema for 食事とPFC.
+// Drizzle schema for one user's database (the UserDb Durable Object's
+// SQLite). Every table here belongs to exactly one user; the DO boundary
+// is the tenant boundary, so no table carries a user id column.
+// The SQL that creates these tables is in userMigrations.ts — keep the two
+// in step.
 //
-// foods: the food master. Nutrient values are stored per basis —
+// foods: the foods this user registered (label, ai, manual, blend), ids
+//   1 … 999_999. Composition-table foods are not stored here; they come
+//   from the shared catalog (catalog.ts, ids from 1_000_000). Nutrient
+//   values are stored per basis —
 //   basisType 'per100g' → values are per 100 g
 //   basisType 'serving' → values are per 1 serving (see basisLabel,
 //   e.g. "1食分（200g）あたり")
@@ -49,9 +56,8 @@ export const foods = sqliteTable("foods", {
   // values were taken from. Null for other sources.
   sourceName: text("source_name"),
   sourceUrl: text("source_url"),
-  // Composition-table number （食品番号， e.g. "06153") for foods that come
-  // from 日本食品標準成分表 (source = 'table'); null for user-registered
-  // foods. Unique when present — the full-table import keys on it.
+  // Composition-table number （食品番号）. Always null for foods created
+  // here; kept for rows carried over from the single-user database.
   tableNo: text("table_no"),
   defaultAmount: real("default_amount").notNull(),
   defaultUnit: text("default_unit").notNull(),
@@ -74,6 +80,7 @@ export const mealLogs = sqliteTable("meal_logs", {
   slot: text("slot", {
     enum: ["breakfast", "lunch", "dinner", "snack"],
   }).notNull(),
+  // A user food (< 1_000_000) or a catalog food (>= 1_000_000).
   foodId: integer("food_id"),
   foodName: text("food_name").notNull(),
   quantity: real("quantity").notNull(),
@@ -194,156 +201,6 @@ export const recipes = sqliteTable("recipes", {
   deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });
 
-// recipe_imports: one in-flight (or finished) recipe estimation started
-// from a URL or a photo. URL imports run as a background agent task (the
-// action runtime cannot open pages), which reports back through
-// completeRecipeImport; photo imports are filled synchronously by
-// importRecipeFromPhoto. The matched draft is stored as JSON until the
-// user confirms it in the editor and it becomes a recipe via saveRecipe.
-export const recipeImports = sqliteTable("recipe_imports", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  kind: text("kind", { enum: ["url", "photo"] }).notNull(),
-  sourceUrl: text("source_url"),
-  status: text("status", {
-    enum: ["pending", "ready", "failed"],
-  }).notNull(),
-  error: text("error"),
-  draftJson: text("draft_json"),
-  // Progress reported by the background URL-import agent, same shape
-  // as food_research_jobs: a short free-text note plus the stage enum
-  // ('opening_page' / 'extracting' / 'saving') enforced by the
-  // reportRecipeImportProgress request schema. Photo imports are
-  // synchronous and never report. Null until the agent's first report.
-  progress: text("progress"),
-  progressStage: text("progress_stage", {
-    enum: ["opening_page", "extracting", "saving"],
-  }),
-  createdAt: integer("created_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
-
-// food_research_jobs: one in-flight (or finished) deep food research
-// started when the fast snippet-based lookup (lookupFoodInfo) cannot
-// confirm values — search-result snippets often lack the manufacturer's
-// full 栄養成分表示 (e.g. BASE BREAD: the official shop page never
-// surfaces with its table in the snippets). A background agent task
-// opens the manufacturer's pages directly and reports back through
-// completeDeepFoodResearch, which upserts the outcome into
-// food_research; the client polls getDeepFoodResearch.
-export const foodResearchJobs = sqliteTable("food_research_jobs", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  queryName: text("query_name").notNull(),
-  queryNorm: text("query_norm").notNull(),
-  status: text("status", {
-    enum: ["pending", "ready", "failed"],
-  }).notNull(),
-  error: text("error"),
-  // Latest progress note reported by the research agent while it works
-  // (e.g. 「公式ショップの商品ページを開きました」), so the UI can show
-  // what the ~1-2 minute background job is doing instead of a bare
-  // spinner. Null until the agent's first report.
-  progress: text("progress"),
-  // Which stage of the research the latest progress report belongs to
-  // (enum enforced by the reportDeepFoodResearchProgress request
-  // schema): 'searching' (looking for the official site), 'opening_page'
-  // (a page was opened), 'reading_table' (the nutrition table was
-  // confirmed), 'saving' (about to report the result). The free-text
-  // note alone could not be grouped or checked; the stage makes the
-  // agent's position in the flow machine-readable. Null until the
-  // agent's first staged report (jobs reported before this column
-  // existed stay null).
-  progressStage: text("progress_stage", {
-    enum: ["searching", "opening_page", "reading_table", "saving"],
-  }),
-  createdAt: integer("created_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
-
-// assist_proposals: durable cache of successful AI-assist proposals
-// (「AIアシスト記録」), keyed by the normalized input text — the same
-// caching philosophy as food_research for lookups. The assist flow
-// stacks up to three model calls (parse → select → decompose), each
-// sampled and each slow; before this cache existed, EVERY attempt at
-// a dish like 「たまごスープ 1杯」 re-rolled all of them, and a slow
-// or unlucky draw ended in a timeout 'none' even though the same
-// input had succeeded before. Only successful proposals (status 'ok'
-// or 'decomposed') are stored, as the full assistOut JSON; 'none' is
-// never cached, so a failed input always gets a fresh attempt. The
-// stored food snapshots can go stale if a food is later edited —
-// logging always recomputes from the live master, so a stale cache
-// entry can only affect the preview, never the recorded values.
-export const assistProposals = sqliteTable("assist_proposals", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  queryNorm: text("query_norm").notNull().unique(),
-  originalText: text("original_text").notNull(),
-  resultJson: text("result_json").notNull(),
-  createdAt: integer("created_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
-
-// food_research: the durable record of every AI lookup (「AIで調べる」).
-// One row per normalized query name, whether a trustworthy source was
-// found or not. A repeat lookup for the same name returns the stored
-// record instead of searching again; the user can force a fresh search.
-// Nutrient columns are null for status 'not_found'.
-export const foodResearch = sqliteTable("food_research", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  queryName: text("query_name").notNull(),
-  queryNorm: text("query_norm").notNull().unique(),
-  // Maker/brand name for this lookup （メーカー名）: the value the user
-  // typed in the split maker field, or the maker the research confirmed
-  // or inferred from the source. Part of the record's match precision
-  // (a record stored for a different maker is not reused for a lookup
-  // naming another maker), but never a hard filter. Null for records
-  // stored before this column existed — those keep matching any lookup
-  // for the same product name, as before.
-  maker: text("maker"),
-  status: text("status", { enum: ["found", "not_found"] }).notNull(),
-  name: text("name"),
-  basisType: text("basis_type"),
-  basisLabel: text("basis_label"),
-  servingGrams: real("serving_grams"),
-  kcal: real("kcal"),
-  proteinG: real("protein_g"),
-  fatG: real("fat_g"),
-  carbsG: real("carbs_g"),
-  saltG: real("salt_g"),
-  // Micronutrients found in the source (null when the source does not
-  // state them — never guessed).
-  fiberG: real("fiber_g"),
-  potassiumMg: real("potassium_mg"),
-  calciumMg: real("calcium_mg"),
-  magnesiumMg: real("magnesium_mg"),
-  ironMg: real("iron_mg"),
-  vitaminDMcg: real("vitamin_d_mcg"),
-  vitaminB1Mg: real("vitamin_b1_mg"),
-  vitaminB2Mg: real("vitamin_b2_mg"),
-  vitaminB6Mg: real("vitamin_b6_mg"),
-  vitaminB12Mcg: real("vitamin_b12_mcg"),
-  folateMcg: real("folate_mcg"),
-  vitaminCMg: real("vitamin_c_mg"),
-  sourceName: text("source_name"),
-  sourceUrl: text("source_url"),
-  createdAt: integer("created_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
-
 // consumption_groups: named sets of foods the user wants to total
 // together in the 消費ペース view (e.g. 「ソイ系」 = several soy protein
 // products bought in parallel, or a replacement candidate set). Only
@@ -365,22 +222,6 @@ export const consumptionGroups = sqliteTable("consumption_groups", {
   deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });
 
-// ai_metrics: durable counters for the AI-call layer, keyed by a dotted
-// name (e.g. "assist_pick.attempts", "assist_pick.schema_failures",
-// "deep_research.expired"). The flows' failure/ retry/ expiry rates
-// were previously invisible — there was no way to tell whether schema
-// hardening actually reduced failures — so every inference attempt,
-// schema-validation failure, retry, background-job expiry and stored-
-// JSON version mismatch increments a counter here. Read via the
-// getAiMetrics action. Counts only ever grow; nothing resets them.
-export const aiMetrics = sqliteTable("ai_metrics", {
-  key: text("key").primaryKey(),
-  count: integer("count").notNull().default(0),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
-
 // audit_logs: one row per MCP write — who (OAuth user and client), which
 // tool, the target row, the input as given and the result.
 export const auditLogs = sqliteTable("audit_logs", {
@@ -394,4 +235,32 @@ export const auditLogs = sqliteTable("audit_logs", {
   inputJson: text("input_json").notNull(),
   resultJson: text("result_json"),
   ok: integer("ok").notNull(),
+});
+
+// catalog_food_usage: this user's use of shared-catalog foods. The catalog
+// itself is read-only and shared, so the per-user counters that `foods`
+// keeps inline for user foods live here, keyed by catalog id.
+export const catalogFoodUsage = sqliteTable("catalog_food_usage", {
+  foodId: integer("food_id").primaryKey(),
+  useCount: integer("use_count").notNull().default(0),
+  lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+});
+
+// user_notes: the user's standing notes for whoever records for them —
+// usual portions, staple products, habits (「ご飯はいつも茶碗1杯 150g」).
+// One live row per key; removal is a soft delete. Never health data.
+export const userNotes = sqliteTable("user_notes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  key: text("key").notNull(),
+  category: text("category", {
+    enum: ["staple", "portion", "habit", "other"],
+  }).notNull(),
+  content: text("content").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });

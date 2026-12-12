@@ -12,16 +12,15 @@
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
 import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
-import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
-FOOD_TABLE,
-FOOD_TABLE_SOURCE_NAME,
-FOOD_TABLE_SOURCE_URL,
-} from "./foodTableData";
+  FoodCatalog,
+  isCatalogFoodId,
+  type CatalogFood,
+  type FoodRow,
+} from "./catalog";
 
 type Db = ReturnType<Ctx["db"]>;
-type FoodRow = typeof schema.foods.$inferSelect;
 type LogRow = typeof schema.mealLogs.$inferSelect;
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -158,27 +157,11 @@ function sumMicros(list: MicroValues[]): MicroValues {
   }
   return out;
 }
-/** Micronutrients from a FOOD_TABLE tuple (positions 7..18, MICRO_KEYS order). */
-function microsFromTableRow(row: {
-  [i: number]: unknown;
-}): MicroValues {
-  const out = {} as MicroValues;
-  MICRO_KEYS.forEach((k, i) => {
-    const v = row[7 + i];
-    out[k] = typeof v === "number" ? v : null;
-  });
-  return out;
-}
-
 /** Micronutrients from optional action input (absent = unknown = null). */
 function microsFromInput(args: Partial<MicroValues>): MicroValues {
   const out = {} as MicroValues;
   for (const k of MICRO_KEYS) out[k] = args[k] ?? null;
   return out;
-}
-
-function sameMicros(a: MicroValues, b: MicroValues): boolean {
-  return MICRO_KEYS.every((k) => a[k] === b[k]);
 }
 
 /** Compact number for basis summaries: 150 stays "150", 66.7 stays "66.7". */
@@ -374,57 +357,6 @@ function coreMatchKey(s: string): string {
   )
     .replace(/[\s　・,、]+/g, "")
     .replace(/[（）()]/g, "");
-}
-
-const researchOut = z.object({
-  id: z.number(),
-  queryName: z.string(),
-  maker: z.string().nullable(),
-  status: z.enum(["found", "not_found"]),
-  name: z.string().nullable(),
-  basisType: z.enum(["per100g", "serving", "unknown"]).nullable(),
-  basisLabel: z.string().nullable(),
-  servingGrams: z.number().nullable(),
-  kcal: z.number().nullable(),
-  proteinG: z.number().nullable(),
-  fatG: z.number().nullable(),
-  carbsG: z.number().nullable(),
-  saltG: z.number().nullable(),
-  ...microZod,
-  sourceName: z.string().nullable(),
-  sourceUrl: z.string().nullable(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
-
-type ResearchRow = typeof schema.foodResearch.$inferSelect;
-
-function toResearchOut(row: ResearchRow): z.infer<typeof researchOut> {
-  return {
-    id: row.id,
-    queryName: row.queryName,
-    maker: row.maker,
-    status: row.status,
-    name: row.name,
-    basisType:
-      row.basisType === "per100g" ||
-      row.basisType === "serving" ||
-      row.basisType === "unknown"
-        ? row.basisType
-        : null,
-    basisLabel: row.basisLabel,
-    servingGrams: row.servingGrams,
-    kcal: row.kcal,
-    proteinG: row.proteinG,
-    fatG: row.fatG,
-    carbsG: row.carbsG,
-    saltG: row.saltG,
-    ...microsOf(row),
-    sourceName: row.sourceName,
-    sourceUrl: row.sourceUrl,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
-  };
 }
 
 // AIアシスト換算メモ： what an assist-logged entry was converted from.
@@ -731,10 +663,7 @@ async function computeConsumption(
 ): Promise<ConsumptionResult> {
   const to = todayJstStr();
   const selected = new Set(foodIds);
-  const foodRows = await db
-    .select()
-    .from(schema.foods)
-    .where(inArray(schema.foods.id, foodIds));
+  const foodRows = await loadFoodsByIds(db, foodIds);
   const foodById = new Map(foodRows.map((f) => [f.id, f]));
 
   // The observation window: the requested last N days, or everything
@@ -784,10 +713,9 @@ async function computeConsumption(
   // Exact food name → id, for resolving decomposition parts (the note
   // stores names, not ids). On a name collision the most-used food
   // wins — it is the one logging actually referenced in practice.
-  const allFoods = await db
-    .select()
-    .from(schema.foods)
-    .orderBy(desc(schema.foods.useCount));
+  const allFoods = (await loadAllFoods(db)).sort(
+    (a, b) => b.useCount - a.useCount,
+  );
   const foodIdByName = new Map<string, number>();
   for (const f of allFoods) {
     if (!foodIdByName.has(f.name)) foodIdByName.set(f.name, f.id);
@@ -971,13 +899,7 @@ async function toConsumptionGroupOut(
   } catch {
     ids = [];
   }
-  const foods =
-    ids.length > 0
-      ? await db
-          .select()
-          .from(schema.foods)
-          .where(inArray(schema.foods.id, ids))
-      : [];
+  const foods = await loadFoodsByIds(db, ids);
   const nameById = new Map(foods.map((f) => [f.id, f.name]));
   return {
     id: row.id,
@@ -1433,44 +1355,144 @@ function toRecipeOut(row: RecipeRow, foodById: Map<number, FoodRow>): z.infer<ty
   };
 }
 
+// ---------------------------------------------------------------------------
+// Food store: the foods one user sees are the shared catalog (read-only,
+// in memory, ids >= 1_000_000) merged with the user's own `foods` rows.
+// Per-user counters for catalog foods come from catalog_food_usage.
+// Every read of "the food master" goes through these helpers.
+// ---------------------------------------------------------------------------
+
+const CATALOG_READ_ONLY =
+  "公式マスタ（日本食品標準成分表）の食品は直接編集・削除できません。独自の値を使いたい場合は新規食品として登録してください";
+
+/** Throws when `id` names a catalog food, which no user may write. */
+function assertUserFoodId(id: number): void {
+  if (isCatalogFoodId(id)) throw new Error(CATALOG_READ_ONLY);
+}
+
+type CatalogUsage = { useCount: number; lastUsedAt: Date | null };
+
+async function loadCatalogUsage(
+  db: Db,
+  ids?: number[],
+): Promise<Map<number, CatalogUsage>> {
+  if (ids && ids.length === 0) return new Map();
+  const rows = await db
+    .select()
+    .from(schema.catalogFoodUsage)
+    .where(ids ? inArray(schema.catalogFoodUsage.foodId, ids) : undefined);
+  return new Map(
+    rows.map((r) => [r.foodId, { useCount: r.useCount, lastUsedAt: r.lastUsedAt }]),
+  );
+}
+
+function withUsage(food: CatalogFood, usage: CatalogUsage | undefined): FoodRow {
+  return usage ? { ...food, ...usage } : food;
+}
+
+/** Every food this user can see, removed user foods included. */
+async function loadAllFoods(db: Db): Promise<FoodRow[]> {
+  const usage = await loadCatalogUsage(db);
+  const own = await db.select().from(schema.foods);
+  return [
+    ...FoodCatalog.list().map((f) => withUsage(f, usage.get(f.id))),
+    ...own,
+  ];
+}
+
+/** The foods for the given ids, in no particular order; unknown ids are omitted. */
+async function loadFoodsByIds(db: Db, ids: number[]): Promise<FoodRow[]> {
+  const unique = [...new Set(ids)];
+  const catalogIds = unique.filter(isCatalogFoodId);
+  const ownIds = unique.filter((id) => !isCatalogFoodId(id));
+  const usage = await loadCatalogUsage(db, catalogIds);
+  const catalog = catalogIds
+    .map((id) => FoodCatalog.getById(id))
+    .filter((f): f is CatalogFood => f != null)
+    .map((f) => withUsage(f, usage.get(f.id)));
+  const own =
+    ownIds.length > 0
+      ? await db.select().from(schema.foods).where(inArray(schema.foods.id, ownIds))
+      : [];
+  return [...catalog, ...own];
+}
+
 async function loadFoodMap(db: Db): Promise<Map<number, FoodRow>> {
-  const rows = await db.select().from(schema.foods);
+  const rows = await loadAllFoods(db);
   return new Map(rows.map((r) => [r.id, r]));
 }
 
-// ---------------------------------------------------------------------------
-// Staple seed foods — 日本食品標準成分表（八訂）増補2023, per 100 g.
-// Values verified against 文部科学省 食品成分データベース (fooddb.mext.go.jp).
-// No branded products: the user registers those from label photos.
-// ---------------------------------------------------------------------------
-const SEED_FOODS: Array<{
-  no: string;
-  name: string;
-  kcal: number;
-  proteinG: number;
-  fatG: number;
-  carbsG: number;
-  saltG: number | null;
-  defaultAmount: number;
-  defaultUnit: string;
-  unitGrams: number | null;
-}> = [
-  { no: "01088", name: "ご飯（精白米）", kcal: 156, proteinG: 2.5, fatG: 0.3, carbsG: 37.1, saltG: 0, defaultAmount: 150, defaultUnit: "g", unitGrams: null },
-  { no: "01026", name: "食パン", kcal: 248, proteinG: 8.9, fatG: 4.1, carbsG: 46.4, saltG: null, defaultAmount: 1, defaultUnit: "枚", unitGrams: 60 },
-  { no: "12004", name: "鶏卵（全卵）", kcal: 142, proteinG: 12.2, fatG: 10.2, carbsG: 0.4, saltG: null, defaultAmount: 1, defaultUnit: "個", unitGrams: 50 },
-  { no: "11220", name: "鶏むね肉（皮なし）", kcal: 105, proteinG: 23.3, fatG: 1.9, carbsG: 0.1, saltG: null, defaultAmount: 100, defaultUnit: "g", unitGrams: null },
-  { no: "11227", name: "鶏ささみ", kcal: 98, proteinG: 23.9, fatG: 0.8, carbsG: 0.1, saltG: null, defaultAmount: 1, defaultUnit: "本", unitGrams: 50 },
-  { no: "13003", name: "牛乳", kcal: 61, proteinG: 3.3, fatG: 3.8, carbsG: 4.8, saltG: null, defaultAmount: 200, defaultUnit: "g", unitGrams: null },
-  { no: "04046", name: "納豆（糸引き）", kcal: 184, proteinG: 16.5, fatG: 10.0, carbsG: 12.1, saltG: null, defaultAmount: 1, defaultUnit: "パック", unitGrams: 40 },
-  { no: "04032", name: "木綿豆腐", kcal: 73, proteinG: 7.0, fatG: 4.9, carbsG: 1.5, saltG: 0.1, defaultAmount: 150, defaultUnit: "g", unitGrams: null },
-  { no: "07107", name: "バナナ", kcal: 93, proteinG: 1.1, fatG: 0.2, carbsG: 22.5, saltG: null, defaultAmount: 1, defaultUnit: "本", unitGrams: 100 },
-  { no: "13025", name: "ヨーグルト（全脂無糖）", kcal: 56, proteinG: 3.6, fatG: 3.0, carbsG: 4.9, saltG: 0.1, defaultAmount: 100, defaultUnit: "g", unitGrams: null },
-  { no: "13040", name: "プロセスチーズ", kcal: 313, proteinG: 22.7, fatG: 26.0, carbsG: 1.3, saltG: 2.8, defaultAmount: 1, defaultUnit: "枚", unitGrams: 20 },
-  { no: "10154", name: "さば（まさば・生）", kcal: 211, proteinG: 20.6, fatG: 16.8, carbsG: 0.3, saltG: null, defaultAmount: 1, defaultUnit: "切れ", unitGrams: 80 },
-  { no: "10134", name: "鮭（しろざけ・生）", kcal: 124, proteinG: 22.3, fatG: 4.1, carbsG: 0.1, saltG: null, defaultAmount: 1, defaultUnit: "切れ", unitGrams: 80 },
-  { no: "07176", name: "りんご（皮つき）", kcal: 56, proteinG: 0.2, fatG: 0.3, carbsG: 16.2, saltG: null, defaultAmount: 150, defaultUnit: "g", unitGrams: null },
-  { no: "01039", name: "うどん（ゆで）", kcal: 95, proteinG: 2.6, fatG: 0.4, carbsG: 21.6, saltG: null, defaultAmount: 1, defaultUnit: "玉", unitGrams: 250 },
-];
+/** Counts one more use of `food` by this user (frequent foods surface first). */
+async function bumpFoodUse(db: Db, food: FoodRow): Promise<void> {
+  const now = new Date();
+  if (isCatalogFoodId(food.id)) {
+    await db
+      .insert(schema.catalogFoodUsage)
+      .values({ foodId: food.id, useCount: 1, lastUsedAt: now })
+      .onConflictDoUpdate({
+        target: schema.catalogFoodUsage.foodId,
+        set: { useCount: sql`${schema.catalogFoodUsage.useCount} + 1`, lastUsedAt: now },
+      });
+    return;
+  }
+  await db
+    .update(schema.foods)
+    .set({ useCount: sql`${schema.foods.useCount} + 1`, lastUsedAt: now })
+    .where(eq(schema.foods.id, food.id));
+}
+
+/** Most used first, then most recently used, then by name (as SQL did). */
+function byUse(a: FoodRow, b: FoodRow): number {
+  if (a.useCount !== b.useCount) return b.useCount - a.useCount;
+  const at = a.lastUsedAt?.getTime() ?? -Infinity;
+  const bt = b.lastUsedAt?.getTime() ?? -Infinity;
+  if (at !== bt) return bt - at;
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+// ---------- user notes （利用者ごとのメモ） ----------
+//
+// Standing facts about how this user eats and wants things recorded —
+// usual portions, staple products, habits — so every AI client records
+// the same way. One live note per key; never health data (see
+// instructions.ts).
+
+const USER_NOTE_MAX_COUNT = 100;
+const USER_NOTE_MAX_CONTENT = 500;
+
+const userNoteKey = z
+  .string()
+  .trim()
+  .min(1)
+  .max(60)
+  .regex(/^[^\s]+$/, "key に空白は使えません")
+  .describe("識別キー（例: portion.rice, staple.protein）");
+
+const userNoteCategory = z
+  .enum(["staple", "portion", "habit", "other"])
+  .describe("staple（常用品）/ portion（量の既定）/ habit（記録の癖）/ other");
+
+const userNoteOut = z.object({
+  id: z.number(),
+  key: z.string(),
+  category: z.enum(["staple", "portion", "habit", "other"]),
+  content: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+function toUserNoteOut(
+  row: typeof schema.userNotes.$inferSelect,
+): z.infer<typeof userNoteOut> {
+  return {
+    id: row.id,
+    key: row.key,
+    category: row.category,
+    content: row.content,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
 
 const foodInput = z.object({
   id: z.number().int().positive().optional(),
@@ -1492,47 +1514,9 @@ const foodInput = z.object({
 });
 
 export const Actions = {
-  seedFoods: defineAction({
-    description:
-      "Seeds the staple foods from the Japanese food composition table (八訂増補2023) when the food master is empty; otherwise does nothing.",
-    request: z.object({}),
-    response: z.object({ seeded: z.number() }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select({ id: schema.foods.id })
-        .from(schema.foods)
-        .limit(1);
-      if (existing.length > 0) return { seeded: 0 };
-      for (const f of SEED_FOODS) {
-        const tableRow = FOOD_TABLE.find((r) => r[0] === f.no);
-        await db.insert(schema.foods).values({
-          name: f.name,
-          basisType: "per100g",
-          basisLabel: "100gあたり",
-          kcal: f.kcal,
-          proteinG: f.proteinG,
-          fatG: f.fatG,
-          carbsG: f.carbsG,
-          saltG: f.saltG,
-          ...(tableRow ? microsFromTableRow(tableRow) : emptyMicros()),
-          source: "table",
-          sourceName: FOOD_TABLE_SOURCE_NAME,
-          sourceUrl: FOOD_TABLE_SOURCE_URL,
-          tableNo: f.no,
-          defaultAmount: f.defaultAmount,
-          defaultUnit: f.defaultUnit,
-          unitGrams: f.unitGrams,
-        });
-      }
-      ctx.invalidateQueries();
-      return { seeded: SEED_FOODS.length };
-    },
-  }),
-
   listFoods: defineAction({
     description:
-      "Lists foods in the master (the full composition table plus user-registered foods), most frequently used first. The master holds ~2,500 foods, so this is a search interface: pass query to filter by name (normalized substring — hiragana/kanji variants in brackets are ignored), source to keep one origin (table / label / manual / ai / blend), and page with offset + limit (default 80, max 500); total always reports the full match count. Removed foods are never listed.",
+      "Lists foods in the master (the shared composition-table catalog plus this user's own foods), most frequently used first. The master holds ~2,500 foods, so this is a search interface: pass query to filter by name (normalized substring — hiragana/kanji variants in brackets are ignored), source to keep one origin (table / label / manual / ai / blend), and page with offset + limit (default 80, max 500); total always reports the full match count. Removed foods are never listed.",
     request: z.object({
       query: z.string().max(100).optional(),
       source: z.enum(["table", "label", "manual", "ai", "blend"]).optional(),
@@ -1542,19 +1526,11 @@ export const Actions = {
     response: z.object({ foods: z.array(foodOut), total: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.foods)
-        .where(
-          args.source
-            ? and(isNull(schema.foods.deletedAt), eq(schema.foods.source, args.source))
-            : isNull(schema.foods.deletedAt),
+      const rows = (await loadAllFoods(db))
+        .filter(
+          (f) => f.deletedAt == null && (!args.source || f.source === args.source),
         )
-        .orderBy(
-          desc(schema.foods.useCount),
-          desc(schema.foods.lastUsedAt),
-          asc(schema.foods.name),
-        );
+        .sort(byUse);
       const offset = args.offset ?? 0;
       const limit = args.limit ?? 80;
       const q = args.query?.trim();
@@ -1587,144 +1563,8 @@ export const Actions = {
     response: z.object({ foods: z.array(foodOut) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.foods)
-        .where(inArray(schema.foods.id, args.ids));
+      const rows = await loadFoodsByIds(db, args.ids);
       return { foods: rows.map(toFoodOut) };
-    },
-  }),
-
-  importFoodTable: defineAction({
-    description:
-      "Imports the full 日本食品標準成分表（八訂）増補2023 (all ~2,500 foods, per 100 g, source 'table' with the MEXT citation) into the food master, including the micronutrients （食物繊維・カリウム・カルシウム・マグネシウム・鉄・ビタミンD・B1・B2・B6・B12・葉酸・ビタミンC). Idempotent: rows are keyed by composition-table number （食品番号） — for numbers already present on a source='table' food, only the micronutrient columns are refreshed (existing PFC / salt values are never overwritten); the original 15 seed staples (seeded before table numbers existed) are recognized by their exact nutrient values and tagged with their number instead of being duplicated. Foods the user registered by label photo, AI research or hand are never touched. A row whose name collides with an existing master food is skipped (the existing food wins) and reported in the result as `skipped` with up to 5 example names in `skippedNames`. For micronutrients, notations that cannot be confirmed as a plain number — '(…)' estimates, 'Tr' (trace) and '-' (unmeasured) — stay null; only plain printed numbers are stored (PFC/salt keep their existing parsing policy).",
-    request: z.object({}),
-    response: z.object({
-      inserted: z.number(),
-      tagged: z.number(),
-      updated: z.number(),
-      // Rows skipped because a food with the same name already exists
-      // in the master (e.g. a user-registered food sharing a table
-      // food's name). Previously these vanished silently, so the
-      // inserted count did not reflect what actually happened.
-      skipped: z.number(),
-      skippedNames: z.array(z.string()),
-      total: z.number(),
-    }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const existing = await db.select().from(schema.foods);
-      const byNo = new Map(
-        existing
-          .filter((r): r is FoodRow & { tableNo: string } => r.tableNo != null)
-          .map((r) => [r.tableNo, r]),
-      );
-      const haveName = new Set(
-        existing.filter((r) => r.deletedAt == null).map((r) => r.name),
-      );
-      // Seed staples from before table numbers were tracked: recognize
-      // them by their exact nutrient tuple (verified unique per staple)
-      // and tag them with their number rather than inserting a twin.
-      const untagged = existing.filter(
-        (r) => r.source === "table" && r.tableNo == null,
-      );
-      let tagged = 0;
-      let inserted = 0;
-      let updated = 0;
-      let skipped = 0;
-      const skippedNames: string[] = [];
-      const statements: BatchItem<"sqlite">[] = [];
-      const claimed = new Set<number>();
-      for (const row of FOOD_TABLE) {
-        const [no, name, kcal, p, f, c, salt] = row;
-        const micros = microsFromTableRow(row);
-        const present = byNo.get(no);
-        if (present) {
-          // Already imported: refresh ONLY the micronutrients on table
-          // foods whose values differ. PFC, salt and user-registered
-          // (non-table) foods are never overwritten.
-          if (
-            present.source === "table" &&
-            !sameMicros(microsOf(present), micros)
-          ) {
-            updated++;
-            statements.push(
-              db
-                .update(schema.foods)
-                .set({ ...micros })
-                .where(eq(schema.foods.id, present.id)),
-            );
-          }
-          continue;
-        }
-        const seed = untagged.find(
-          (r, i) =>
-            !claimed.has(i) &&
-            r.kcal === kcal &&
-            r.proteinG === p &&
-            r.fatG === f &&
-            r.carbsG === c,
-        );
-        if (seed) {
-          claimed.add(untagged.indexOf(seed));
-          tagged++;
-          statements.push(
-            db
-              .update(schema.foods)
-              .set({
-                tableNo: no,
-                sourceName: FOOD_TABLE_SOURCE_NAME,
-                sourceUrl: FOOD_TABLE_SOURCE_URL,
-                ...micros,
-              })
-              .where(eq(schema.foods.id, seed.id)),
-          );
-          continue;
-        }
-        if (haveName.has(name)) {
-          // Same-name collision with an existing master food: skip
-          // the row (the existing food wins) but COUNT it and keep a
-          // few example names, so the import result tells the truth
-          // about what was not imported.
-          skipped++;
-          if (skippedNames.length < 5) skippedNames.push(name);
-          continue;
-        }
-        inserted++;
-        statements.push(
-          db.insert(schema.foods).values({
-            name,
-            basisType: "per100g",
-            basisLabel: "100gあたり",
-            kcal,
-            proteinG: p,
-            fatG: f,
-            carbsG: c,
-            saltG: salt,
-            ...micros,
-            source: "table",
-            sourceName: FOOD_TABLE_SOURCE_NAME,
-            sourceUrl: FOOD_TABLE_SOURCE_URL,
-            tableNo: no,
-            defaultAmount: 100,
-            defaultUnit: "g",
-            unitGrams: null,
-          }),
-        );
-      }
-      // Apply in chunks: one batch per 200 statements keeps each call
-      // small while the whole import stays a handful of round trips.
-      for (let i = 0; i < statements.length; i += 200) {
-        const chunk = statements.slice(i, i + 200);
-        const [first, ...rest] = chunk;
-        if (first) await db.batch([first, ...rest]);
-      }
-      if (statements.length > 0) ctx.invalidateQueries();
-      const totalRows = await db
-        .select({ id: schema.foods.id })
-        .from(schema.foods)
-        .where(isNull(schema.foods.deletedAt));
-      return { inserted, tagged, updated, skipped, skippedNames, total: totalRows.length };
     },
   }),
 
@@ -1734,6 +1574,7 @@ export const Actions = {
     request: foodInput,
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      if (args.id != null) assertUserFoodId(args.id);
       const db = ctx.db<typeof schema>();
       const values = {
         name: args.name,
@@ -1791,6 +1632,7 @@ export const Actions = {
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
+      assertUserFoodId(args.id);
       const db = ctx.db<typeof schema>();
       const deleted = await db
         .update(schema.foods)
@@ -1826,6 +1668,7 @@ export const Actions = {
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      if (args.id != null) assertUserFoodId(args.id);
       const db = ctx.db<typeof schema>();
       const foodById = await loadFoodMap(db);
       const total = args.totalGrams;
@@ -1944,41 +1787,6 @@ export const Actions = {
     },
   }),
 
-
-  listResearch: defineAction({
-    description:
-      "Lists the stored AI food-research records, most recently updated first — every name ever looked up with 「AIで調べる」, including ones where no trustworthy source was found.",
-    request: z.object({}),
-    response: z.object({ records: z.array(researchOut) }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.foodResearch)
-        .orderBy(desc(schema.foodResearch.updatedAt))
-        .limit(200);
-      return { records: rows.map(toResearchOut) };
-    },
-  }),
-
-  deleteResearch: defineAction({
-    description:
-      "Deletes one AI food-research record. The next lookup for that name will search the web again.",
-    request: z.object({ id: z.number().int().positive() }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const deleted = await db
-        .delete(schema.foodResearch)
-        .where(eq(schema.foodResearch.id, args.id))
-        .returning({ id: schema.foodResearch.id });
-      if (!deleted[0]) {
-        throw new Error("指定された調査記録が見つかりません");
-      }
-      ctx.invalidateQueries();
-      return { ok: true as const };
-    },
-  }),
 
   listRecipes: defineAction({
     description:
@@ -2202,12 +2010,9 @@ export const Actions = {
     response: z.object({ entry: logOut }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const foods = await db
-        .select()
-        .from(schema.foods)
-        .where(and(eq(schema.foods.id, args.foodId), isNull(schema.foods.deletedAt)))
-        .limit(1);
-      const food = foods[0];
+      const food = (await loadFoodsByIds(db, [args.foodId])).find(
+        (f) => f.deletedAt == null,
+      );
       if (!food) throw new Error("指定された食品が見つかりません");
       // The assist note claims a base food; it must be the food actually
       // being logged, so a note can never describe a different basis
@@ -2234,10 +2039,7 @@ export const Actions = {
         .returning();
       const row = inserted[0];
       if (!row) throw new Error("logMeal: insert returned no rows");
-      await db
-        .update(schema.foods)
-        .set({ useCount: food.useCount + 1, lastUsedAt: new Date() })
-        .where(eq(schema.foods.id, food.id));
+      await bumpFoodUse(db, food);
       ctx.invalidateQueries();
       return { entry: toLogOut(row) };
     },
@@ -2276,13 +2078,9 @@ export const Actions = {
             .filter((id): id is number => id != null),
         ),
       ];
-      const foodRows =
-        ids.length > 0
-          ? await db
-              .select()
-              .from(schema.foods)
-              .where(and(inArray(schema.foods.id, ids), isNull(schema.foods.deletedAt)))
-          : [];
+      const foodRows = (await loadFoodsByIds(db, ids)).filter(
+        (f) => f.deletedAt == null,
+      );
       const foodById = new Map(foodRows.map((f) => [f.id, f]));
 
       // Recompute every part from the master: a part counts only when
@@ -2372,12 +2170,7 @@ export const Actions = {
         .returning();
       const row = inserted[0];
       if (!row) throw new Error("logAssistParts: insert returned no rows");
-      for (const food of usedFoods.values()) {
-        await db
-          .update(schema.foods)
-          .set({ useCount: food.useCount + 1, lastUsedAt: new Date() })
-          .where(eq(schema.foods.id, food.id));
-      }
+      for (const food of usedFoods.values()) await bumpFoodUse(db, food);
       ctx.invalidateQueries();
       return { entry: toLogOut(row) };
     },
@@ -2795,16 +2588,10 @@ export const Actions = {
     response: z.object({ foods: z.array(foodOut) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.foods)
-        .where(and(sql`${schema.foods.useCount} > 0`, isNull(schema.foods.deletedAt)))
-        .orderBy(
-          desc(schema.foods.useCount),
-          desc(schema.foods.lastUsedAt),
-          asc(schema.foods.name),
-        )
-        .limit(args.limit ?? 200);
+      const rows = (await loadAllFoods(db))
+        .filter((f) => f.useCount > 0 && f.deletedAt == null)
+        .sort(byUse)
+        .slice(0, args.limit ?? 200);
       return { foods: rows.map(toFoodOut) };
     },
   }),
@@ -2827,7 +2614,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const selected = new Set(args.foodIds);
-      const rows = await db.select().from(schema.foods);
+      const rows = (await loadAllFoods(db)).filter((f) => f.deletedAt == null);
       const byId = new Map(rows.map((f) => [f.id, f]));
       const bases = args.foodIds
         .map((id) => byId.get(id))
@@ -2919,10 +2706,9 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const ids = [...new Set(args.foodIds)];
-      const existingFoods = await db
-        .select({ id: schema.foods.id })
-        .from(schema.foods)
-        .where(and(inArray(schema.foods.id, ids), isNull(schema.foods.deletedAt)));
+      const existingFoods = (await loadFoodsByIds(db, ids)).filter(
+        (f) => f.deletedAt == null,
+      );
       const valid = new Set(existingFoods.map((f) => f.id));
       const kept = ids.filter((id) => valid.has(id));
       if (kept.length === 0) {
@@ -2981,6 +2767,84 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  listUserNotes: defineAction({
+    description:
+      "Lists the user's standing notes （常用品・ポーションの既定・記録の癖）, by category then key. Removed notes are not listed.",
+    request: z.object({}),
+    response: z.object({ notes: z.array(userNoteOut) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.userNotes)
+        .where(isNull(schema.userNotes.deletedAt))
+        .orderBy(asc(schema.userNotes.category), asc(schema.userNotes.key));
+      return { notes: rows.map(toUserNoteOut) };
+    },
+  }),
+
+  setUserNote: defineAction({
+    description:
+      "Creates or replaces the live note under `key`, or removes it (soft delete) when remove is true. Returns the note as it now stands and the one it replaced, if any.",
+    request: z.object({
+      key: userNoteKey,
+      category: userNoteCategory.optional(),
+      content: z.string().trim().min(1).max(USER_NOTE_MAX_CONTENT).optional(),
+      remove: z.boolean().optional().describe("true でこのキーのメモを削除する（論理削除）"),
+    }),
+    response: z.object({
+      note: userNoteOut.nullable(),
+      before: userNoteOut.nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const found = await db
+        .select()
+        .from(schema.userNotes)
+        .where(and(eq(schema.userNotes.key, args.key), isNull(schema.userNotes.deletedAt)))
+        .limit(1);
+      const before = found[0] ?? null;
+      if (args.remove === true) {
+        if (!before) throw new Error("指定されたメモが見つかりません");
+        await db
+          .update(schema.userNotes)
+          .set({ deletedAt: now, updatedAt: now })
+          .where(eq(schema.userNotes.id, before.id));
+        return { note: null, before: toUserNoteOut(before) };
+      }
+      if (!args.category || !args.content) {
+        throw new Error("メモを保存するには category と content が必要です");
+      }
+      if (before) {
+        const updated = await db
+          .update(schema.userNotes)
+          .set({ category: args.category, content: args.content, updatedAt: now })
+          .where(eq(schema.userNotes.id, before.id))
+          .returning();
+        const row = updated[0];
+        if (!row) throw new Error("指定されたメモが見つかりません");
+        return { note: toUserNoteOut(row), before: toUserNoteOut(before) };
+      }
+      const live = await db
+        .select({ id: schema.userNotes.id })
+        .from(schema.userNotes)
+        .where(isNull(schema.userNotes.deletedAt));
+      if (live.length >= USER_NOTE_MAX_COUNT) {
+        throw new Error(
+          `メモは${USER_NOTE_MAX_COUNT}件までです。不要なメモを削除してから追加してください`,
+        );
+      }
+      const inserted = await db
+        .insert(schema.userNotes)
+        .values({ key: args.key, category: args.category, content: args.content })
+        .returning();
+      const row = inserted[0];
+      if (!row) throw new Error("setUserNote: insert returned no rows");
+      return { note: toUserNoteOut(row), before: null };
     },
   }),
 } satisfies ActionsModule;
