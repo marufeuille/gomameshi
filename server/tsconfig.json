@@ -1,14 +1,10 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
-    "lib": ["ES2022"],
-    "types": ["bun-types"],
-    "outDir": "./dist",
-    "rootDir": ".",
-    "tsBuildInfoFile": "./.tsbuildinfo.server",
-    "paths": {
-      "@space/privileged": ["./.generated/privileged.contract"]
-    }
+    "lib": ["ES2023"],
+    "types": [],
+    "noEmit": true,
+    "tsBuildInfoFile": "./.tsbuildinfo.server"
   },
-  "include": ["src/**/*", ".generated/**/*"]
+  "include": ["src/**/*", "worker-configuration.d.ts"]
 }

@@ -1,0 +1,142 @@
+// Cloudflare Access JWT verification.
+//
+// Access sits in front of the app at the edge, but the Worker checks the
+// Cf-Access-Jwt-Assertion header itself too, so a request that reaches
+// it by any other route (workers.dev, a misconfigured Access policy) is
+// refused. With ACCESS_TEAM_DOMAIN or ACCESS_AUD unset, every request is
+// refused: the app fails closed until Access is configured.
+
+export interface AccessConfig {
+  teamDomain: string; // "<team>.cloudflareaccess.com" or just "<team>"
+  aud: string;
+}
+
+export interface AccessIdentity {
+  email: string | null;
+  sub: string;
+}
+
+interface Jwk {
+  kid: string;
+  kty: string;
+  n: string;
+  e: string;
+  alg?: string;
+}
+
+// Signing keys are fetched once per isolate and refreshed when an
+// unknown kid shows up (Access rotates keys every few weeks).
+// A refetch happens at most once a minute, so tokens with made-up kids
+// cannot turn every request into a certs fetch.
+const keyCache = new Map<string, Map<string, CryptoKey>>();
+const lastFetchMs = new Map<string, number>();
+const REFETCH_INTERVAL_MS = 60_000;
+
+function teamOrigin(teamDomain: string): string {
+  const host = teamDomain.includes(".")
+    ? teamDomain
+    : `${teamDomain}.cloudflareaccess.com`;
+  return `https://${host.replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
+}
+
+async function loadKeys(
+  origin: string,
+  fetcher: typeof fetch,
+): Promise<Map<string, CryptoKey>> {
+  const res = await fetcher(`${origin}/cdn-cgi/access/certs`);
+  if (!res.ok) throw new Error(`Access certs fetch failed: ${res.status}`);
+  const body = (await res.json()) as { keys?: Jwk[] };
+  const keys = new Map<string, CryptoKey>();
+  for (const jwk of body.keys ?? []) {
+    if (jwk.kty !== "RSA") continue;
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    keys.set(jwk.kid, key);
+  }
+  keyCache.set(origin, keys);
+  return keys;
+}
+
+function b64urlToBytes(s: string): Uint8Array {
+  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function decodeJson(part: string): Record<string, unknown> {
+  return JSON.parse(new TextDecoder().decode(b64urlToBytes(part))) as Record<
+    string,
+    unknown
+  >;
+}
+
+/**
+ * Returns the identity in a valid Access token, or null when the token
+ * is missing, malformed, expired, for another app, or badly signed.
+ */
+export async function verifyAccessJwt(
+  token: string | null | undefined,
+  config: AccessConfig,
+  fetcher: typeof fetch = fetch,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<AccessIdentity | null> {
+  if (!token || !config.teamDomain || !config.aud) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [h, p, sig] = parts as [string, string, string];
+  let header: Record<string, unknown>;
+  let payload: Record<string, unknown>;
+  try {
+    header = decodeJson(h);
+    payload = decodeJson(p);
+  } catch {
+    return null;
+  }
+  if (header.alg !== "RS256" || typeof header.kid !== "string") return null;
+
+  const origin = teamOrigin(config.teamDomain);
+  let keys = keyCache.get(origin);
+  if (!keys?.has(header.kid)) {
+    const last = lastFetchMs.get(origin) ?? 0;
+    if (!keys || Date.now() - last >= REFETCH_INTERVAL_MS) {
+      lastFetchMs.set(origin, Date.now());
+      keys = await loadKeys(origin, fetcher);
+    }
+  }
+  const key = keys?.get(header.kid);
+  if (!key) return null;
+
+  const ok = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    b64urlToBytes(sig),
+    new TextEncoder().encode(`${h}.${p}`),
+  );
+  if (!ok) return null;
+
+  const aud = payload.aud;
+  const auds = Array.isArray(aud) ? aud : [aud];
+  if (!auds.includes(config.aud)) return null;
+  if (payload.iss !== origin) return null;
+  if (typeof payload.exp !== "number" || payload.exp < nowSec) return null;
+  if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) return null;
+  if (typeof payload.sub !== "string") return null;
+
+  return {
+    sub: payload.sub,
+    email: typeof payload.email === "string" ? payload.email : null,
+  };
+}
+
+/** Test hook: forget cached signing keys. */
+export function clearAccessKeyCache(): void {
+  keyCache.clear();
+  lastFetchMs.clear();
+}
