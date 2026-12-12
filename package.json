@@ -5,6 +5,7 @@
   "packageManager": "bun@1.4.4",
   "scripts": {
     "dev": "wrangler dev",
+    "dev:saas": "wrangler d1 migrations apply DB --local --config wrangler.saas-dev.jsonc && wrangler dev --config wrangler.saas-dev.jsonc",
     "typecheck": "tsc --noEmit -p server/tsconfig.json && tsc --noEmit -p test/tsconfig.json",
     "test": "vitest run",
     "check": "bun run typecheck && bun run test",

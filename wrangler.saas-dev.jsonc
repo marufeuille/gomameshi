@@ -1,0 +1,37 @@
+// saas モードを手元で動かすための設定（wrangler dev 専用。デプロイには使わない）。
+// 使い方は README.md の「saas モードを手元で試す」。
+// シークレット（Google・Stripe など）は .dev.vars に書く（Git には入らない）。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "gomameshi-saas-dev",
+  "main": "server/src/worker.ts",
+  "compatibility_date": "2026-12-12",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "durable_objects": {
+    "bindings": [{ "name": "USER_DB", "class_name": "UserDb" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserDb"] }],
+  "d1_databases": [
+    {
+      // 管理用 D1。手元（.wrangler/）にだけ作られる
+      "binding": "DB",
+      "database_name": "gomameshi-control-dev",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "drizzle-control"
+    }
+  ],
+  "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "gomameshi-backups-dev" }],
+  "triggers": { "crons": ["0 18 * * *"] },
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "00000000000000000000000000000000" }],
+  "ratelimits": [
+    { "name": "MCP_LIMITER", "namespace_id": "4801", "simple": { "limit": 120, "period": 60 } },
+    { "name": "MCP_WRITE_LIMITER", "namespace_id": "4802", "simple": { "limit": 30, "period": 60 } }
+  ],
+  "vars": {
+    "APP_MODE": "saas",
+    "MCP_RESOURCE_URL": "http://localhost:8787/mcp",
+    "ACCESS_TEAM_DOMAIN": "",
+    "ACCESS_AUD": "",
+    "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback"
+  }
+}

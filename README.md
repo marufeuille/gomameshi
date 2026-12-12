@@ -40,9 +40,13 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 | `server/src/google.ts` | Google の OpenID Connect（PKCE・ID トークンの検証） |
 | `server/src/accounts.ts` | アカウント登録・トライアル・締め出し（管理用 D1、saas） |
 | `server/src/session.ts` | ブラウザのセッション・CSRF・戻り先の検証（saas） |
+| `server/src/billing.ts` | 契約状態（トライアル・有料・招待による無料）と `/mcp` の利用可否、Stripe との同期（saas） |
+| `server/src/billingRoutes.ts` | Stripe Checkout・カスタマーポータル・Webhook の各ルート（saas） |
+| `server/src/stripe.ts` | Stripe の REST API 呼び出しと Webhook 署名の検証（SDK なし、Web Crypto） |
+| `server/src/mcpGate.ts` | 契約が無いときの `/mcp` の断り方（接続とツール一覧は通し、ツール呼び出しに案内を返す） |
 | `server/src/actions.ts` | 記録・集計・マスタのロジック（UserDb の SQLite + Drizzle） |
 | `drizzle/` | 単一ユーザー時代の D1 のマイグレーション（移行元。もう増やさない） |
-| `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション） |
+| `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション・契約・処理済み Webhook） |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
 | `test/` | Vitest（Workers ランタイム上で Durable Object・OAuth・MCP を通しで動かす） |
 
@@ -54,6 +58,29 @@ bun run check            # typecheck + test
 printf 'ACCESS_DEV_BYPASS=1\nMCP_RESOURCE_URL=http://localhost:8787/mcp\n' > .dev.vars
 bun run dev              # http://localhost:8787/mcp
 ```
+
+### saas モードを手元で試す
+
+Google でのサインインと Stripe（テストモード）の課金を、手元の `wrangler dev` で通しで動かす。設定は `wrangler.saas-dev.jsonc`（管理用 D1 などは手元の `.wrangler/` にだけ作られる）。
+
+1. Google Cloud で OAuth クライアント（ウェブアプリケーション）を作り、承認済みのリダイレクト URI に `http://localhost:8787/auth/google/callback` を入れる。
+2. Stripe CLI で Webhook を手元に転送する（表示される `whsec_...` を控える）。
+   ```sh
+   stripe login
+   stripe listen --forward-to localhost:8787/webhooks/stripe
+   ```
+3. `.dev.vars` を saas 用の内容にする（selfhost 用の `ACCESS_DEV_BYPASS` は saas では効かない）。
+   ```sh
+   GOOGLE_CLIENT_ID=...
+   GOOGLE_CLIENT_SECRET=...
+   SESSION_SECRET=...            # openssl rand -hex 32
+   TRIAL_HASH_PEPPER=...         # openssl rand -hex 32
+   STRIPE_SECRET_KEY=sk_test_...
+   STRIPE_WEBHOOK_SECRET=whsec_...   # 2. で表示されたもの
+   STRIPE_PRICE_ID=price_...
+   PLAN_MONTHLY_YEN=290
+   ```
+4. `bun run dev:saas` で起動し、`http://localhost:8787/` から「Google で始める」。テスト用カード `4242 4242 4242 4242` で申し込める。
 
 ## デプロイ
 

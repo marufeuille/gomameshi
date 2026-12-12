@@ -6,6 +6,7 @@
 // /authorize                consent page (selfhost: Cloudflare Access;
 //                           saas: Google sign-in session)
 // /auth/*, /account         Google sign-in and sessions (saas only)
+// /billing/*, /webhooks/stripe  Stripe checkout, portal and Webhook (saas only)
 // /token, /register,
 // /.well-known/*            OAuth endpoints served by workers-oauth-provider
 
@@ -14,9 +15,11 @@ import OAuthProvider, {
   type OAuthResourceContext,
 } from "@cloudflare/workers-oauth-provider";
 import { env as globalEnv } from "cloudflare:workers";
-import { getAccount, isAccountId } from "./accounts";
+import { getAccount, isAccountId, type Account } from "./accounts";
 import { backupUserDb } from "./backup";
-import { appMode, saasConfig, type AppEnv } from "./config";
+import { deniedMessage, mcpAccess, settleAccount, settleLapsedAccounts } from "./billing";
+import { appMode, billingConfig, saasConfig, type AppEnv } from "./config";
+import { refuseToolCalls } from "./mcpGate";
 import { createAuthApp, createOAuthOptions, type AuthProps } from "./oauth";
 import { SELFHOST_USER } from "./userDb";
 
@@ -38,26 +41,57 @@ const unavailable = () =>
  * In saas mode the grant's userId is the account id, and the account must
  * still exist: a deleted account's object is never woken again.
  */
-async function resolveUser(env: AppEnv, props: Partial<AuthProps> | undefined): Promise<string | Response> {
+async function resolveUser(
+  env: AppEnv,
+  props: Partial<AuthProps> | undefined,
+): Promise<{ userId: string; saas?: { db: D1Database; origin: string; account: Account } } | Response> {
   const mode = appMode(env);
-  if (mode === "selfhost") return SELFHOST_USER;
+  if (mode === "selfhost") return { userId: SELFHOST_USER };
   if (mode === null) return unavailable();
   const cfg = saasConfig(env);
   if (!cfg.ok) return unavailable();
   const userId = props?.userId;
   if (!isAccountId(userId)) return invalidToken();
-  if (!(await getAccount(cfg.config.db, userId))) return invalidToken();
-  return userId;
+  const account = await getAccount(cfg.config.db, userId);
+  if (!account) return invalidToken();
+  return { userId, saas: { db: cfg.config.db, origin: cfg.config.origin, account } };
+}
+
+/**
+ * The billing gate (saas only): an account without a live trial, plan or
+ * comp may still connect and list tools, but every tool call is answered
+ * with a message pointing to the account page, so the AI can tell the
+ * person what to do. It is never a 401: that would only send the AI
+ * client round the OAuth sign-in again and again.
+ */
+async function billingGate(
+  request: Request,
+  saas: { db: D1Database; origin: string; account: Account },
+  env: AppEnv,
+): Promise<Response | null> {
+  const now = Date.now();
+  const account = await settleAccount(saas.db, saas.account, now);
+  const access = mcpAccess(account, now);
+  if (access.allowed) return null;
+  const accountUrl = `${saas.origin}/account`;
+  const billing = billingConfig(env);
+  const yen = billing.ok ? billing.config.monthlyYen : null;
+  return refuseToolCalls(request, deniedMessage(access.reason, account, accountUrl, yen), accountUrl);
 }
 
 const mcpApi = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { auth, props } = ctx as OAuthResourceContext<AuthProps>;
-    const userId = await resolveUser(env as AppEnv, props);
-    if (userId instanceof Response) return userId;
+    const user = await resolveUser(env as AppEnv, props);
+    if (user instanceof Response) return user;
+    const { userId } = user;
     const { success } = await env.MCP_LIMITER.limit({ key: `${userId}:${auth.clientId ?? ""}` });
     if (!success) {
       return Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
+    }
+    if (user.saas) {
+      const refused = await billingGate(request, user.saas, env as AppEnv);
+      if (refused) return refused;
     }
     const stub = env.USER_DB.get(env.USER_DB.idFromName(userId));
     return stub.handleMcp(request, {
@@ -82,6 +116,13 @@ export default {
       // In saas mode per-user data is covered by Durable Object PITR, not
       // copied to R2. Backing up the control database is not done here yet.
       console.log(JSON.stringify({ msg: "backup skipped", mode: env.APP_MODE }));
+      const cfg = saasConfig(env as AppEnv);
+      if (cfg.ok) {
+        // Trials and comps that lapsed unused become expired, so their
+        // data deletion date is set even if the person never comes back.
+        const settled = await settleLapsedAccounts(cfg.config.db);
+        console.log(JSON.stringify({ msg: "billing settled", lapsed: settled }));
+      }
       return;
     }
     const result = await backupUserDb(env.USER_DB, SELFHOST_USER, env.BACKUPS);

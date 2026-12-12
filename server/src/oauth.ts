@@ -20,6 +20,7 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import { Hono, type Context } from "hono";
 import { verifyAccessJwt } from "./access";
+import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, type AppEnv } from "./config";
 import { escapeHtml, page, redirect } from "./html";
 import { SCOPES } from "./mcp";
@@ -175,6 +176,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
   });
 
   registerSaasRoutes(app);
+  registerBillingRoutes(app);
 
   app.get("/authorize", async (c) => {
     const mode = appMode(c.env);
