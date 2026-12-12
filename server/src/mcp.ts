@@ -1,0 +1,794 @@
+// The MCP server: the tools AI clients use to read and write the meal log.
+//
+// Tools are thin wrappers over the actions in actions.ts, so validation and
+// nutrient math stay in one place. Every write tool:
+// - needs the `write` scope,
+// - counts against MCP_WRITE_LIMITER per OAuth grant,
+// - is recorded in audit_logs (who, which tool, input, result or error),
+// - removes rows by soft delete only (deleted_at), never by DELETE.
+// Meal-log writes are limited to the last 7 days (6 days ago – today, JST).
+
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import type { AuthInfo } from "@modelcontextprotocol/server";
+import { and, desc, eq, gte, isNull } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/d1";
+import { env } from "cloudflare:workers";
+import { z } from "zod";
+import { Actions } from "./actions";
+import { INSTRUCTIONS } from "./instructions";
+import { createCtx, runAction } from "./runtime";
+import * as schema from "./schema";
+
+type A = typeof Actions;
+type ActionName = keyof A;
+
+export interface Grant {
+  userId: string;
+  clientId: string;
+  scopes: string[];
+}
+
+export const SCOPES = ["read", "write"] as const;
+
+const RECENT_DAYS = 6;
+
+function todayJst(now = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Tokyo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+function shiftDate(date: string, days: number): string {
+  const [y = 0, m = 1, d = 1] = date.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d) + days * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+}
+
+/** Throws unless `date` is between 6 days ago and today (Asia/Tokyo). */
+export function assertRecentDate(date: string, now = new Date()): void {
+  const today = todayJst(now);
+  const oldest = shiftDate(today, -RECENT_DAYS);
+  if (date < oldest || date > today) {
+    throw new Error(
+      `記録の作成・修正・削除は ${oldest}〜${today}（日本時間）の分だけです`,
+    );
+  }
+}
+
+const slot = z.enum(["breakfast", "lunch", "dinner", "snack"]);
+const dateStr = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .describe("YYYY-MM-DD（日本時間の日付）");
+
+// ---------------------------------------------------------------------------
+
+function text(data: unknown) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
+}
+
+function failure(message: string) {
+  return { content: [{ type: "text" as const, text: message }], isError: true };
+}
+
+function messageOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function sanitize(value: unknown): unknown {
+  // Strip control characters from every string the client sends, before
+  // validation, so names and notes never carry them into the database.
+  if (typeof value === "string") {
+    // eslint-disable-next-line no-control-regex
+    return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  }
+  if (Array.isArray(value)) return value.map(sanitize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, sanitize(v)]),
+    );
+  }
+  return value;
+}
+
+export function buildServer(grant: Grant): McpServer {
+  const db = drizzle(env.DB, { schema });
+  const ctx = createCtx(env.DB, schema);
+
+  async function call<K extends ActionName>(
+    name: K,
+    args: z.input<A[K]["request"]>,
+  ): Promise<z.output<A[K]["response"]>> {
+    return (await runAction(Actions, name, args, ctx)) as z.output<
+      A[K]["response"]
+    >;
+  }
+
+  async function audit(
+    tool: string,
+    input: unknown,
+    ok: boolean,
+    result: unknown,
+    target?: { type: string; id?: number | null },
+  ) {
+    await db.insert(schema.auditLogs).values({
+      at: new Date(),
+      userId: grant.userId,
+      clientId: grant.clientId,
+      tool,
+      targetType: target?.type ?? null,
+      targetId: target?.id ?? null,
+      inputJson: JSON.stringify(input),
+      resultJson: JSON.stringify(result),
+      ok: ok ? 1 : 0,
+    });
+  }
+
+  async function read<T>(fn: () => Promise<T>) {
+    try {
+      return text(await fn());
+    } catch (e) {
+      return failure(messageOf(e));
+    }
+  }
+
+  async function write<T>(
+    tool: string,
+    input: unknown,
+    targetType: string,
+    fn: () => Promise<{ result: T; targetId?: number | null }>,
+  ) {
+    if (!grant.scopes.includes("write")) {
+      return failure("この接続には書き込み権限（write スコープ）がありません");
+    }
+    const { success } = await env.MCP_WRITE_LIMITER.limit({
+      key: `${grant.userId}:${grant.clientId}`,
+    });
+    if (!success) {
+      return failure("書き込みが多すぎます。1分ほど待ってから再試行してください");
+    }
+    try {
+      const { result, targetId } = await fn();
+      await audit(tool, input, true, result, { type: targetType, id: targetId });
+      return text(result);
+    } catch (e) {
+      const message = messageOf(e);
+      await audit(tool, input, false, { error: message }, { type: targetType });
+      return failure(message);
+    }
+  }
+
+  async function loadLiveLog(id: number) {
+    const rows = await db
+      .select()
+      .from(schema.mealLogs)
+      .where(and(eq(schema.mealLogs.id, id), isNull(schema.mealLogs.deletedAt)))
+      .limit(1);
+    const row = rows[0];
+    if (!row) throw new Error("指定された記録が見つかりません");
+    return row;
+  }
+
+  const server = new McpServer(
+    { name: "gomameshi", version: "1.0.0" },
+    { instructions: INSTRUCTIONS },
+  );
+
+  const readOnly = { readOnlyHint: true, openWorldHint: false } as const;
+  const additive = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
+  const changing = { readOnlyHint: false, destructiveHint: true, openWorldHint: false } as const;
+
+  // ---------------------------------------------------------------- reads
+
+  server.registerTool(
+    "get_daily_summaries",
+    {
+      title: "日ごとの合計",
+      description:
+        "期間内の各日の摂取エネルギー・PFC・食塩・微量栄養素の合計と、その日の目標値を返す。記録のない日は logged=false。期間は最大93日。",
+      inputSchema: z.object({ startDate: dateStr, endDate: dateStr }),
+      annotations: readOnly,
+    },
+    (args) =>
+      read(async () => {
+        const days =
+          (Date.parse(args.endDate) - Date.parse(args.startDate)) / 86_400_000;
+        if (!(days >= 0 && days <= 92)) {
+          throw new Error("期間指定が不正です（最大93日）");
+        }
+        const [{ summaries }, { entries }, current] = await Promise.all([
+          call("getDailySummaries", args),
+          call("listTargetHistory", {}),
+          call("getSettings", {}),
+        ]);
+        // entries are oldest first; the target for a day is the newest
+        // entry whose effectiveDate is on or before it.
+        const newestFirst = [...entries].reverse();
+        const targetFor = (date: string) => {
+          const h = newestFirst.find((e) => e.effectiveDate <= date);
+          if (h) {
+            return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
+          }
+          return entries.length === 0 && current.targetKcal != null
+            ? {
+                kcal: current.targetKcal,
+                proteinG: current.targetProteinG,
+                fatG: current.targetFatG,
+                carbsG: current.targetCarbsG,
+              }
+            : null;
+        };
+        return {
+          summaries: summaries.map((s) => ({ ...s, target: targetFor(s.date) })),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "list_meal_logs",
+    {
+      title: "食事記録の一覧",
+      description:
+        "期間内の食事記録を古い順に返す（最大93日・既定500件・最大2000件）。食事枠・食品 id・外食で絞り込める。truncated=true ならまだ続きがある。",
+      inputSchema: Actions.listMealLogsInRange.request,
+      annotations: readOnly,
+    },
+    (args) => read(() => call("listMealLogsInRange", args)),
+  );
+
+  server.registerTool(
+    "search_foods",
+    {
+      title: "食品マスタの検索",
+      description:
+        "食品マスタ（日本食品標準成分表の全食品＋登録した市販品など）を名前の部分一致で探す。よく使う順。source で出どころを絞り、offset と limit（既定20・最大100）でページ送りする。total は該当件数。",
+      inputSchema: z.object({
+        query: z.string().max(100).optional(),
+        source: z.enum(["table", "label", "manual", "ai", "blend"]).optional(),
+        offset: z.number().int().min(0).max(100000).optional(),
+        limit: z.number().int().positive().max(100).optional(),
+      }),
+      annotations: readOnly,
+    },
+    (args) => read(() => call("listFoods", { ...args, limit: args.limit ?? 20 })),
+  );
+
+  server.registerTool(
+    "get_foods",
+    {
+      title: "食品を id で取得",
+      description:
+        "食品マスタを id で取得する（最大100件）。削除済みの食品も deletedAt 付きで返す。",
+      inputSchema: Actions.getFoodsByIds.request,
+      annotations: readOnly,
+    },
+    (args) => read(() => call("getFoodsByIds", args)),
+  );
+
+  server.registerTool(
+    "list_frequent_foods",
+    {
+      title: "よく使う食品",
+      description: "記録に使ったことのある食品を、使った回数の多い順に返す（既定30件・最大300件）。",
+      inputSchema: z.object({ limit: z.number().int().positive().max(300).optional() }),
+      annotations: readOnly,
+    },
+    (args) => read(() => call("listUsedFoods", { limit: args.limit ?? 30 })),
+  );
+
+  server.registerTool(
+    "list_recipes",
+    {
+      title: "レシピの一覧",
+      description:
+        "保存したレシピを更新が新しい順に返す。材料ごとの根拠、全体と1人前の栄養価つき。query でタイトルを部分一致で絞り、limit（既定20・最大100）で件数を絞る。",
+      inputSchema: z.object({
+        query: z.string().max(100).optional(),
+        limit: z.number().int().positive().max(100).optional(),
+      }),
+      annotations: readOnly,
+    },
+    (args) =>
+      read(async () => {
+        const { recipes } = await call("listRecipes", {});
+        const q = args.query?.replace(/[\s　]+/g, "").toLowerCase();
+        const matched = q
+          ? recipes.filter((r) => r.title.replace(/[\s　]+/g, "").toLowerCase().includes(q))
+          : recipes;
+        return { recipes: matched.slice(0, args.limit ?? 20), total: matched.length };
+      }),
+  );
+
+  server.registerTool(
+    "get_targets",
+    {
+      title: "目標値",
+      description: "現在の1日の目標（kcal・PFC）と、目標の変更履歴（新しい順）を返す。",
+      inputSchema: z.object({}),
+      annotations: readOnly,
+    },
+    () =>
+      read(async () => {
+        const [current, { entries }] = await Promise.all([
+          call("getSettings", {}),
+          call("listTargetHistory", {}),
+        ]);
+        return { current, history: [...entries].reverse() };
+      }),
+  );
+
+  server.registerTool(
+    "get_consumption",
+    {
+      title: "消費ペース",
+      description:
+        "選んだ食品（最大30件）を直近 days 日（0 なら全期間）にどれだけ消費したかを、グラム換算と1日・1週あたりのペースで返す。レシピや複合料理の構成要素も合算する。",
+      inputSchema: Actions.getConsumptionStats.request,
+      annotations: readOnly,
+    },
+    (args) => read(() => call("getConsumptionStats", args)),
+  );
+
+  server.registerTool(
+    "list_consumption_groups",
+    {
+      title: "摂取グループの一覧",
+      description: "消費ペースをまとめて見るための食品のグループを返す。",
+      inputSchema: z.object({}),
+      annotations: readOnly,
+    },
+    () => read(() => call("listConsumptionGroups", {})),
+  );
+
+  server.registerTool(
+    "list_audit_logs",
+    {
+      title: "書き込みの履歴",
+      description:
+        "MCP からの書き込み（どのクライアントが、どのツールで、何を渡し、どうなったか）を新しい順に返す。since（YYYY-MM-DD、日本時間）以降に絞れる。limit は既定50・最大200。",
+      inputSchema: z.object({
+        since: dateStr.optional(),
+        limit: z.number().int().positive().max(200).optional(),
+      }),
+      annotations: readOnly,
+    },
+    (args) =>
+      read(async () => {
+        const sinceMs = args.since
+          ? Date.parse(`${args.since}T00:00:00+09:00`)
+          : null;
+        const rows = await db
+          .select()
+          .from(schema.auditLogs)
+          .where(sinceMs != null ? gte(schema.auditLogs.at, new Date(sinceMs)) : undefined)
+          .orderBy(desc(schema.auditLogs.id))
+          .limit(args.limit ?? 50);
+        return {
+          logs: rows.map((r) => ({
+            id: r.id,
+            at: r.at.toISOString(),
+            clientId: r.clientId,
+            tool: r.tool,
+            targetType: r.targetType,
+            targetId: r.targetId,
+            ok: r.ok === 1,
+            input: JSON.parse(r.inputJson) as unknown,
+            result: r.resultJson ? (JSON.parse(r.resultJson) as unknown) : null,
+          })),
+        };
+      }),
+  );
+
+  // --------------------------------------------------------------- writes
+
+  const logItem = z.discriminatedUnion("type", [
+    z.object({
+      type: z.literal("food"),
+      foodId: z.number().int().positive(),
+      quantity: z.number().positive().max(100000),
+      unit: z
+        .string()
+        .min(1)
+        .max(10)
+        .describe("g、または食品の defaultUnit（個・食など。unitGrams がある食品はグラム換算される）"),
+    }),
+    z.object({
+      type: z.literal("recipe"),
+      recipeId: z.number().int().positive(),
+      servings: z.number().positive().max(100).describe("食べた人前（例: 1, 0.5）"),
+    }),
+    z.object({
+      type: z.literal("dish"),
+      dishName: z.string().min(1).max(100),
+      originalText: z.string().min(1).max(200).describe("本人の言葉や写真から読み取った料理の説明"),
+      rationale: z.string().max(500),
+      parts: Actions.logAssistParts.request.shape.parts,
+    }),
+  ]);
+
+  server.registerTool(
+    "log_meal",
+    {
+      title: "食事を記録",
+      description:
+        "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
+      inputSchema: z.object({
+        date: dateStr,
+        slot,
+        eatingOut: z.boolean().optional(),
+        items: z.array(logItem).min(1).max(30),
+      }),
+      annotations: additive,
+    },
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("log_meal", args, "meal_log", async () => {
+        assertRecentDate(args.date);
+        const base = { date: args.date, slot: args.slot, eatingOut: args.eatingOut };
+        const entries: unknown[] = [];
+        const errors: Array<{ index: number; error: string }> = [];
+        for (const [index, item] of args.items.entries()) {
+          try {
+            if (item.type === "food") {
+              const { entry } = await call("logMeal", {
+                ...base,
+                foodId: item.foodId,
+                quantity: item.quantity,
+                unit: item.unit,
+              });
+              entries.push(entry);
+            } else if (item.type === "recipe") {
+              const { entry } = await call("logRecipe", {
+                ...base,
+                recipeId: item.recipeId,
+                amount: item.servings,
+              });
+              entries.push(entry);
+            } else {
+              const { entry } = await call("logAssistParts", {
+                ...base,
+                dishName: item.dishName,
+                originalText: item.originalText,
+                rationale: item.rationale,
+                parts: item.parts,
+              });
+              entries.push(entry);
+            }
+          } catch (e) {
+            errors.push({ index, error: messageOf(e) });
+          }
+        }
+        if (entries.length === 0) {
+          throw new Error(errors.map((e) => `#${e.index}: ${e.error}`).join(" / "));
+        }
+        return { result: { entries, errors } };
+      });
+    },
+  );
+
+  server.registerTool(
+    "update_meal_log",
+    {
+      title: "食事記録を修正",
+      description:
+        "記録1件の日付・食事枠・量・外食フラグを直す。量を変えると、その記録の栄養値を新旧の量の比で計算し直す（記録したときの基準を保つ）。修正前も修正後も6日前〜今日の記録だけ。",
+      inputSchema: Actions.updateMealLog.request,
+      annotations: changing,
+    },
+    (args) =>
+      write("update_meal_log", args, "meal_log", async () => {
+        const row = await loadLiveLog(args.id);
+        assertRecentDate(row.date);
+        if (args.date) assertRecentDate(args.date);
+        const result = await call("updateMealLog", args);
+        return { result, targetId: args.id };
+      }),
+  );
+
+  server.registerTool(
+    "delete_meal_log",
+    {
+      title: "食事記録を削除",
+      description: "記録1件を論理削除する（6日前〜今日の記録だけ）。合計からは除かれる。",
+      inputSchema: z.object({ id: z.number().int().positive() }),
+      annotations: changing,
+    },
+    (args) =>
+      write("delete_meal_log", args, "meal_log", async () => {
+        const row = await loadLiveLog(args.id);
+        assertRecentDate(row.date);
+        await call("deleteMealLog", args);
+        return { result: { ok: true, deleted: row }, targetId: args.id };
+      }),
+  );
+
+  const foodFields = Actions.upsertFood.request.omit({ id: true });
+
+  server.registerTool(
+    "create_food",
+    {
+      title: "食品を登録",
+      description:
+        "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI が調べた値。sourceName と sourceUrl 必須）／manual（手入力）。",
+      inputSchema: foodFields,
+      annotations: additive,
+    },
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("create_food", args, "food", async () => {
+        if (args.source === "table" || args.source === "blend") {
+          throw new Error("source に table・blend は使えません（配合食品は create_blend_food）");
+        }
+        if (args.source === "ai" && (!args.sourceName || !args.sourceUrl)) {
+          throw new Error("source が ai のときは sourceName と sourceUrl が必要です");
+        }
+        const result = await call("upsertFood", args);
+        return { result, targetId: result.id };
+      });
+    },
+  );
+
+  server.registerTool(
+    "update_food",
+    {
+      title: "食品を修正",
+      description:
+        "登録済みの食品を丸ごと置き換える（全項目を渡す）。過去の食事記録は記録時の値のままで変わらない。",
+      inputSchema: Actions.upsertFood.request.required({ id: true }),
+      annotations: changing,
+    },
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("update_food", args, "food", async () => {
+        const [before] = (await call("getFoodsByIds", { ids: [args.id] })).foods;
+        if (!before || before.deletedAt) throw new Error("指定された食品が見つかりません");
+        const result = await call("upsertFood", args);
+        return { result: { ...result, before }, targetId: args.id };
+      });
+    },
+  );
+
+  server.registerTool(
+    "delete_food",
+    {
+      title: "食品を削除",
+      description: "食品をマスタから論理削除する。過去の食事記録は残る。",
+      inputSchema: z.object({ id: z.number().int().positive() }),
+      annotations: changing,
+    },
+    (args) =>
+      write("delete_food", args, "food", async () => {
+        await call("deleteFood", args);
+        return { result: { ok: true }, targetId: args.id };
+      }),
+  );
+
+  server.registerTool(
+    "create_blend_food",
+    {
+      title: "配合食品を登録",
+      description:
+        "マスタの食品を部品にして配合食品（例: もち麦50%ご飯）を登録する。部品×グラムから100gあたりの値をサーバーが計算する。id を渡すと既存の配合食品を置き換える。",
+      inputSchema: Actions.saveBlendFood.request,
+      annotations: additive,
+    },
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("create_blend_food", args, "food", async () => {
+        const result = await call("saveBlendFood", args);
+        return { result, targetId: result.id };
+      });
+    },
+  );
+
+  const recipeIngredient = z.object({
+    name: z.string().min(1).max(100),
+    foodId: z
+      .number()
+      .int()
+      .positive()
+      .nullable()
+      .describe("対応するマスタ食品。null なら manual の値で計算するか、計算から外す"),
+    grams: z.number().min(0).max(100000).nullable(),
+    amountText: z.string().max(60).optional().describe("元の分量表記（例: 大さじ1）"),
+    manual: z
+      .object({
+        kcal: z.number().min(0).max(100000),
+        proteinG: z.number().min(0).max(100000),
+        fatG: z.number().min(0).max(100000),
+        carbsG: z.number().min(0).max(100000),
+        saltG: z.number().min(0).max(100000).nullable().optional(),
+      })
+      .optional()
+      .describe("マスタに無い材料の、その分量での栄養値（出典が分かるものだけ）"),
+  });
+
+  const recipeInput = z.object({
+    title: z.string().min(1).max(100),
+    servings: z.number().positive().max(1000).nullable(),
+    servingsLabel: z.string().max(60).optional(),
+    sourceUrl: z.string().url().max(1000).nullable().optional(),
+    ingredients: z.array(recipeIngredient).min(1).max(100),
+  });
+
+  const toSaveRecipeArgs = (args: z.infer<typeof recipeInput>, id?: number) => {
+    const nullMicros = {
+      fiberG: null, potassiumMg: null, calciumMg: null, magnesiumMg: null,
+      ironMg: null, vitaminDMcg: null, vitaminB1Mg: null, vitaminB2Mg: null,
+      vitaminB6Mg: null, vitaminB12Mcg: null, folateMcg: null, vitaminCMg: null,
+    };
+    return {
+      id,
+      title: args.title,
+      servings: args.servings,
+      servingsLabel: args.servingsLabel,
+      sourceType: args.sourceUrl ? ("url" as const) : ("manual" as const),
+      sourceUrl: args.sourceUrl ?? null,
+      ingredients: args.ingredients.map((ing) => ({
+        name: ing.name,
+        amount: ing.grams,
+        unit: "g",
+        amountText: ing.amountText ?? "",
+        grams: ing.grams,
+        matchedFoodId: ing.foodId,
+        matchedFoodName: null,
+        basisMode: ing.foodId != null ? ("food" as const) : ing.manual ? ("manual" as const) : ("unknown" as const),
+        kcal: ing.manual?.kcal ?? null,
+        proteinG: ing.manual?.proteinG ?? null,
+        fatG: ing.manual?.fatG ?? null,
+        carbsG: ing.manual?.carbsG ?? null,
+        saltG: ing.manual?.saltG ?? null,
+        ...nullMicros,
+      })),
+    };
+  };
+
+  server.registerTool(
+    "create_recipe",
+    {
+      title: "レシピを登録",
+      description:
+        "材料から栄養価を計算してレシピを登録する。foodId のある材料はマスタ×グラムで、manual の材料はその値で計算し、どちらも無い材料は合計から外す。servings を入れると1人前で記録できる。",
+      inputSchema: recipeInput,
+      annotations: additive,
+    },
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("create_recipe", args, "recipe", async () => {
+        const result = await call("saveRecipe", toSaveRecipeArgs(args));
+        return { result, targetId: result.id };
+      });
+    },
+  );
+
+  server.registerTool(
+    "update_recipe",
+    {
+      title: "レシピを修正",
+      description: "レシピを丸ごと置き換える（材料もすべて渡す）。過去の食事記録は変わらない。",
+      inputSchema: recipeInput.extend({ id: z.number().int().positive() }),
+      annotations: changing,
+    },
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("update_recipe", args, "recipe", async () => {
+        const result = await call("saveRecipe", toSaveRecipeArgs(args, args.id));
+        return { result, targetId: args.id };
+      });
+    },
+  );
+
+  server.registerTool(
+    "delete_recipe",
+    {
+      title: "レシピを削除",
+      description: "レシピを論理削除する。過去の食事記録は残る。",
+      inputSchema: z.object({ id: z.number().int().positive() }),
+      annotations: changing,
+    },
+    (args) =>
+      write("delete_recipe", args, "recipe", async () => {
+        await call("deleteRecipe", args);
+        return { result: { ok: true }, targetId: args.id };
+      }),
+  );
+
+  server.registerTool(
+    "set_target",
+    {
+      title: "目標を設定",
+      description:
+        "1日の目標（kcal・PFC のグラム）を effectiveDate から有効にする。同じ日付の目標があれば id を渡して修正する。根拠（使った基準や本人の指示）は返答で伝える。",
+      inputSchema: Actions.upsertTargetHistory.request,
+      annotations: changing,
+    },
+    (args) =>
+      write("set_target", args, "target", async () => {
+        const result = await call("upsertTargetHistory", args);
+        return { result, targetId: result.id };
+      }),
+  );
+
+  server.registerTool(
+    "delete_target",
+    {
+      title: "目標の履歴を削除",
+      description: "目標の履歴1件を消す。消した内容は監査ログに残る。現在の目標は残った最新の履歴から決まる。",
+      inputSchema: z.object({ id: z.number().int().positive() }),
+      annotations: changing,
+    },
+    (args) =>
+      write("delete_target", args, "target", async () => {
+        const { entries } = await call("listTargetHistory", {});
+        const before = entries.find((h) => h.id === args.id);
+        if (!before) throw new Error("指定された目標が見つかりません");
+        await call("deleteTargetHistory", args);
+        return { result: { ok: true, deleted: before }, targetId: args.id };
+      }),
+  );
+
+  server.registerTool(
+    "save_consumption_group",
+    {
+      title: "摂取グループを保存",
+      description: "消費ペースをまとめて見る食品のグループを作る。id を渡すと置き換える。",
+      inputSchema: Actions.saveConsumptionGroup.request,
+      annotations: additive,
+    },
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("save_consumption_group", args, "consumption_group", async () => {
+        const result = await call("saveConsumptionGroup", args);
+        return { result, targetId: result.group.id };
+      });
+    },
+  );
+
+  server.registerTool(
+    "delete_consumption_group",
+    {
+      title: "摂取グループを削除",
+      description: "摂取グループを論理削除する。",
+      inputSchema: z.object({ id: z.number().int().positive() }),
+      annotations: changing,
+    },
+    (args) =>
+      write("delete_consumption_group", args, "consumption_group", async () => {
+        await call("deleteConsumptionGroup", args);
+        return { result: { ok: true }, targetId: args.id };
+      }),
+  );
+
+  server.registerTool(
+    "import_food_table",
+    {
+      title: "成分表を取り込む",
+      description:
+        "日本食品標準成分表（八訂）増補2023 の全食品（約2,500件、100gあたり）を食品マスタに入れる。食品番号で冪等で、登録済みの市販品などには触れない。新しい環境の初期設定で1回だけ使う。",
+      inputSchema: z.object({}),
+      annotations: additive,
+    },
+    () =>
+      write("import_food_table", {}, "food", async () => ({
+        result: await call("importFoodTable", {}),
+      })),
+  );
+
+  return server;
+}
+
+/** Turns the AuthInfo the handler passes through into the caller's grant. */
+function grantOf(authInfo: AuthInfo | undefined): Grant {
+  const props = (authInfo?.extra?.props ?? {}) as { userId?: unknown };
+  return {
+    userId: typeof props.userId === "string" ? props.userId : "unknown",
+    clientId: authInfo?.clientId ?? "unknown",
+    scopes: authInfo?.scopes ?? [],
+  };
+}
+
+export const mcpHandler = createMcpHandler((ctx) => buildServer(grantOf(ctx.authInfo)));

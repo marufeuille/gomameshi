@@ -1,62 +1,41 @@
-// Worker entry: the React app as static assets, and the action API the
-// client calls (`POST /api/actions` with `{action, args}`).
+// Worker entry: an OAuth 2.1 provider in front of the MCP endpoint.
+//
+// /mcp                      MCP (streamable HTTP), bearer token required
+// /authorize                consent page (Cloudflare Access + Access JWT check)
+// /token, /register,
+// /.well-known/*            OAuth endpoints served by workers-oauth-provider
 
-import { Hono } from "hono";
-import { verifyAccessJwt, type AccessIdentity } from "./access";
-import { Actions } from "./actions";
-import { ActionInputError, createCtx, runAction } from "./runtime";
-import * as schema from "./schema";
+import OAuthProvider, {
+  type OAuthProviderOptions,
+  type OAuthResourceContext,
+} from "@cloudflare/workers-oauth-provider";
+import { env as globalEnv } from "cloudflare:workers";
+import { mcpHandler } from "./mcp";
+import { createAuthApp, createOAuthOptions, type AuthProps } from "./oauth";
 
-type AppEnv = {
-  Bindings: Env & {
-    // Local development only (.dev.vars). Never set in wrangler.jsonc.
-    ACCESS_DEV_BYPASS?: string;
-  };
-  Variables: { identity: AccessIdentity };
+const mcpApi = {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const { auth, props } = ctx as OAuthResourceContext<AuthProps>;
+    const { success } = await env.MCP_LIMITER.limit({
+      key: `${auth.userId ?? props.userId}:${auth.clientId ?? ""}`,
+    });
+    if (!success) {
+      return Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
+    }
+    return mcpHandler.fetch(request, {
+      authInfo: {
+        token: auth.token,
+        clientId: auth.clientId ?? "unknown",
+        scopes: auth.scope,
+        expiresAt: auth.expiresAt,
+        extra: { props },
+      },
+    });
+  },
 };
 
-export const app = new Hono<AppEnv>();
+let options: OAuthProviderOptions<Env>;
+const authApp = createAuthApp(() => options);
+options = createOAuthOptions(authApp, mcpApi, globalEnv.MCP_RESOURCE_URL);
 
-app.use("/api/*", async (c, next) => {
-  if (c.env.ACCESS_DEV_BYPASS === "1") {
-    c.set("identity", { sub: "dev", email: null });
-    return next();
-  }
-  const identity = await verifyAccessJwt(c.req.header("Cf-Access-Jwt-Assertion"), {
-    teamDomain: c.env.ACCESS_TEAM_DOMAIN,
-    aud: c.env.ACCESS_AUD,
-  });
-  if (!identity) return c.json({ error: "unauthorized" }, 401);
-  c.set("identity", identity);
-  return next();
-});
-
-app.post("/api/actions", async (c) => {
-  let body: unknown;
-  try {
-    body = await c.req.json();
-  } catch {
-    return c.json({ error: "リクエストが JSON ではありません" }, 400);
-  }
-  const { action, args } = (body ?? {}) as { action?: unknown; args?: unknown };
-  if (typeof action !== "string") {
-    return c.json({ error: "action がありません" }, 400);
-  }
-  try {
-    const result = await runAction(Actions, action, args, createCtx(c.env.DB, schema));
-    return c.json(result);
-  } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    if (e instanceof ActionInputError) return c.json({ error: message }, 400);
-    console.error(JSON.stringify({ msg: "action failed", action, error: message }));
-    // Handler errors carry user-facing Japanese messages ("指定された食品が
-    // 見つかりません"), which the client shows as they are.
-    return c.json({ error: message }, 422);
-  }
-});
-
-app.all("/api/*", (c) => c.json({ error: "not found" }, 404));
-
-app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
-
-export default app;
+export default new OAuthProvider(options);
