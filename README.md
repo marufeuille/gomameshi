@@ -37,6 +37,9 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
 | `server/src/access.ts` | Cloudflare Access の JWT 検証（selfhost の同意画面の本人確認） |
 | `server/src/saasAuth.ts` | Google でサインイン・ログアウト（saas） |
+| `server/src/accountRoutes.ts` | アカウント画面: 接続案内・接続中のアプリ・JSON ダウンロード・招待コード・退会（saas） |
+| `server/src/purge.ts` | 退会と全データの削除（saas） |
+| `server/src/invite.ts` | 招待コード（saas）。発行は `scripts/issue-invite-code.ts` |
 | `server/src/google.ts` | Google の OpenID Connect（PKCE・ID トークンの検証） |
 | `server/src/accounts.ts` | アカウント登録・トライアル・締め出し（管理用 D1、saas） |
 | `server/src/session.ts` | ブラウザのセッション・CSRF・戻り先の検証（saas） |

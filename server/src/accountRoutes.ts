@@ -1,0 +1,256 @@
+// The account page (saas mode only; 404 in selfhost mode).
+//
+// GET  /account                    status, plan, how to connect an AI,
+//                                  connected apps, export, delete
+// POST /account/grants/:id/revoke  disconnect one AI client
+// POST /account/invite             redeem an invitation code
+// GET  /account/export             download all of one's data as JSON
+// GET  /account/delete             what deleting means, and the confirmation
+// POST /account/delete             delete the account and all its data
+//
+// Everything here stays available to an account whose trial or plan has
+// ended, until its data is deleted.
+
+import { getOAuthApi, type OAuthHelpers, type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
+import type { Context, Hono } from "hono";
+import type { Account } from "./accounts";
+import { mcpAccess, settleAccount } from "./billing";
+import { formSession } from "./billingRoutes";
+import { appMode, billingConfig } from "./config";
+import { escapeHtml, jstDate, jstDateTime, page, redirect } from "./html";
+import { redeemInviteCode } from "./invite";
+import { listAllGrants, purgeAccount } from "./purge";
+import { accountDetails, billingForms, requireSaas, signInPath, statusLine, type HonoEnv } from "./saasAuth";
+import { clearSessionCookie, csrfToken, readSession } from "./session";
+import { StripeError, stripeClient } from "./stripe";
+
+type C = Context<HonoEnv>;
+
+const backLink = '<p><a href="/account">アカウントへ戻る</a></p>';
+const tokenField = (csrf: string) => `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">`;
+
+const stripeFor = (c: C) => {
+  const billing = billingConfig(c.env);
+  return billing.ok ? stripeClient(billing.config.stripeSecretKey) : null;
+};
+
+/** The client's self-reported name, and its verified domain if it has one. */
+async function clientLabel(oauth: OAuthHelpers, clientId: string): Promise<string> {
+  let name: string | undefined;
+  try {
+    name = (await oauth.lookupClient(clientId))?.clientName;
+  } catch {
+    // A client metadata document that cannot be fetched right now.
+  }
+  let domain = "";
+  if (clientId.startsWith("https://")) {
+    try {
+      domain = new URL(clientId).hostname;
+    } catch {
+      // Not a URL after all.
+    }
+  }
+  if (name && domain) return `${name}（${domain}）`;
+  return name || domain || "名前のないアプリ";
+}
+
+async function connectedApps(oauth: OAuthHelpers, userId: string, csrf: string): Promise<string> {
+  const grants = (await listAllGrants(oauth, userId)).sort((a, b) => b.createdAt - a.createdAt);
+  if (grants.length === 0) return "<p>接続しているアプリはありません。</p>";
+  const items = await Promise.all(
+    grants.map(
+      async (g) => `<div class="box"><p><strong>${escapeHtml(await clientLabel(oauth, g.clientId))}</strong><br>
+許可した日時: ${jstDateTime(g.createdAt * 1000)}</p>
+<form method="post" action="/account/grants/${encodeURIComponent(g.id)}/revoke">${tokenField(csrf)}<button class="deny">接続を解除する</button></form></div>`,
+    ),
+  );
+  return items.join("");
+}
+
+function connectGuide(mcpUrl: string): string {
+  const url = escapeHtml(mcpUrl);
+  return `<h2>AI とつなぐ</h2>
+<p>MCP サーバーの URL:</p>
+<p class="box"><code>${url}</code></p>
+<details><summary>Claude</summary><ol>
+<li>「カスタマイズ」→「コネクタ」を開く</li>
+<li>「+ 追加」→「カスタムコネクタを追加」を選び、上の URL を入力する</li>
+<li>画面の案内に沿って、ごまめしへのアクセスを許可する</li></ol></details>
+<details><summary>ChatGPT（Web 版）</summary><ol>
+<li><code>chatgpt.com/plugins</code> を開く</li>
+<li>「+」→「カスタム MCP サーバーを追加」を選び、上の URL を入力する</li>
+<li>画面の案内に沿って、ごまめしへのアクセスを許可する</li></ol>
+<p>ご利用のプランやワークスペースの設定によっては使えない場合があります。</p></details>
+<details><summary>手元の MCP クライアント</summary>
+<p>Streamable HTTP と OAuth に対応したクライアントに上の URL を登録します。Claude Code の場合:</p>
+<p class="box"><code>claude mcp add --transport http gomameshi ${url}</code></p>
+<p>その後、<code>/mcp</code> からサインインします。</p></details>`;
+}
+
+function inviteForm(account: Account, csrf: string, now: number): string {
+  if (account.billingStatus === "comped" && mcpAccess(account, now).allowed) return "";
+  const paying = account.billingStatus === "active" || account.billingStatus === "past_due";
+  return `<details><summary>招待コードをお持ちの方</summary>
+<form method="post" action="/account/invite">${tokenField(csrf)}
+${paying ? "<p>コードを使うと招待による無料利用に切り替わり、有料プランは期間終了時に解約されます。</p>" : ""}
+<p><label>招待コード <input name="code" required maxlength="64" autocomplete="off" autocapitalize="characters"></label></p>
+<button class="approve">コードを使う</button></form></details>`;
+}
+
+const notices: Record<string, string> = {
+  revoked: "接続を解除しました。反映まで1分ほどかかる場合があります。",
+  invited: "招待コードを適用しました。",
+};
+
+/** Failures of a Stripe call made while changing the account. */
+function stripeFailure(e: unknown, what: string, message: string): Response {
+  if (!(e instanceof StripeError)) throw e;
+  console.error(JSON.stringify({ msg: `${what} failed`, status: e.status, code: e.code, error: e.message }));
+  return page("ごまめし", `<p class="warn">${message}</p>${backLink}`, 502);
+}
+
+export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthProviderOptions<Env>): void {
+  const saasOnly = async (c: C, next: () => Promise<void>) => {
+    if (appMode(c.env) !== "saas") return c.notFound();
+    await next();
+  };
+  app.use("/account", saasOnly);
+  app.use("/account/*", saasOnly);
+
+  app.get("/account", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const current = await readSession(cfg.db, c.req.raw, { rotate: true });
+    if (!current) return redirect(signInPath("/account"));
+    const now = Date.now();
+    const account = await settleAccount(cfg.db, current.session.account, now);
+    const csrf = await csrfToken(cfg.sessionSecret, current.session);
+    const billing = billingConfig(c.env);
+    const done = c.req.query("done");
+    const notice =
+      c.req.query("checkout") === "done"
+        ? account.billingStatus === "active"
+          ? '<p class="box">ご契約ありがとうございます。</p>'
+          : '<p class="box">お申し込みを受け付けました。反映まで数秒かかる場合があります。しばらくしてからページを再読み込みしてください。</p>'
+        : done && Object.hasOwn(notices, done)
+          ? `<p class="box">${notices[done]}</p>`
+          : "";
+    const apps = await connectedApps(getOAuthApi(getOptions(), c.env), account.id, csrf);
+    return page(
+      "アカウント | ごまめし",
+      `<h1>アカウント</h1>
+${notice}<div class="box"><p><strong>${escapeHtml(statusLine(account, now))}</strong></p>${accountDetails(account, now, billing.ok ? billing.config.monthlyYen : null)}</div>
+${billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : ""}
+${inviteForm(account, csrf, now)}
+${connectGuide(c.env.MCP_RESOURCE_URL)}
+<h2>接続しているアプリ</h2>
+${apps}
+<h2>データの書き出し</h2>
+<p>食事の記録・食品・レシピ・目標・メモなど、保存されているすべての記録を JSON ファイルで受け取れます。</p>
+<p><a class="button" href="/account/export" download>JSON をダウンロード</a></p>
+<h2>お問い合わせ用 ID</h2>
+<p>お問い合わせの際は、この ID をお知らせください。</p>
+<p class="box"><code>${escapeHtml(account.id)}</code></p>
+<form method="post" action="/auth/logout">${tokenField(csrf)}<button class="deny">ログアウト</button></form>
+<p><a href="/account/delete">退会してすべてのデータを削除する</a></p>`,
+      200,
+      current.setCookie ? { "set-cookie": current.setCookie } : undefined,
+    );
+  });
+
+  app.post("/account/grants/:id/revoke", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
+    if (got instanceof Response) return got;
+    // Grants are stored per user, so this can only ever reach one's own.
+    await getOAuthApi(getOptions(), c.env).revokeGrant(c.req.param("id"), got.session.account.id);
+    return redirect("/account?done=revoked", undefined, 303);
+  });
+
+  app.post("/account/invite", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
+    if (got instanceof Response) return got;
+    const code = String(got.form.get("code") ?? "").slice(0, 64);
+    const account = await settleAccount(cfg.db, got.session.account);
+    try {
+      const result = await redeemInviteCode(cfg.db, stripeFor(c), account.id, code);
+      if (result.kind === "invalid") {
+        return page("ごまめし", `<p class="warn">この招待コードは使えません。入力内容をご確認ください。</p>${backLink}`, 400);
+      }
+      return redirect(result.kind === "redeemed" ? "/account?done=invited" : "/account", undefined, 303);
+    } catch (e) {
+      return stripeFailure(e, "invite", "決済サービスとの通信に失敗しました。招待コードはまだ使われていません。しばらくしてからお試しください。");
+    }
+  });
+
+  app.get("/account/export", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const current = await readSession(cfg.db, c.req.raw);
+    if (!current) return redirect(signInPath("/account"));
+    const { id } = current.session.account;
+    const snapshot = await c.env.USER_DB.get(c.env.USER_DB.idFromName(id)).exportAll();
+    return new Response(JSON.stringify(snapshot), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": `attachment; filename="gomameshi-${snapshot.createdAt.slice(0, 10)}.json"`,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  });
+
+  app.get("/account/delete", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const current = await readSession(cfg.db, c.req.raw);
+    if (!current) return redirect(signInPath("/account"));
+    const a = current.session.account;
+    const paid = a.stripeSubscriptionId != null && a.currentPeriodEnd != null && a.currentPeriodEnd > Date.now();
+    const csrf = await csrfToken(cfg.sessionSecret, current.session);
+    return page(
+      "退会 | ごまめし",
+      `<h1>退会とデータの削除</h1>
+<div class="box"><ul>
+<li>食事の記録・食品・レシピ・目標・メモなど、すべてのデータがすぐに削除されます。元に戻せません。</li>
+<li>接続している AI アプリからは使えなくなります。</li>
+<li>有料プランはすぐに解約されます。${paid ? `支払い済みの期間（${jstDate(a.currentPeriodEnd!)} まで）が残っていても使えなくなり、返金はありません。` : ""}</li>
+<li>同じ Google アカウントで登録し直しても、無料トライアルはご利用いただけません。</li>
+</ul></div>
+<p>記録を残したい場合は、先に <a href="/account/export" download>JSON をダウンロード</a> してください。</p>
+<form method="post" action="/account/delete">${tokenField(csrf)}
+<p><label><input type="checkbox" name="confirm" value="1" required> すべてのデータが削除され、元に戻せないことを確認しました</label></p>
+<button class="approve">退会する</button></form>
+${backLink}`,
+    );
+  });
+
+  app.post("/account/delete", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
+    if (got instanceof Response) return got;
+    if (got.form.get("confirm") !== "1") {
+      return page("ごまめし", '<p class="warn">確認欄にチェックを入れてからお進みください。</p><p><a href="/account/delete">戻る</a></p>', 400);
+    }
+    const { id } = got.session.account;
+    const deps = { db: cfg.db, users: c.env.USER_DB, oauth: getOAuthApi(getOptions(), c.env), stripe: stripeFor(c) };
+    const signedOut = { "set-cookie": clearSessionCookie() };
+    try {
+      await purgeAccount(deps, id);
+    } catch (e) {
+      const row = await cfg.db.prepare("SELECT billing_status FROM users WHERE id = ?").bind(id).first<{ billing_status: string }>();
+      if (row?.billing_status !== "deleted") {
+        return stripeFailure(e, "account deletion", "決済サービスとの通信に失敗したため、退会は完了していません。しばらくしてからお試しください。");
+      }
+      // The account is already closed; the daily Cron finishes the rest.
+      console.error(JSON.stringify({ msg: "purge interrupted", user: id, error: e instanceof Error ? e.message : String(e) }));
+      return page("ごまめし", "<p>退会を受け付けました。残りのデータは1日以内に削除されます。</p>", 200, signedOut);
+    }
+    console.log(JSON.stringify({ msg: "account deleted", user: id }));
+    return page("ごまめし", "<p>退会しました。データは削除されました。ご利用ありがとうございました。</p>", 200, signedOut);
+  });
+}

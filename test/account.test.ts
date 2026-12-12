@@ -1,0 +1,421 @@
+// The account page (saas): what it shows, connected apps, the JSON export,
+// invitation codes, and deleting an account with everything stored for it.
+// Stripe is replaced by a small fake behind fetch.
+
+import { createExecutionContext, createScheduledController, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { signInWithGoogle, subjectHash, type Account } from "../server/src/accounts";
+import { readAccount } from "../server/src/billing";
+import { inviteCodeHash } from "../server/src/invite";
+import { createSession } from "../server/src/session";
+import { b64url, sha256B64url } from "../server/src/tokens";
+import worker from "../server/src/worker";
+
+const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
+const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
+const PEPPER = "p".repeat(48);
+const DAY = 86_400_000;
+
+const saasEnv = {
+  ...env,
+  APP_MODE: "saas",
+  GOOGLE_CLIENT_ID: "test-client.apps.googleusercontent.com",
+  GOOGLE_CLIENT_SECRET: "google-secret",
+  SESSION_SECRET: "s".repeat(48),
+  TRIAL_HASH_PEPPER: PEPPER,
+  STRIPE_SECRET_KEY: "sk_test_fake",
+  STRIPE_WEBHOOK_SECRET: "whsec_test_secret",
+  STRIPE_PRICE_ID: "price_monthly290",
+  PLAN_MONTHLY_YEN: "290",
+} as Env;
+
+// ------------------------------------------------------------ fake Stripe
+
+/** Calls that change something, in order. */
+let stripeWrites: string[] = [];
+let openCheckouts: string[] = [];
+let subscriptions: Array<{ id: string; status: string }> = [];
+let stripeDown = false;
+
+const realFetch = globalThis.fetch;
+beforeAll(() => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    if (url.origin !== "https://api.stripe.com") return realFetch(input, init);
+    if (stripeDown) return Response.json({ error: { message: "boom" } }, { status: 500 });
+    const method = init?.method ?? "GET";
+    const path = url.pathname.replace(/^\/v1/, "");
+    if (method !== "GET") stripeWrites.push(`${method} ${path}`);
+    if (method === "GET" && path === "/checkout/sessions") return Response.json({ data: openCheckouts.map((id) => ({ id })) });
+    if (method === "GET" && path === "/subscriptions") return Response.json({ data: subscriptions });
+    return Response.json({ id: "ok", cancel_at_period_end: true });
+  });
+});
+afterAll(() => vi.restoreAllMocks());
+beforeEach(() => {
+  stripeWrites = [];
+  openCheckouts = [];
+  subscriptions = [];
+  stripeDown = false;
+});
+
+// ---------------------------------------------------------------- helpers
+
+async function call(path: string, init: RequestInit = {}, withEnv: Env = saasEnv): Promise<Response> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`${ORIGIN}${path}`, { redirect: "manual", ...init }) as Request<unknown, IncomingRequestCfProperties>,
+    withEnv,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+interface User {
+  sub: string;
+  account: Account;
+  cookie: string;
+}
+
+async function newUser(): Promise<User> {
+  const sub = `account-${crypto.randomUUID()}`;
+  const r = await signInWithGoogle(env.DB, PEPPER, sub);
+  if (r.kind !== "signed_in") throw new Error("sign-in failed");
+  const { setCookie } = await createSession(env.DB, r.account.id);
+  return { sub, account: r.account, cookie: setCookie.split(";")[0]! };
+}
+
+const get = (user: User, path: string) => call(path, { headers: { cookie: user.cookie } });
+
+async function csrfOf(user: User): Promise<string> {
+  const html = await (await get(user, "/account")).text();
+  return /name="csrf" value="([^"]+)"/.exec(html)![1]!;
+}
+
+function post(user: User, path: string, body: Record<string, string>, origin = ORIGIN): Promise<Response> {
+  return call(path, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: user.cookie,
+      origin,
+      "sec-fetch-site": origin === ORIGIN ? "same-origin" : "cross-site",
+    },
+    body: new URLSearchParams(body),
+  });
+}
+
+interface Connection {
+  accessToken: string;
+  refreshToken: string;
+  clientId: string;
+}
+
+/** Connects an AI client the way it does: register, consent, token. */
+async function connect(user: User, clientName = "test client"): Promise<Connection> {
+  const reg = await call("/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: clientName,
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+    }),
+  });
+  const clientId = ((await reg.json()) as { client_id: string }).client_id;
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const q = new URLSearchParams({
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: REDIRECT,
+    scope: "read write",
+    state: "st",
+    code_challenge: await sha256B64url(verifier),
+    code_challenge_method: "S256",
+    resource: env.MCP_RESOURCE_URL,
+  });
+  const consent = await get(user, `/authorize?${q}`);
+  const handle = /name="handle" value="([^"]+)"/.exec(await consent.text())![1]!;
+  const consentCookies = consent.headers.getSetCookie().map((c) => c.split(";")[0]);
+  const form = new URLSearchParams({ handle, decision: "approve" });
+  form.append("scope", "read");
+  form.append("scope", "write");
+  const approved = await call("/authorize", {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: [user.cookie, ...consentCookies].join("; "),
+      origin: ORIGIN,
+      "sec-fetch-site": "same-origin",
+    },
+    body: form,
+  });
+  const code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+  const tok = await call("/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: REDIRECT,
+      client_id: clientId,
+      code_verifier: verifier,
+      resource: env.MCP_RESOURCE_URL,
+    }),
+  });
+  const t = (await tok.json()) as { access_token: string; refresh_token: string };
+  return { accessToken: t.access_token, refreshToken: t.refresh_token, clientId };
+}
+
+const toolCall = (c: Connection, name: string, args: unknown) =>
+  call("/mcp", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${c.accessToken}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-protocol-version": "2025-06-18",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  });
+
+const refresh = (c: Connection) =>
+  call("/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: c.refreshToken, client_id: c.clientId }),
+  });
+
+const NOTE = { key: "portion.rice", category: "portion", content: "ご飯は150g" };
+
+/** The tables left in an account's UserDb. */
+const userTables = (id: string) =>
+  runInDurableObject(env.USER_DB.get(env.USER_DB.idFromName(id)), async (_i, state) =>
+    state.storage.sql
+      .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf*' AND name <> 'sqlite_sequence'")
+      .toArray()
+      .map((r) => r.name),
+  );
+
+const userRow = (id: string) =>
+  env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(id).first<Record<string, unknown>>();
+
+const count = async (sql: string, ...args: unknown[]) =>
+  (await env.DB.prepare(sql).bind(...args).first<{ n: number }>())!.n;
+
+/** Gives the account a paid subscription, as billing would have recorded it. */
+async function subscribe(user: User): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE users SET billing_status = 'active', stripe_customer_id = ?, stripe_subscription_id = ?,
+       stripe_subscription_status = 'active', current_period_end = ? WHERE id = ?`,
+  )
+    .bind(`cus_${user.account.id}`, `sub_${user.account.id}`, Date.now() + 20 * DAY, user.account.id)
+    .run();
+  subscriptions = [{ id: `sub_${user.account.id}`, status: "active" }];
+}
+
+// ------------------------------------------------------------------ tests
+
+describe("account page", () => {
+  it("shows the status, how to connect, the inquiry ID and the connected apps", async () => {
+    const user = await newUser();
+    await connect(user, "<b>My AI</b>");
+    const html = await (await get(user, "/account")).text();
+    expect(html).toContain("無料トライアル中");
+    expect(html).toContain("に削除予定です");
+    expect(html).toContain(env.MCP_RESOURCE_URL);
+    expect(html).toContain(user.account.id);
+    expect(html).toContain("&lt;b&gt;My AI&lt;/b&gt;");
+    expect(html).not.toContain("<b>My AI</b>");
+  });
+
+  it("disconnects one app, and only one's own", async () => {
+    const user = await newUser();
+    const other = await newUser();
+    const conn = await connect(user);
+    const theirs = await connect(other);
+    const grantOf = async (u: User) =>
+      /\/account\/grants\/([^/"]+)\/revoke/.exec(await (await get(u, "/account")).text())![1]!;
+    const csrf = await csrfOf(user);
+
+    await post(user, `/account/grants/${await grantOf(other)}/revoke`, { csrf });
+    expect((await toolCall(theirs, "get_profile", {})).status).toBe(200);
+
+    const res = await post(user, `/account/grants/${await grantOf(user)}/revoke`, { csrf });
+    expect(res.status).toBe(303);
+    expect((await toolCall(conn, "get_profile", {})).status).toBe(401);
+    expect((await refresh(conn)).status).toBe(400);
+    expect(await (await get(user, "/account")).text()).toContain("接続しているアプリはありません");
+  });
+
+  it("downloads one's own records as JSON, also after the trial has ended", async () => {
+    const user = await newUser();
+    const other = await newUser();
+    await toolCall(await connect(user), "set_note", NOTE);
+    await toolCall(await connect(other), "set_note", { ...NOTE, content: "他人のメモ" });
+    await env.DB.prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?").bind(Date.now() - 1000, user.account.id).run();
+
+    const res = await get(user, "/account/export");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toMatch(/attachment; filename="gomameshi-\d{4}-\d{2}-\d{2}\.json"/);
+    const body = await res.text();
+    expect(body).not.toContain("他人のメモ");
+    const data = JSON.parse(body) as { tables: Record<string, Array<Record<string, unknown>>> };
+    expect(data.tables.user_notes).toMatchObject([{ content: NOTE.content }]);
+    for (const t of ["meal_logs", "foods", "recipes", "target_history", "settings", "consumption_groups"]) {
+      expect(data.tables).toHaveProperty(t);
+    }
+  });
+
+  it("needs a session, this site and the form token", async () => {
+    const user = await newUser();
+    for (const path of ["/account", "/account/export", "/account/delete"]) {
+      const res = await call(path);
+      expect(res.status, path).toBe(302);
+      expect(res.headers.get("location"), path).toContain("/auth/google");
+    }
+    const csrf = await csrfOf(user);
+    for (const path of ["/account/delete", "/account/invite", "/account/grants/x/revoke"]) {
+      expect((await post(user, path, { csrf, confirm: "1" }, "https://evil.example")).status, path).toBe(403);
+      expect((await post(user, path, { csrf: "wrong", confirm: "1" })).status, path).toBe(403);
+    }
+    expect((await readAccount(env.DB, user.account.id))!.billingStatus).toBe("trialing");
+  });
+
+  it("does not exist in selfhost mode", async () => {
+    for (const path of ["/account", "/account/export", "/account/delete"]) {
+      expect((await call(path, {}, env)).status, path).toBe(404);
+    }
+  });
+});
+
+describe("deleting an account", () => {
+  it("asks first", async () => {
+    const user = await newUser();
+    expect(await (await get(user, "/account/delete")).text()).toContain("元に戻せません");
+    expect((await post(user, "/account/delete", { csrf: await csrfOf(user) })).status).toBe(400);
+    expect((await readAccount(env.DB, user.account.id))!.billingStatus).toBe("trialing");
+  });
+
+  it("removes the data, ends every token and session, and stops billing", async () => {
+    const user = await newUser();
+    const bystander = await newUser();
+    const conn = await connect(user);
+    const theirs = await connect(bystander);
+    await toolCall(conn, "set_note", NOTE);
+    await toolCall(theirs, "set_note", NOTE);
+    await subscribe(user);
+    openCheckouts = ["cs_open"];
+    expect(await userTables(user.account.id)).toContain("user_notes");
+
+    const res = await post(user, "/account/delete", { csrf: await csrfOf(user), confirm: "1" });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("退会しました");
+    expect(res.headers.get("set-cookie")).toContain("__Host-session=;");
+
+    expect(stripeWrites).toEqual(["POST /checkout/sessions/cs_open/expire", `DELETE /subscriptions/sub_${user.account.id}`]);
+    expect((await toolCall(conn, "get_profile", {})).status).toBe(401);
+    expect((await refresh(conn)).status).toBe(400);
+    expect((await get(user, "/account")).status).toBe(302);
+    expect((await get(user, "/account/export")).status).toBe(302);
+    expect(await userTables(user.account.id)).toEqual([]);
+    expect(await count("SELECT count(*) AS n FROM sessions WHERE user_id = ?", user.account.id)).toBe(0);
+    expect(await userRow(user.account.id)).toMatchObject({ billing_status: "deleted", sub_hash: null, stripe_subscription_id: null });
+    expect((await userRow(user.account.id))!.data_purged_at).not.toBeNull();
+
+    // Only the trial record stays, so there is no second trial.
+    const hash = await subjectHash(PEPPER, user.sub);
+    expect(await count("SELECT count(*) AS n FROM trial_fingerprints WHERE sub_hash = ?", hash)).toBe(1);
+    const again = await signInWithGoogle(env.DB, PEPPER, user.sub);
+    expect(again).toMatchObject({ kind: "signed_in", created: true, account: { billingStatus: "expired" } });
+
+    expect((await toolCall(theirs, "get_profile", {})).status).toBe(200);
+    expect(await (await get(bystander, "/account/export")).text()).toContain(NOTE.content);
+  });
+
+  it("changes nothing when billing cannot be stopped", async () => {
+    const user = await newUser();
+    const conn = await connect(user);
+    await toolCall(conn, "set_note", NOTE);
+    await subscribe(user);
+    const csrf = await csrfOf(user);
+    stripeDown = true;
+
+    const res = await post(user, "/account/delete", { csrf, confirm: "1" });
+    expect(res.status).toBe(502);
+    expect(await res.text()).toContain("退会は完了していません");
+    expect((await readAccount(env.DB, user.account.id))!.billingStatus).toBe("active");
+    expect(await (await get(user, "/account/export")).text()).toContain(NOTE.content);
+  });
+
+  it("is finished by the daily Cron when it stops halfway", async () => {
+    const user = await newUser();
+    await toolCall(await connect(user), "set_note", NOTE);
+    await env.DB.prepare("UPDATE users SET billing_status = 'deleted', sub_hash = NULL, deleted_at = ? WHERE id = ?")
+      .bind(Date.now(), user.account.id)
+      .run();
+
+    const ctx = createExecutionContext();
+    await worker.scheduled(createScheduledController(), saasEnv);
+    await waitOnExecutionContext(ctx);
+
+    expect(await userTables(user.account.id)).toEqual([]);
+    expect((await userRow(user.account.id))!.data_purged_at).not.toBeNull();
+  });
+});
+
+describe("invitation codes", () => {
+  async function issue(days: number | null): Promise<string> {
+    const code = `TEST-${crypto.randomUUID().slice(0, 13)}`.toUpperCase();
+    await env.DB.prepare("INSERT INTO invite_codes (code_hash, comp_days, created_at) VALUES (?, ?, ?)")
+      .bind(await inviteCodeHash(code), days, Date.now())
+      .run();
+    return code;
+  }
+
+  it("makes the account free once, and hides the plan offer", async () => {
+    const user = await newUser();
+    const other = await newUser();
+    const code = await issue(null);
+
+    // Typed with other case and without hyphens.
+    const res = await post(user, "/account/invite", { csrf: await csrfOf(user), code: ` ${code.toLowerCase().replaceAll("-", "")} ` });
+    expect(res.status).toBe(303);
+    expect((await readAccount(env.DB, user.account.id))!).toMatchObject({ billingStatus: "comped", compUntil: null });
+    const html = await (await get(user, "/account")).text();
+    expect(html).toContain("無料利用中（招待）");
+    expect(html).not.toContain("/billing/checkout");
+    expect(html).not.toContain("/account/invite");
+
+    const second = await post(other, "/account/invite", { csrf: await csrfOf(other), code });
+    expect(second.status).toBe(400);
+    expect((await readAccount(env.DB, other.account.id))!.billingStatus).toBe("trialing");
+  });
+
+  it("sets the end date and stops a paid plan at the end of its period", async () => {
+    const user = await newUser();
+    await subscribe(user);
+    const code = await issue(30);
+    await post(user, "/account/invite", { csrf: await csrfOf(user), code });
+    const a = (await readAccount(env.DB, user.account.id))!;
+    expect(a.billingStatus).toBe("comped");
+    expect(a.cancelAtPeriodEnd).toBe(true);
+    expect(a.compUntil! - Date.now()).toBeGreaterThan(29 * DAY);
+    expect(stripeWrites).toEqual([`POST /subscriptions/sub_${user.account.id}`]);
+  });
+
+  it("keeps the code unused when Stripe cannot be reached", async () => {
+    const user = await newUser();
+    await subscribe(user);
+    const code = await issue(null);
+    const csrf = await csrfOf(user);
+    stripeDown = true;
+    expect((await post(user, "/account/invite", { csrf, code })).status).toBe(502);
+    expect(await count("SELECT count(*) AS n FROM invite_codes WHERE code_hash = ? AND used_at IS NULL", await inviteCodeHash(code))).toBe(1);
+    expect((await readAccount(env.DB, user.account.id))!.billingStatus).toBe("active");
+  });
+});
