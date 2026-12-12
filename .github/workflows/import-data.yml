@@ -1,0 +1,65 @@
+name: Import data
+
+# One-time data import into the production D1 (for example, the Muse
+# export). The SQL travels encrypted (AES-256-CBC, PBKDF2) on a temporary
+# branch; the key is the IMPORT_KEY secret. The job refuses to run unless
+# the target tables are empty, and logs only row counts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch that holds migration/import.sql.gz.enc
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      IMPORT_KEY: ${{ secrets.IMPORT_KEY }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Fetch and decrypt the import file
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          test -n "$IMPORT_KEY" || { echo "::error::IMPORT_KEY secret is not set"; exit 1; }
+          git fetch --depth 1 origin "refs/heads/$REF"
+          git show FETCH_HEAD:migration/import.sql.gz.enc > "$RUNNER_TEMP/import.sql.gz.enc"
+          printf '%s' "$IMPORT_KEY" > "$RUNNER_TEMP/key"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -in "$RUNNER_TEMP/import.sql.gz.enc" -pass "file:$RUNNER_TEMP/key" \
+            | gunzip > "$RUNNER_TEMP/import.sql"
+          rm "$RUNNER_TEMP/key"
+          echo "decrypted $(wc -c < "$RUNNER_TEMP/import.sql") bytes"
+      - name: Refuse unless the target tables are empty
+        run: |
+          rows=$(bunx wrangler d1 execute DB --remote --json --command \
+            "SELECT (SELECT count(*) FROM foods)+(SELECT count(*) FROM meal_logs)+(SELECT count(*) FROM recipes)+(SELECT count(*) FROM target_history) AS n" \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].results[0].n))')
+          echo "existing rows: $rows"
+          test "$rows" = "0" || { echo "::error::production tables are not empty; refusing to import"; exit 1; }
+      - name: Import
+        run: bunx wrangler d1 execute DB --remote --file "$RUNNER_TEMP/import.sql" --yes
+      - name: Count imported rows
+        run: |
+          bunx wrangler d1 execute DB --remote --json --command \
+            "SELECT (SELECT count(*) FROM foods) foods,(SELECT count(*) FROM meal_logs) meal_logs,(SELECT count(*) FROM recipes) recipes,(SELECT count(*) FROM target_history) targets,(SELECT count(*) FROM settings) settings,(SELECT count(*) FROM food_research) research" \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.stringify(JSON.parse(s)[0].results[0])))'
+      - name: Remove the decrypted file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/import.sql" "$RUNNER_TEMP/import.sql.gz.enc"
