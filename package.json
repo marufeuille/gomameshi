@@ -9,8 +9,6 @@
     "test": "vitest run",
     "check": "bun run typecheck && bun run test",
     "cf-typegen": "wrangler types --strict-vars=false server/worker-configuration.d.ts",
-    "db:migrate:local": "wrangler d1 migrations apply DB --local",
-    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "deploy": "wrangler deploy"
   },
   "dependencies": {

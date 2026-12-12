@@ -10,16 +10,29 @@
     "enabled": true,
     "traces": { "enabled": true }
   },
+  "durable_objects": {
+    "bindings": [
+      // 利用者ごとのデータベース（Durable Object の SQLite）。セルフホストは "selfhost" の1つだけ。
+      { "name": "USER_DB", "class_name": "UserDb" }
+    ]
+  },
+  "migrations": [
+    // SQLite バックエンドは最初の宣言でしか選べない。この行は変えない。
+    { "tag": "v1", "new_sqlite_classes": ["UserDb"] }
+  ],
   "d1_databases": [
     {
-      "binding": "DB",
+      // 単一ユーザー時代のデータベース。初回起動時に UserDb("selfhost") へ
+      // 一度だけ読み込む（書き換えはしない）。移行を確かめたら外してよい。
+      // 新しくセルフホストする場合は不要（このブロックごと削除する）。
+      "binding": "LEGACY_DB",
       "database_name": "gomameshi",
       "database_id": "8c4ed204-6a2b-4b8b-adf8-c169ee481d5f",
       "migrations_dir": "drizzle"
     }
   ],
   "r2_buckets": [
-    // 毎日の全テーブル JSON（ライフサイクルで90日後に消える）
+    // 毎日の UserDb 全テーブル JSON（ライフサイクルで90日後に消える）
     { "binding": "BACKUPS", "bucket_name": "gomameshi-backups" }
   ],
   "triggers": {

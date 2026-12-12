@@ -3,10 +3,9 @@
 ## 流れ
 
 1. PR を出すと CI（typecheck・テスト）が走る
-2. `main` にマージすると、CI のあと `deploy` ジョブが
-   - `wrangler d1 migrations apply DB --remote`（未適用のマイグレーションだけ）
-   - `wrangler deploy`
-   を実行する
+2. `main` にマージすると、CI のあと `deploy` ジョブが `wrangler deploy` を実行する
+
+データは利用者ごとの Durable Object（`UserDb`、SQLite）にある。スキーマのマイグレーションは Worker に同梱され、各 UserDb が起動時に未適用分だけ当てるので、デプロイ時の手順は無い。
 
 シークレットが未設定なら、`deploy` ジョブは何もせずに終わる。
 
@@ -21,14 +20,14 @@
 
 API トークンの権限:
 
-- アカウント: Workers Scripts・D1・Workers KV Storage・Workers R2 Storage・Access: Apps and Policies（Edit）、Account Settings（Read）
+- アカウント: Workers Scripts・Workers KV Storage・Workers R2 Storage・Access: Apps and Policies（Edit）、Account Settings（Read）
 - ゾーン（独自ドメインを使う場合）: Workers Routes・DNS（Edit）
 
 ### Cloudflare のリソース（作成済み、ID は `wrangler.jsonc`）
 
-- D1 `gomameshi`
 - KV `gomameshi-oauth`（OAuth のクライアント・トークン）
-- R2 `gomameshi-backups`（毎日 03:00 JST に全テーブルの JSON。90日で消える）
+- R2 `gomameshi-backups`（毎日 03:00 JST に UserDb の全テーブルの JSON。90日で消える）
+- Durable Object `UserDb`（`wrangler.jsonc` の `migrations` で SQLite バックエンドとして宣言。Workers Free プランでも動く）
 
 ### Cloudflare Access（同意画面の本人確認）
 
@@ -50,9 +49,17 @@ MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI の
 
 ## 初期データ
 
-新しい D1 に入れる場合は、AI から `import_food_table` を1回呼ぶ（日本食品標準成分表（八訂）増補2023 の全食品、約2,500件。食品番号で冪等）。データは `server/src/foodTableData.ts` に同梱。
+食品マスタの初期設定は要らない。日本食品標準成分表（八訂）増補2023 の全食品（約2,500件）は共有マスタとして Worker に同梱され（`server/src/foodTableData.ts`）、成分表の食品の id は `1000000 + 食品番号` で固定。成分表の改訂はデプロイするだけで全利用者に反映される（過去の記録は記録時の値のまま）。
 
-Muse から移行する場合は、シードせずに Muse の DB を ID ごと移す（foods の ID は食事ログ・レシピ・摂取グループから参照されている）。
+## D1 からの移行（以前からセルフホストしている場合）
+
+以前はデータを D1 に置いていた。`wrangler.jsonc` で旧 D1 を `LEGACY_DB` として結んだままデプロイすると、最初の `/mcp` リクエストで UserDb（`selfhost`）が一度だけ旧 D1 を読み込む。
+
+- 成分表の食品は共有マスタへの参照に置き換え（食事ログ・レシピの材料・配合食品の部品・摂取グループの食品 id を張り替える）、使用回数は `catalog_food_usage` に移す。自分で登録した食品は id のまま移す。
+- 旧 Web UI のテーブル（`recipe_imports`・`food_research_jobs`・`assist_proposals`・`food_research`・`ai_metrics`）は移さない。
+- 取り込みは1トランザクションで、行数・日ごとの合計（kcal・PFC・食塩）・食品ごとの使用回数が移行前と一致しなければ全体を取り消し、`/mcp` はエラーを返し続ける（旧 D1 は読むだけで書き換えない）。
+- 事前に確かめるには、R2 のバックアップ（`d1/YYYY-MM-DD.json`）を落として `bun scripts/migrate-d1-to-do.ts <file>` を実行する（何も書き込まない）。
+- 移行を確かめたら `LEGACY_DB` のブロックを `wrangler.jsonc` から外してよい。
 
 ## 目標値の初期設定
 
