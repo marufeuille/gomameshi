@@ -9,6 +9,25 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 「ごま」は、このアプリを最初に作った AI エージェント（Muse）の名前。
 そのごまが日々付けてくれる食事の記録、という意味で「ごまめし」。
 
+## 使い方
+
+ごまめしには、ホスティング版（SaaS）と、自分で Cloudflare 上に構築するセルフホスト版の 2 つの使い方があります。
+
+### ホスティング版（SaaS・公開準備中）
+
+Google アカウントでサインインするだけで使えるホスティング版を準備しています（公開準備中。本番 URL は公開切り替え時にここへ案内します）。
+
+- 初回 14 日間無料トライアル（クレジットカード登録不要）、以降は月額制（いつでも解約・JSON 書き出し・退会が可能）
+- サインイン後、アカウント画面に表示される MCP URL を Claude・ChatGPT などの AI クライアントへ登録して使います
+
+### 自分で動かす（セルフホスト）
+
+ご自身の Cloudflare アカウントへデプロイし、1 人用の MCP サーバーとして動かせます（Cloudflare Workers の無料プランでも動作します）。
+
+- 同意画面（`/authorize`）は Cloudflare Access で保護され、個人データは単一の Durable Object（`selfhost`）へ保存されます
+- 毎日の R2 日次バックアップ（90 日で自動失効）と 30 日間の Durable Object PITR に対応しています
+- 構築とデプロイの手順は [DEPLOY.md](DEPLOY.md) を参照してください
+
 ## できること（MCP ツール）
 
 | 種類 | ツール |
@@ -35,8 +54,9 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 | `server/src/mcp.ts` | MCP ツール（監査ログ・書き込み制限・日付制限） |
 | `server/src/config.ts` | 動作モード `APP_MODE`（`selfhost` / `saas`）と、saas に要る設定の確認 |
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
+| `server/src/publicPages.ts` | 公開ページ: LP（`/`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）（saas） |
 | `server/src/access.ts` | Cloudflare Access の JWT 検証（selfhost の同意画面の本人確認） |
-| `server/src/saasAuth.ts` | Google でサインイン・ログアウト（saas） |
+| `server/src/saasAuth.ts` | Google でサインイン・ログアウト・課金申し込み確認（saas） |
 | `server/src/accountRoutes.ts` | アカウント画面: 接続案内・接続中のアプリ・JSON ダウンロード・招待コード・退会（saas） |
 | `server/src/purge.ts` | 退会と全データの削除（saas） |
 | `server/src/invite.ts` | 招待コード（saas）。発行は `scripts/issue-invite-code.ts` |
@@ -82,14 +102,19 @@ Google でのサインインと Stripe（テストモード）の課金を、手
    STRIPE_WEBHOOK_SECRET=whsec_...   # 2. で表示されたもの
    STRIPE_PRICE_ID=price_...
    PLAN_MONTHLY_YEN=290
+   SUPPORT_EMAIL=support@example.com # 任意（特商法・アカウント画面の問い合わせ先）
    ```
 4. `bun run dev:saas` で起動し、`http://localhost:8787/` から「Google で始める」。テスト用カード `4242 4242 4242 4242` で申し込める。
 
 ## デプロイ
 
-`main` に入ると GitHub Actions が `wrangler deploy` する（UserDb のスキーマは起動時に自動で当たる）。手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
+`main` に入ると GitHub Actions が `wrangler deploy` する（UserDb のスキーマは起動時に自動で当たる）。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
 
 ## データについて
 
 - 個人の食事ログ・目標値などの実データは含まない（利用者ごとの UserDb にだけある）。
 - 共有の食品マスタは公的な成分表に基づく（`server/src/foodTableData.ts`）。
+
+## ライセンス
+
+ソフトウェアのソースコードは [Apache License 2.0](LICENSE) のもとで公開しています。共有食品マスタの出典表記は [NOTICE](NOTICE) を参照してください。

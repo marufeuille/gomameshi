@@ -16,6 +16,7 @@ import { checkoutPlan } from "./billing";
 import { appMode, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
 import { escapeHtml, jstDate, jstDateTime, page, redirect } from "./html";
+import { saasPage } from "./publicPages";
 import {
   checkCsrfToken,
   clearSessionCookie,
@@ -152,12 +153,14 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
           : "初回のお支払い: お申し込み時";
     parts.push(`<form method="post" action="/billing/checkout" class="box">${token}
 <p><strong>有料プランを申し込む（${price}）</strong></p>
-<ul><li>料金: ${price}／毎月自動更新（最低利用期間はありません）</li>
-<li>お支払い方法: クレジットカードなど（次の決済画面で選択できます）</li>
+<ul><li>契約内容: ごまめし 有料プラン（期間の定めなし・1か月ごとの自動更新。最低利用期間はありません）</li>
+<li>料金: ${price}（1か月あたり／自動更新）</li>
+<li>お支払い方法: クレジットカードなど（次の Stripe 決済画面で選択できます）</li>
 <li>${escapeHtml(firstCharge)}</li>
+<li>2回目以降のお支払い: 初回お支払い日から1か月ごとに自動課金</li>
 <li>利用開始: 手続き完了後すぐにご利用いただけます</li>
-<li>解約・返金: アカウント画面からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、日割りや返金はありません</li></ul>
-<p><label><input type="checkbox" name="agree" value="1" required> 上記の内容を確認しました</label></p>
+<li>解約・返金: 次回更新日時までにアカウント画面からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、お申し込み後のキャンセル・日割り・返金はありません</li></ul>
+<p><label><input type="checkbox" name="agree" value="1" required> <a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>・<a href="/tokushoho">特定商取引法に基づく表記</a>および上記の内容を確認しました</label></p>
 <button class="approve">お支払い手続きへ進む</button></form>`);
   }
   if (a.stripeCustomerId && a.stripeSubscriptionId) {
@@ -213,17 +216,17 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     const sealed = readCookie(c.req.raw, STATE_COOKIE);
     const st = sealed ? await unseal<SignInState>(cfg.sessionSecret, STATE_PURPOSE, sealed) : null;
     if (!st || typeof st.exp !== "number" || st.exp < Date.now()) {
-      return page("ごまめし", `<p class="warn">サインインの有効期限が切れました。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<p class="warn">サインインの有効期限が切れました。</p>${retry}`, 400, clear);
     }
     const state = c.req.query("state");
     if (!state || !timingSafeEqual(state, st.state)) {
-      return page("ごまめし", `<p class="warn">サインインを確認できませんでした。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<p class="warn">サインインを確認できませんでした。</p>${retry}`, 400, clear);
     }
     if (c.req.query("error")) {
-      return page("ごまめし", `<p>サインインを中止しました。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<p>サインインを中止しました。</p>${retry}`, 400, clear);
     }
     const code = c.req.query("code");
-    if (!code) return page("ごまめし", `<p class="warn">不正なリクエストです。</p>${retry}`, 400, clear);
+    if (!code) return saasPage("ごまめし", `<p class="warn">不正なリクエストです。</p>${retry}`, 400, clear);
 
     let sub: string | null;
     try {
@@ -238,15 +241,15 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     } catch (e) {
       if (!(e instanceof GoogleSignInError)) throw e;
       console.error(JSON.stringify({ msg: "google sign-in failed", error: e.message }));
-      return page("ごまめし", `<p class="warn">Google との通信に失敗しました。</p>${retry}`, 502, clear);
+      return saasPage("ごまめし", `<p class="warn">Google との通信に失敗しました。</p>${retry}`, 502, clear);
     }
     if (!sub) {
-      return page("ごまめし", `<p class="warn">サインインを確認できませんでした。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<p class="warn">サインインを確認できませんでした。</p>${retry}`, 400, clear);
     }
 
     const result = await signInWithGoogle(cfg.db, cfg.pepper, sub);
     if (result.kind === "blocked") {
-      return page("ごまめし", "<p>このアカウントではご利用いただけません。</p>", 403, clear);
+      return saasPage("ごまめし", "<p>このアカウントではご利用いただけません。</p>", 403, clear);
     }
     // A fresh session on every sign-in; whatever session this browser had ends.
     await destroySession(cfg.db, c.req.raw);
@@ -264,26 +267,16 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     const cfg = requireSaas(c);
     if (cfg instanceof Response) return cfg;
     if (!isSameOriginRequest(c.req.raw, cfg.origin)) {
-      return page("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+      return saasPage("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
     }
     const current = await readSession(cfg.db, c.req.raw);
     if (current) {
       const form = await c.req.raw.formData();
       if (!(await checkCsrfToken(cfg.sessionSecret, current.session, form.get("csrf")))) {
-        return page("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+        return saasPage("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
       }
       await destroySession(cfg.db, c.req.raw);
     }
     return redirect("/", { "set-cookie": clearSessionCookie() }, 303);
   });
-}
-
-/** The landing page in saas mode. */
-export function saasLanding(): Response {
-  return page(
-    "ごまめし",
-    `<h1>ごまめし</h1>
-<p>Claude・ChatGPT などの AI から使う、PFC を軸にした食事記録です。</p>
-<p><a class="button" href="${escapeHtml(signInPath(DEFAULT_RETURN))}">Google で始める</a></p>`,
-  );
 }

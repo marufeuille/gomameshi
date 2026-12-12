@@ -14,7 +14,8 @@ import {
   settleAccount,
 } from "./billing";
 import { appMode, billingConfig, saasConfig, type BillingConfig } from "./config";
-import { page, redirect } from "./html";
+import { redirect } from "./html";
+import { saasPage } from "./publicPages";
 import { requireSaas, signInPath, type HonoEnv } from "./saasAuth";
 import { checkCsrfToken, isSameOriginRequest, readSession, type Session } from "./session";
 import { StripeError, stripeClient, verifyStripeSignature, type StripeEvent } from "./stripe";
@@ -25,10 +26,10 @@ type C = Context<HonoEnv>;
 const MAX_WEBHOOK_BYTES = 1_000_000;
 
 const notReady = () =>
-  page("ごまめし", "<p>お支払いの受付を準備中です。しばらくしてからお試しください。</p>", 503);
-const badRequest = () => page("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+  saasPage("ごまめし", "<p>お支払いの受付を準備中です。しばらくしてからお試しください。</p>", 503);
+const badRequest = () => saasPage("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
 const stripeDown = () =>
-  page(
+  saasPage(
     "ごまめし",
     '<p class="warn">決済サービスとの通信に失敗しました。しばらくしてからお試しください。</p><p><a href="/account">アカウントへ戻る</a></p>',
     502,
@@ -74,7 +75,7 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
     if (got.form.get("agree") !== "1") {
-      return page(
+      return saasPage(
         "ごまめし",
         '<p class="warn">確認欄にチェックを入れてからお進みください。</p><p><a href="/account">アカウントへ戻る</a></p>',
         400,

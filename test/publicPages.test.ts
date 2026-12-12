@@ -1,0 +1,243 @@
+// Public pages (saas mode): LP (/), /terms, /privacy, /tokushoho,
+// checkout final confirmation display, cross-links, and selfhost gating.
+
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+import { signInWithGoogle } from "../server/src/accounts";
+import { createSession } from "../server/src/session";
+import { b64url, sha256B64url } from "../server/src/tokens";
+import worker from "../server/src/worker";
+
+const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
+const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
+const PEPPER = "p".repeat(48);
+
+const saasEnv = {
+  ...env,
+  APP_MODE: "saas",
+  GOOGLE_CLIENT_ID: "test-client.apps.googleusercontent.com",
+  GOOGLE_CLIENT_SECRET: "google-secret",
+  SESSION_SECRET: "s".repeat(48),
+  TRIAL_HASH_PEPPER: PEPPER,
+  STRIPE_SECRET_KEY: "sk_test_fake",
+  STRIPE_WEBHOOK_SECRET: "whsec_test_secret",
+  STRIPE_PRICE_ID: "price_monthly290",
+  PLAN_MONTHLY_YEN: "290",
+} as Env;
+
+async function call(path: string, init: RequestInit = {}, withEnv: Env = saasEnv): Promise<Response> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`${ORIGIN}${path}`, { redirect: "manual", ...init }) as Request<unknown, IncomingRequestCfProperties>,
+    withEnv,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+function expectSecurityHeaders(res: Response): void {
+  expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+  expect(res.headers.get("content-security-policy")).toBe(
+    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+  );
+  expect(res.headers.get("x-frame-options")).toBe("DENY");
+  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(res.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+  expect(res.headers.get("cache-control")).toBe("no-store");
+}
+
+function expectFooterLinks(html: string): void {
+  expect(html).toContain('href="/"');
+  expect(html).toContain('href="/terms"');
+  expect(html).toContain('href="/privacy"');
+  expect(html).toContain('href="/tokushoho"');
+  expect(html).toContain("https://github.com/marufeuille/gomameshi");
+}
+
+async function authorizeRequestQuery(): Promise<string> {
+  const reg = await call("/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "test client",
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+    }),
+  });
+  const { client_id } = (await reg.json()) as { client_id: string };
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  return new URLSearchParams({
+    response_type: "code",
+    client_id,
+    redirect_uri: REDIRECT,
+    scope: "read write",
+    state: "st",
+    code_challenge: await sha256B64url(verifier),
+    code_challenge_method: "S256",
+    resource: env.MCP_RESOURCE_URL,
+  }).toString();
+}
+
+describe("public pages in saas mode", () => {
+  it("serves the landing page with overview, clients, pricing, self-host and legal links", async () => {
+    const res = await call("/");
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    const html = await res.text();
+    expect(html).toContain("ごまめし");
+    expect(html).toContain("PFC");
+    expect(html).toContain("MCP");
+    expect(html).toContain("Claude");
+    expect(html).toContain("ChatGPT");
+    expect(html).toContain("14 日間無料");
+    expect(html).toContain("クレジットカードの登録なし");
+    expect(html).toContain("月額290円（税込）");
+    expect(html).toContain("/auth/google?return_to=%2Faccount");
+    expect(html).toContain("セルフホスト");
+    expectFooterLinks(html);
+
+    // Still renders cleanly if PLAN_MONTHLY_YEN is not set.
+    const noPrice = await call("/", {}, { ...saasEnv, PLAN_MONTHLY_YEN: undefined } as unknown as Env);
+    expect(noPrice.status).toBe(200);
+    expect(await noPrice.text()).toContain("有料プラン");
+  });
+
+  it("serves /terms with disclaimer, retention policy, comps, suspension and liability cap", async () => {
+    const res = await call("/terms");
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    const html = await res.text();
+    expect(html).toContain("利用規約");
+    expect(html).toContain("医療行為");
+    expect(html).toContain("栄養指導");
+    expect(html).toContain("30 日後");
+    expect(html).toContain("90 日後");
+    expect(html).toContain("事前通知を行いません");
+    expect(html).toContain("要配慮個人情報");
+    expect(html).toContain("招待による無料提供");
+    expect(html).toContain("再登録を拒否");
+    expect(html).toContain("ハッシュ値");
+    expect(html).toContain("直近 1 か月間");
+    expect(html).toContain("故意または重過失");
+    expectFooterLinks(html);
+  });
+
+  it("serves /privacy with minimal collection, no sensitive data, backups and breach notice fallback", async () => {
+    const res = await call("/privacy");
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    const html = await res.text();
+    expect(html).toContain("プライバシーポリシー");
+    expect(html).toContain("メールアドレス・氏名は取得・保存しません");
+    expect(html).toContain("HMAC-SHA256");
+    expect(html).toContain("要配慮個人情報は取得・保存しません");
+    expect(html).toContain("Cloudflare");
+    expect(html).toContain("Stripe");
+    expect(html).toContain("Google");
+    expect(html).toContain("deleteAll()");
+    expect(html).toContain("最大 30 日間");
+    expect(html).toContain("最大 90 日間");
+    expect(html).toContain("代替措置として本サービス上での公表");
+    expectFooterLinks(html);
+  });
+
+  it("serves /tokushoho with request-disclosure defaults and optional env overrides escaped", async () => {
+    const res = await call("/tokushoho");
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    const html = await res.text();
+    expect(html).toContain("特定商取引法に基づく表記");
+    expect(html).toContain("請求があった場合に遅滞なく開示いたします");
+    expect(html).toContain("準備中");
+    expect(html).toContain("月額290円（税込）");
+    expect(html).toContain("お支払い方法");
+    expect(html).toContain("お支払い時期");
+    expect(html).toContain("役務の提供時期");
+    expect(html).toContain("解約・キャンセル・返金");
+    expect(html).toContain("動作環境");
+    expectFooterLinks(html);
+
+    const configured = {
+      ...saasEnv,
+      SUPPORT_EMAIL: "support+test@example.com",
+      OPERATOR_NAME: "テスト運営者 <script>alert(1)</script>",
+      OPERATOR_ADDRESS: "東京都千代田区1-1-1",
+      OPERATOR_PHONE: "03-0000-0000",
+    } as Env;
+    const custom = await call("/tokushoho", {}, configured);
+    expect(custom.status).toBe(200);
+    const customHtml = await custom.text();
+    expect(customHtml).toContain('href="mailto:support+test@example.com"');
+    expect(customHtml).toContain("テスト運営者 &lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(customHtml).not.toContain("<script>alert(1)</script>");
+    expect(customHtml).toContain("東京都千代田区1-1-1");
+    expect(customHtml).toContain("03-0000-0000");
+    expect(customHtml).not.toContain("請求があった場合に遅滞なく開示いたします");
+  });
+});
+
+describe("checkout confirmation, cross-links and mode gating", () => {
+  it("shows revised Tokushoho items, legal links, footer and SUPPORT_EMAIL on /account", async () => {
+    const r = await signInWithGoogle(env.DB, PEPPER, `pub-sub-${crypto.randomUUID()}`);
+    if (r.kind !== "signed_in") throw new Error("sign-in failed");
+    const { setCookie } = await createSession(env.DB, r.account.id);
+    const cookie = setCookie.split(";")[0]!;
+
+    const res = await call("/account", { headers: { cookie } }, {
+      ...saasEnv,
+      SUPPORT_EMAIL: "help@example.com",
+    } as Env);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("契約内容:");
+    expect(html).toContain("月額290円（税込）");
+    expect(html).toContain("お支払い方法:");
+    expect(html).toContain("初回のお支払い:");
+    expect(html).toContain("2回目以降のお支払い:");
+    expect(html).toContain("利用開始:");
+    expect(html).toContain("解約・返金:");
+    expect(html).toContain('<a href="/terms">利用規約</a>');
+    expect(html).toContain('<a href="/privacy">プライバシーポリシー</a>');
+    expect(html).toContain('<a href="/tokushoho">特定商取引法に基づく表記</a>');
+    expect(html).toContain('href="mailto:help@example.com"');
+    expectFooterLinks(html);
+  });
+
+  it("shows footer on /authorize in saas mode, and omits it in selfhost mode", async () => {
+    const query = await authorizeRequestQuery();
+
+    const r = await signInWithGoogle(env.DB, PEPPER, `auth-sub-${crypto.randomUUID()}`);
+    if (r.kind !== "signed_in") throw new Error("sign-in failed");
+    const { setCookie } = await createSession(env.DB, r.account.id);
+    const saasConsent = await call(`/authorize?${query}`, { headers: { cookie: setCookie.split(";")[0]! } }, saasEnv);
+    expect(saasConsent.status).toBe(200);
+    expectFooterLinks(await saasConsent.text());
+
+    const selfhostConsent = await call(`/authorize?${query}`, {}, { ...env, ACCESS_DEV_BYPASS: "1" } as Env);
+    expect(selfhostConsent.status).toBe(200);
+    const selfhostHtml = await selfhostConsent.text();
+    expect(selfhostHtml).not.toContain('href="/terms"');
+    expect(selfhostHtml).not.toContain('href="/privacy"');
+    expect(selfhostHtml).not.toContain('href="/tokushoho"');
+  });
+
+  it("keeps legal pages 404 and / plain text in selfhost mode, and fails closed on unknown APP_MODE", async () => {
+    const home = await call("/", {}, env);
+    expect(home.status).toBe(200);
+    expect(home.headers.get("content-type")).toContain("text/plain");
+    expect(await home.text()).toContain("ごまめし MCP サーバー");
+
+    for (const path of ["/terms", "/privacy", "/tokushoho"]) {
+      expect((await call(path, {}, env)).status, path).toBe(404);
+    }
+
+    const badMode = { ...env, APP_MODE: "invalid" } as Env;
+    for (const path of ["/", "/terms", "/privacy", "/tokushoho"]) {
+      expect((await call(path, {}, badMode)).status, path).toBe(503);
+    }
+  });
+});

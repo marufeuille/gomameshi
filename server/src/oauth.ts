@@ -25,11 +25,11 @@ import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, type AppEnv } from "./config";
 import { escapeHtml, page, redirect } from "./html";
 import { SCOPES } from "./mcp";
+import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
 import {
   misconfigured,
   registerSaasRoutes,
   requireSaas,
-  saasLanding,
   signInPath,
   statusLine,
   type HonoEnv,
@@ -76,6 +76,8 @@ interface Approver {
   label: string;
   /** Extra HTML for the consent page (account status). */
   note?: string;
+  /** Optional page footer (saas mode only). */
+  footer?: string;
   /** A rotated session cookie to send back. */
   setCookie?: string;
 }
@@ -141,6 +143,7 @@ ${scopes.map((s) => `<input type="hidden" name="scope" value="${escapeHtml(s)}">
 </form>`,
     200,
     headers,
+    approver.footer ? { footer: approver.footer } : undefined,
   );
 }
 
@@ -171,11 +174,12 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
 
   app.get("/", (c) => {
     const mode = appMode(c.env);
-    if (mode === "saas") return saasLanding();
+    if (mode === "saas") return saasLanding(c.env);
     if (mode === null) return misconfigured();
     return c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。");
   });
 
+  registerPublicRoutes(app);
   registerSaasRoutes(app);
   registerAccountRoutes(app, getOptions);
   registerBillingRoutes(app);
@@ -212,6 +216,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
         userId: account.id,
         label: "Google アカウント",
         note: `<p>${escapeHtml(statusLine(account))}</p>`,
+        footer: saasFooter(),
         setCookie: current.setCookie,
       });
     } catch (e) {

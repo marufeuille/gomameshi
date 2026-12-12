@@ -1,0 +1,7 @@
+gomameshi
+Copyright 2026 marufeuille
+
+本ソフトウェアの共有食品マスタ（server/src/foodTableData.ts）には、以下の公的データを含みます。
+
+出典: 文部科学省「日本食品標準成分表（八訂）増補2023年」第2章データ（2026年3月27日 正誤反映）
+URL: https://www.mext.go.jp/a_menu/syokuhinseibun/mext_00001.html

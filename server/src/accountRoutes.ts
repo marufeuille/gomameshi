@@ -16,9 +16,10 @@ import type { Context, Hono } from "hono";
 import type { Account } from "./accounts";
 import { mcpAccess, settleAccount } from "./billing";
 import { formSession } from "./billingRoutes";
-import { appMode, billingConfig } from "./config";
-import { escapeHtml, jstDate, jstDateTime, page, redirect } from "./html";
+import { appMode, billingConfig, publicSiteConfig } from "./config";
+import { escapeHtml, jstDate, jstDateTime, redirect } from "./html";
 import { redeemInviteCode } from "./invite";
+import { saasPage } from "./publicPages";
 import { listAllGrants, purgeAccount } from "./purge";
 import { accountDetails, billingForms, requireSaas, signInPath, statusLine, type HonoEnv } from "./saasAuth";
 import { clearSessionCookie, csrfToken, readSession } from "./session";
@@ -106,7 +107,7 @@ const notices: Record<string, string> = {
 function stripeFailure(e: unknown, what: string, message: string): Response {
   if (!(e instanceof StripeError)) throw e;
   console.error(JSON.stringify({ msg: `${what} failed`, status: e.status, code: e.code, error: e.message }));
-  return page("ごまめし", `<p class="warn">${message}</p>${backLink}`, 502);
+  return saasPage("ごまめし", `<p class="warn">${message}</p>${backLink}`, 502);
 }
 
 export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthProviderOptions<Env>): void {
@@ -126,6 +127,7 @@ export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAut
     const account = await settleAccount(cfg.db, current.session.account, now);
     const csrf = await csrfToken(cfg.sessionSecret, current.session);
     const billing = billingConfig(c.env);
+    const site = publicSiteConfig(c.env);
     const done = c.req.query("done");
     const notice =
       c.req.query("checkout") === "done"
@@ -136,7 +138,10 @@ export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAut
           ? `<p class="box">${notices[done]}</p>`
           : "";
     const apps = await connectedApps(getOAuthApi(getOptions(), c.env), account.id, csrf);
-    return page(
+    const contact = site.supportEmail
+      ? `<p>お問い合わせ先: <a href="mailto:${escapeHtml(site.supportEmail)}">${escapeHtml(site.supportEmail)}</a></p>`
+      : "";
+    return saasPage(
       "アカウント | ごまめし",
       `<h1>アカウント</h1>
 ${notice}<div class="box"><p><strong>${escapeHtml(statusLine(account, now))}</strong></p>${accountDetails(account, now, billing.ok ? billing.config.monthlyYen : null)}</div>
@@ -151,6 +156,7 @@ ${apps}
 <h2>お問い合わせ用 ID</h2>
 <p>お問い合わせの際は、この ID をお知らせください。</p>
 <p class="box"><code>${escapeHtml(account.id)}</code></p>
+${contact}
 <form method="post" action="/auth/logout">${tokenField(csrf)}<button class="deny">ログアウト</button></form>
 <p><a href="/account/delete">退会してすべてのデータを削除する</a></p>`,
       200,
@@ -178,7 +184,7 @@ ${apps}
     try {
       const result = await redeemInviteCode(cfg.db, stripeFor(c), account.id, code);
       if (result.kind === "invalid") {
-        return page("ごまめし", `<p class="warn">この招待コードは使えません。入力内容をご確認ください。</p>${backLink}`, 400);
+        return saasPage("ごまめし", `<p class="warn">この招待コードは使えません。入力内容をご確認ください。</p>${backLink}`, 400);
       }
       return redirect(result.kind === "redeemed" ? "/account?done=invited" : "/account", undefined, 303);
     } catch (e) {
@@ -211,7 +217,7 @@ ${apps}
     const a = current.session.account;
     const paid = a.stripeSubscriptionId != null && a.currentPeriodEnd != null && a.currentPeriodEnd > Date.now();
     const csrf = await csrfToken(cfg.sessionSecret, current.session);
-    return page(
+    return saasPage(
       "退会 | ごまめし",
       `<h1>退会とデータの削除</h1>
 <div class="box"><ul>
@@ -234,7 +240,7 @@ ${backLink}`,
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
     if (got.form.get("confirm") !== "1") {
-      return page("ごまめし", '<p class="warn">確認欄にチェックを入れてからお進みください。</p><p><a href="/account/delete">戻る</a></p>', 400);
+      return saasPage("ごまめし", '<p class="warn">確認欄にチェックを入れてからお進みください。</p><p><a href="/account/delete">戻る</a></p>', 400);
     }
     const { id } = got.session.account;
     const deps = { db: cfg.db, users: c.env.USER_DB, oauth: getOAuthApi(getOptions(), c.env), stripe: stripeFor(c) };
@@ -248,9 +254,9 @@ ${backLink}`,
       }
       // The account is already closed; the daily Cron finishes the rest.
       console.error(JSON.stringify({ msg: "purge interrupted", user: id, error: e instanceof Error ? e.message : String(e) }));
-      return page("ごまめし", "<p>退会を受け付けました。残りのデータは1日以内に削除されます。</p>", 200, signedOut);
+      return saasPage("ごまめし", '<p>退会を受け付けました。残りのデータは1日以内に削除されます。</p><p><a href="/">トップページへ戻る</a></p>', 200, signedOut);
     }
     console.log(JSON.stringify({ msg: "account deleted", user: id }));
-    return page("ごまめし", "<p>退会しました。データは削除されました。ご利用ありがとうございました。</p>", 200, signedOut);
+    return saasPage("ごまめし", '<p>退会しました。データは削除されました。ご利用ありがとうございました。</p><p><a href="/">トップページへ戻る</a></p>', 200, signedOut);
   });
 }
