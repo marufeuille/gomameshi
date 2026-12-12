@@ -5,6 +5,7 @@
 // account cannot start a second free trial) and blocks (a blocked Google
 // account can neither register nor sign in).
 
+import type { StripeSubscriptionStatus } from "./stripe";
 import { hmacHex } from "./tokens";
 
 export const TRIAL_DAYS = 14;
@@ -29,6 +30,7 @@ export interface Account {
   graceEndsAt: number | null;
   stripeCustomerId: string | null;
   stripeSubscriptionId: string | null;
+  stripeSubscriptionStatus: StripeSubscriptionStatus | null;
   currentPeriodEnd: number | null;
   cancelAtPeriodEnd: boolean;
   compUntil: number | null;
@@ -41,6 +43,7 @@ export interface AccountRow {
   grace_ends_at: number | null;
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
+  stripe_subscription_status: StripeSubscriptionStatus | null;
   current_period_end: number | null;
   cancel_at_period_end: number;
   comp_until: number | null;
@@ -53,13 +56,14 @@ export const toAccount = (r: AccountRow): Account => ({
   graceEndsAt: r.grace_ends_at,
   stripeCustomerId: r.stripe_customer_id,
   stripeSubscriptionId: r.stripe_subscription_id,
+  stripeSubscriptionStatus: r.stripe_subscription_status,
   currentPeriodEnd: r.current_period_end,
   cancelAtPeriodEnd: r.cancel_at_period_end === 1,
   compUntil: r.comp_until,
 });
 
 export const ACCOUNT_COLUMNS =
-  "id, billing_status, trial_ends_at, grace_ends_at, stripe_customer_id, stripe_subscription_id, current_period_end, cancel_at_period_end, comp_until";
+  "id, billing_status, trial_ends_at, grace_ends_at, stripe_customer_id, stripe_subscription_id, stripe_subscription_status, current_period_end, cancel_at_period_end, comp_until";
 
 export function subjectHash(pepper: string, sub: string): Promise<string> {
   return hmacHex(pepper, `google:${sub}`);
