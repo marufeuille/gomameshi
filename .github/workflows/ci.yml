@@ -13,10 +13,10 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.10
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: Typecheck
         run: bun run typecheck
@@ -45,7 +45,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Skip until Cloudflare is set up
         id: ready
         run: |
@@ -61,7 +61,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: steps.ready.outputs.ok == 'true'
         with:
-          bun-version: 1.3.10
+          bun-version-file: package.json
       - if: steps.ready.outputs.ok == 'true'
         run: bun install --frozen-lockfile
       - if: steps.ready.outputs.ok == 'true'
