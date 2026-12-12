@@ -27,7 +27,7 @@ API トークンの権限（アカウント単位）:
 
 ### Cloudflare 側
 
-- D1 データベース `gomameshi` を作り、ID を `wrangler.jsonc` の `database_id` に入れる
+- D1 データベース `gomameshi`（作成済み、ID は `wrangler.jsonc`）
 - Cloudflare Access のアプリケーションを作り、チーム名と AUD を `wrangler.jsonc` の `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` に入れる
 
 ## 初期データ

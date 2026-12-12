@@ -17,8 +17,7 @@
     {
       "binding": "DB",
       "database_name": "gomameshi",
-      // `wrangler d1 create gomameshi` で発行された ID に置き換える
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "8c4ed204-6a2b-4b8b-adf8-c169ee481d5f",
       "migrations_dir": "drizzle"
     }
   ],
