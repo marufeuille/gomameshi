@@ -2,7 +2,7 @@
 // values the Worker needs to verify Access tokens.
 //
 // Idempotent; runs before every deploy. Creates or updates:
-//   - a One-time PIN login method, when the account has no login method yet
+//   - a One-time PIN login method, when the organization has no login method
 //   - a reusable Access policy allowing the account's Super Administrators
 //   - a self-hosted Access application for <MCP host>/authorize
 // and writes `team_domain` and `aud` to $GITHUB_OUTPUT.
@@ -65,9 +65,10 @@ if (!teamDomain) {
   process.exit(1);
 }
 
-// 2. A login method. One-time PIN needs no external identity provider.
+// 2. A login method, only when the organization has none at all.
+// One-time PIN needs no external identity provider.
 const idps = await api(`${base}/identity_providers`);
-if (!idps.some((p) => p.type === "onetimepin")) {
+if (idps.length === 0) {
   await api(`${base}/identity_providers`, {
     method: "POST",
     body: JSON.stringify({ name: "One-time PIN", type: "onetimepin", config: {} }),
