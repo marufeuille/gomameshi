@@ -50,9 +50,6 @@ jobs:
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets are not set; skipping deploy."
             echo "ok=false" >> "$GITHUB_OUTPUT"
-          elif grep -q '"database_id": "00000000-0000-0000-0000-000000000000"' wrangler.jsonc; then
-            echo "::notice::wrangler.jsonc still has the placeholder D1 database_id; skipping deploy."
-            echo "ok=false" >> "$GITHUB_OUTPUT"
           else
             echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
@@ -65,6 +62,30 @@ jobs:
       - name: Apply D1 migrations
         if: steps.ready.outputs.ok == 'true'
         run: bunx wrangler d1 migrations apply DB --remote
+      - name: Ensure Cloudflare Access protects the consent page
+        id: access
+        if: steps.ready.outputs.ok == 'true'
+        continue-on-error: true
+        run: node scripts/ensure-access.mjs
+      - name: Ensure backups expire after 90 days
+        if: steps.ready.outputs.ok == 'true'
+        continue-on-error: true
+        run: |
+          if bunx wrangler r2 bucket lifecycle list gomameshi-backups | grep -q expire-90d; then
+            echo "lifecycle rule already present"
+          else
+            bunx wrangler r2 bucket lifecycle add gomameshi-backups expire-90d --expire-days 90 --force
+          fi
       - name: Deploy Worker
         if: steps.ready.outputs.ok == 'true'
-        run: bunx wrangler deploy
+        env:
+          ACCESS_TEAM_DOMAIN: ${{ steps.access.outputs.team_domain }}
+          ACCESS_AUD: ${{ steps.access.outputs.aud }}
+        run: |
+          set -- 
+          if [ -n "$ACCESS_TEAM_DOMAIN" ] && [ -n "$ACCESS_AUD" ]; then
+            set -- --var "ACCESS_TEAM_DOMAIN:$ACCESS_TEAM_DOMAIN" --var "ACCESS_AUD:$ACCESS_AUD"
+          else
+            echo "::warning::Access is not configured; the consent page will refuse everyone until it is."
+          fi
+          bunx wrangler deploy "$@"
