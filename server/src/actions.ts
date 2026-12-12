@@ -11,7 +11,7 @@
 //   register on their behalf (the whole point of replacing Calomeal).
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
@@ -229,6 +229,9 @@ const foodOut = z.object({
   unitGrams: z.number().nullable(),
   useCount: z.number(),
   lastUsedAt: z.string().nullable(),
+  // Set when the food was removed (soft delete). Only id lookups return
+  // removed foods; searches skip them.
+  deletedAt: z.string().nullable(),
 });
 
 function toFoodOut(row: FoodRow): z.infer<typeof foodOut> {
@@ -253,6 +256,7 @@ function toFoodOut(row: FoodRow): z.infer<typeof foodOut> {
     unitGrams: row.unitGrams,
     useCount: row.useCount,
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
+    deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
   };
 }
 
@@ -740,6 +744,7 @@ async function computeConsumption(
   const earliestRows = await db
     .select({ date: schema.mealLogs.date })
     .from(schema.mealLogs)
+    .where(isNull(schema.mealLogs.deletedAt))
     .orderBy(asc(schema.mealLogs.date))
     .limit(1);
   const earliest = earliestRows[0]?.date ?? null;
@@ -761,7 +766,13 @@ async function computeConsumption(
   const logs = await db
     .select()
     .from(schema.mealLogs)
-    .where(and(gte(schema.mealLogs.date, from), lte(schema.mealLogs.date, to)))
+    .where(
+      and(
+        gte(schema.mealLogs.date, from),
+        lte(schema.mealLogs.date, to),
+        isNull(schema.mealLogs.deletedAt),
+      ),
+    )
     .orderBy(asc(schema.mealLogs.id));
 
   // Recipe title → recipe, for expanding 人前 entries into ingredients.
@@ -1174,7 +1185,7 @@ async function loadDay(db: Db, date: string): Promise<LogRow[]> {
   return db
     .select()
     .from(schema.mealLogs)
-    .where(eq(schema.mealLogs.date, date))
+    .where(and(eq(schema.mealLogs.date, date), isNull(schema.mealLogs.deletedAt)))
     .orderBy(asc(schema.mealLogs.id));
 }
 
@@ -1480,18 +1491,6 @@ const foodInput = z.object({
   unitGrams: z.number().positive().max(100000).nullable().optional(),
 });
 
-// ---------------------------------------------------------------------------
-// AIアシスト記録 (AI-assist logging): log a variation that has no exact
-// master entry （例：焼き芋の皮つき — the table only carries 皮なし 焼き）
-// WITHOUT registering anything. assistMealInput is read-only: it parses
-// the natural-language input, gathers master candidates server-side,
-// and lets the model pick the closest base food plus a conversion
-// （係数＋根拠）. Nutrient values ALWAYS come from the base food's master
-// row — the model never returns a nutrient number, only a food id, a
-// factor and a rationale. Logging itself goes through logMeal with the
-// effective grams and an assistNote, so the snapshot path is unchanged.
-// ---------------------------------------------------------------------------
-
 export const Actions = {
   seedFoods: defineAction({
     description:
@@ -1533,9 +1532,11 @@ export const Actions = {
 
   listFoods: defineAction({
     description:
-      "Lists foods in the master (the full composition table plus user-registered foods), most frequently used first. The master holds ~2,500 foods, so this is a search interface: pass query to filter by name (normalized substring — hiragana/kanji variants in brackets are ignored), and limit (default 80) caps the page; total always reports the full match count.",
+      "Lists foods in the master (the full composition table plus user-registered foods), most frequently used first. The master holds ~2,500 foods, so this is a search interface: pass query to filter by name (normalized substring — hiragana/kanji variants in brackets are ignored), source to keep one origin (table / label / manual / ai / blend), and page with offset + limit (default 80, max 500); total always reports the full match count. Removed foods are never listed.",
     request: z.object({
       query: z.string().max(100).optional(),
+      source: z.enum(["table", "label", "manual", "ai", "blend"]).optional(),
+      offset: z.number().int().min(0).max(100000).optional(),
       limit: z.number().int().positive().max(500).optional(),
     }),
     response: z.object({ foods: z.array(foodOut), total: z.number() }),
@@ -1544,15 +1545,22 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.foods)
+        .where(
+          args.source
+            ? and(isNull(schema.foods.deletedAt), eq(schema.foods.source, args.source))
+            : isNull(schema.foods.deletedAt),
+        )
         .orderBy(
           desc(schema.foods.useCount),
           desc(schema.foods.lastUsedAt),
           asc(schema.foods.name),
         );
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 80;
       const q = args.query?.trim();
       if (!q) {
         return {
-          foods: rows.slice(0, args.limit ?? 80).map(toFoodOut),
+          foods: rows.slice(offset, offset + limit).map(toFoodOut),
           total: rows.length,
         };
       }
@@ -1564,7 +1572,7 @@ export const Actions = {
       const rest = matched.filter((r) => !normName(r.name).startsWith(nq));
       const ordered = [...starts, ...rest];
       return {
-        foods: ordered.slice(0, args.limit ?? 80).map(toFoodOut),
+        foods: ordered.slice(offset, offset + limit).map(toFoodOut),
         total: matched.length,
       };
     },
@@ -1611,7 +1619,9 @@ export const Actions = {
           .filter((r): r is FoodRow & { tableNo: string } => r.tableNo != null)
           .map((r) => [r.tableNo, r]),
       );
-      const haveName = new Set(existing.map((r) => r.name));
+      const haveName = new Set(
+        existing.filter((r) => r.deletedAt == null).map((r) => r.name),
+      );
       // Seed staples from before table numbers were tracked: recognize
       // them by their exact nutrient tuple (verified unique per staple)
       // and tag them with their number rather than inserting a twin.
@@ -1712,7 +1722,8 @@ export const Actions = {
       if (statements.length > 0) ctx.invalidateQueries();
       const totalRows = await db
         .select({ id: schema.foods.id })
-        .from(schema.foods);
+        .from(schema.foods)
+        .where(isNull(schema.foods.deletedAt));
       return { inserted, tagged, updated, skipped, skippedNames, total: totalRows.length };
     },
   }),
@@ -1755,7 +1766,7 @@ export const Actions = {
         const updated = await db
           .update(schema.foods)
           .set({ ...values, updatedAt: new Date() })
-          .where(eq(schema.foods.id, args.id))
+          .where(and(eq(schema.foods.id, args.id), isNull(schema.foods.deletedAt)))
           .returning({ id: schema.foods.id });
         if (!updated[0]) {
           throw new Error("指定された食品が見つかりません");
@@ -1782,8 +1793,9 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const deleted = await db
-        .delete(schema.foods)
-        .where(eq(schema.foods.id, args.id))
+        .update(schema.foods)
+        .set({ deletedAt: new Date() })
+        .where(and(eq(schema.foods.id, args.id), isNull(schema.foods.deletedAt)))
         .returning({ id: schema.foods.id });
       if (!deleted[0]) {
         throw new Error("指定された食品が見つかりません");
@@ -1913,7 +1925,7 @@ export const Actions = {
         const updated = await db
           .update(schema.foods)
           .set({ ...values, updatedAt: new Date() })
-          .where(eq(schema.foods.id, args.id))
+          .where(and(eq(schema.foods.id, args.id), isNull(schema.foods.deletedAt)))
           .returning({ id: schema.foods.id });
         if (!updated[0]) {
           throw new Error("指定された食品が見つかりません");
@@ -1978,6 +1990,7 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.recipes)
+        .where(isNull(schema.recipes.deletedAt))
         .orderBy(desc(schema.recipes.updatedAt));
       const foodById = await loadFoodMap(db);
       return { recipes: rows.map((r) => toRecipeOut(r, foodById)) };
@@ -2031,7 +2044,7 @@ export const Actions = {
         const updated = await db
           .update(schema.recipes)
           .set({ ...values, updatedAt: new Date() })
-          .where(eq(schema.recipes.id, args.id))
+          .where(and(eq(schema.recipes.id, args.id), isNull(schema.recipes.deletedAt)))
           .returning({ id: schema.recipes.id });
         if (!updated[0]) {
           throw new Error("指定されたレシピが見つかりません");
@@ -2058,8 +2071,9 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const deleted = await db
-        .delete(schema.recipes)
-        .where(eq(schema.recipes.id, args.id))
+        .update(schema.recipes)
+        .set({ deletedAt: new Date() })
+        .where(and(eq(schema.recipes.id, args.id), isNull(schema.recipes.deletedAt)))
         .returning({ id: schema.recipes.id });
       if (!deleted[0]) {
         throw new Error("指定されたレシピが見つかりません");
@@ -2085,7 +2099,7 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.recipes)
-        .where(eq(schema.recipes.id, args.recipeId))
+        .where(and(eq(schema.recipes.id, args.recipeId), isNull(schema.recipes.deletedAt)))
         .limit(1);
       const recipe = rows[0];
       if (!recipe) throw new Error("指定されたレシピが見つかりません");
@@ -2191,7 +2205,7 @@ export const Actions = {
       const foods = await db
         .select()
         .from(schema.foods)
-        .where(eq(schema.foods.id, args.foodId))
+        .where(and(eq(schema.foods.id, args.foodId), isNull(schema.foods.deletedAt)))
         .limit(1);
       const food = foods[0];
       if (!food) throw new Error("指定された食品が見つかりません");
@@ -2267,7 +2281,7 @@ export const Actions = {
           ? await db
               .select()
               .from(schema.foods)
-              .where(inArray(schema.foods.id, ids))
+              .where(and(inArray(schema.foods.id, ids), isNull(schema.foods.deletedAt)))
           : [];
       const foodById = new Map(foodRows.map((f) => [f.id, f]));
 
@@ -2376,8 +2390,9 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const deleted = await db
-        .delete(schema.mealLogs)
-        .where(eq(schema.mealLogs.id, args.id))
+        .update(schema.mealLogs)
+        .set({ deletedAt: new Date() })
+        .where(and(eq(schema.mealLogs.id, args.id), isNull(schema.mealLogs.deletedAt)))
         .returning({ id: schema.mealLogs.id });
       if (!deleted[0]) {
         throw new Error("指定された記録が見つかりません");
@@ -2400,12 +2415,104 @@ export const Actions = {
       const updated = await db
         .update(schema.mealLogs)
         .set({ eatingOut: args.eatingOut ? 1 : 0 })
-        .where(eq(schema.mealLogs.id, args.id))
+        .where(and(eq(schema.mealLogs.id, args.id), isNull(schema.mealLogs.deletedAt)))
         .returning();
       const row = updated[0];
       if (!row) throw new Error("指定された記録が見つかりません");
       ctx.invalidateQueries();
       return { entry: toLogOut(row) };
+    },
+  }),
+
+  updateMealLog: defineAction({
+    description:
+      "Edits one meal log entry: move it to another date or meal slot, change the eaten amount, or set the eating-out flag. A new quantity scales the entry's own nutrient snapshot by new ÷ old quantity, so the values keep coming from the basis the entry was logged with (food master, recipe or decomposition) and later edits to that basis never leak in. The unit cannot change.",
+    request: z.object({
+      id: z.number().int().positive(),
+      date: dateStr.optional(),
+      slot: z.enum(["breakfast", "lunch", "dinner", "snack"]).optional(),
+      quantity: z.number().positive().max(100000).optional(),
+      eatingOut: z.boolean().optional(),
+    }),
+    response: z.object({ entry: logOut, before: logOut }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const found = await db
+        .select()
+        .from(schema.mealLogs)
+        .where(and(eq(schema.mealLogs.id, args.id), isNull(schema.mealLogs.deletedAt)))
+        .limit(1);
+      const row = found[0];
+      if (!row) throw new Error("指定された記録が見つかりません");
+      const patch: Partial<LogRow> = {};
+      if (args.date != null) patch.date = args.date;
+      if (args.slot != null) patch.slot = args.slot;
+      if (args.eatingOut != null) patch.eatingOut = args.eatingOut ? 1 : 0;
+      if (args.quantity != null && args.quantity !== row.quantity) {
+        const k = args.quantity / row.quantity;
+        patch.quantity = args.quantity;
+        patch.kcal = Math.round(row.kcal * k);
+        patch.proteinG = round1(row.proteinG * k);
+        patch.fatG = round1(row.fatG * k);
+        patch.carbsG = round1(row.carbsG * k);
+        patch.saltG = row.saltG == null ? null : round2(row.saltG * k);
+        Object.assign(patch, scaleMicros(microsOf(row), k));
+      }
+      if (Object.keys(patch).length === 0) {
+        return { entry: toLogOut(row), before: toLogOut(row) };
+      }
+      const updated = await db
+        .update(schema.mealLogs)
+        .set(patch)
+        .where(eq(schema.mealLogs.id, row.id))
+        .returning();
+      const next = updated[0];
+      if (!next) throw new Error("指定された記録が見つかりません");
+      ctx.invalidateQueries();
+      return { entry: toLogOut(next), before: toLogOut(row) };
+    },
+  }),
+
+  listMealLogsInRange: defineAction({
+    description:
+      "Lists meal log entries for the inclusive date range [startDate, endDate] (at most 93 days), oldest first, optionally narrowed to one meal slot, one food master id, or eating-out entries. limit caps the rows (default 500, max 2000); truncated tells whether more rows matched.",
+    request: z.object({
+      startDate: dateStr,
+      endDate: dateStr,
+      slot: z.enum(["breakfast", "lunch", "dinner", "snack"]).optional(),
+      foodId: z.number().int().positive().optional(),
+      eatingOut: z.boolean().optional(),
+      limit: z.number().int().positive().max(2000).optional(),
+    }),
+    response: z.object({ entries: z.array(logOut), truncated: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const start = dateToDays(args.startDate);
+      const end = dateToDays(args.endDate);
+      if (end < start || end - start > 92) {
+        throw new Error("期間指定が不正です（最大93日）");
+      }
+      const limit = args.limit ?? 500;
+      const conds = [
+        gte(schema.mealLogs.date, args.startDate),
+        lte(schema.mealLogs.date, args.endDate),
+        isNull(schema.mealLogs.deletedAt),
+      ];
+      if (args.slot) conds.push(eq(schema.mealLogs.slot, args.slot));
+      if (args.foodId) conds.push(eq(schema.mealLogs.foodId, args.foodId));
+      if (args.eatingOut != null) {
+        conds.push(eq(schema.mealLogs.eatingOut, args.eatingOut ? 1 : 0));
+      }
+      const rows = await db
+        .select()
+        .from(schema.mealLogs)
+        .where(and(...conds))
+        .orderBy(asc(schema.mealLogs.date), asc(schema.mealLogs.id))
+        .limit(limit + 1);
+      return {
+        entries: rows.slice(0, limit).map(toLogOut),
+        truncated: rows.length > limit,
+      };
     },
   }),
 
@@ -2451,6 +2558,7 @@ export const Actions = {
           and(
             gte(schema.mealLogs.date, args.startDate),
             lte(schema.mealLogs.date, args.endDate),
+            isNull(schema.mealLogs.deletedAt),
           ),
         )
         .orderBy(asc(schema.mealLogs.id));
@@ -2690,7 +2798,7 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.foods)
-        .where(sql`${schema.foods.useCount} > 0`)
+        .where(and(sql`${schema.foods.useCount} > 0`, isNull(schema.foods.deletedAt)))
         .orderBy(
           desc(schema.foods.useCount),
           desc(schema.foods.lastUsedAt),
@@ -2791,6 +2899,7 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.consumptionGroups)
+        .where(isNull(schema.consumptionGroups.deletedAt))
         .orderBy(asc(schema.consumptionGroups.id));
       const groups: Array<z.infer<typeof consumptionGroupOut>> = [];
       for (const row of rows) groups.push(await toConsumptionGroupOut(db, row));
@@ -2813,7 +2922,7 @@ export const Actions = {
       const existingFoods = await db
         .select({ id: schema.foods.id })
         .from(schema.foods)
-        .where(inArray(schema.foods.id, ids));
+        .where(and(inArray(schema.foods.id, ids), isNull(schema.foods.deletedAt)));
       const valid = new Set(existingFoods.map((f) => f.id));
       const kept = ids.filter((id) => valid.has(id));
       if (kept.length === 0) {
@@ -2828,7 +2937,12 @@ export const Actions = {
             foodIds: JSON.stringify(kept),
             updatedAt: new Date(),
           })
-          .where(eq(schema.consumptionGroups.id, args.id))
+          .where(
+            and(
+              eq(schema.consumptionGroups.id, args.id),
+              isNull(schema.consumptionGroups.deletedAt),
+            ),
+          )
           .returning();
         row = updated[0];
         if (!row) throw new Error("指定されたまとめが見つかりません");
@@ -2852,9 +2966,19 @@ export const Actions = {
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      await db
-        .delete(schema.consumptionGroups)
-        .where(eq(schema.consumptionGroups.id, args.id));
+      const deleted = await db
+        .update(schema.consumptionGroups)
+        .set({ deletedAt: new Date() })
+        .where(
+          and(
+            eq(schema.consumptionGroups.id, args.id),
+            isNull(schema.consumptionGroups.deletedAt),
+          ),
+        )
+        .returning({ id: schema.consumptionGroups.id });
+      if (!deleted[0]) {
+        throw new Error("指定された摂取グループが見つかりません");
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },
