@@ -72,5 +72,39 @@
     // 認可コードを返してよいリダイレクト URI。カンマ区切りで、末尾の * は前方一致。
     // ループバック（localhost / 127.0.0.1 の任意ポート）はローカルの MCP クライアント用に常に許可する。
     "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*"
+  },
+  "env": {
+    // 開発用の Worker「gomameshi-dev」（saas モード）。`wrangler deploy --env dev` でデプロイする。
+    // バインディングと vars はトップレベルを引き継がないので、ここにすべて書き直す。
+    // リソースはすべて dev 専用。Durable Object も Worker ごとに別なので、上の本番のデータには触れない。
+    // シークレットは `wrangler secret put <名前> --env dev` で入れる（DEPLOY.md）。
+    "dev": {
+      "durable_objects": {
+        "bindings": [{ "name": "USER_DB", "class_name": "UserDb" }]
+      },
+      "d1_databases": [
+        {
+          // 管理用 D1（saas）
+          "binding": "DB",
+          "database_name": "gomameshi-dev-control",
+          "database_id": "29b9c9a7-ba62-4979-acb3-b03d59285ced",
+          "migrations_dir": "drizzle-control"
+        }
+      ],
+      "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "gomameshi-dev-backups" }],
+      "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "fc8e4b0488334c4983650ad8f926692a" }],
+      "ratelimits": [
+        // namespace_id は本番と分ける（カウンタを共有しない）
+        { "name": "MCP_LIMITER", "namespace_id": "5801", "simple": { "limit": 120, "period": 60 } },
+        { "name": "MCP_WRITE_LIMITER", "namespace_id": "5802", "simple": { "limit": 30, "period": 60 } }
+      ],
+      "vars": {
+        "APP_MODE": "saas",
+        "MCP_RESOURCE_URL": "https://gomameshi-dev.marufeuille.workers.dev/mcp",
+        "ACCESS_TEAM_DOMAIN": "",
+        "ACCESS_AUD": "",
+        "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*"
+      }
+    }
   }
 }
