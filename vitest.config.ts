@@ -8,10 +8,20 @@ export default defineConfig({
       const migrations = await readD1Migrations(
         path.join(import.meta.dirname, "drizzle"),
       );
+      const controlMigrations = await readD1Migrations(
+        path.join(import.meta.dirname, "drizzle-control"),
+      );
       return {
         wrangler: { configPath: "./wrangler.jsonc" },
         miniflare: {
-          bindings: { TEST_MIGRATIONS: migrations, ACCESS_DEV_BYPASS: "1" },
+          bindings: {
+            TEST_MIGRATIONS: migrations,
+            TEST_CONTROL_MIGRATIONS: controlMigrations,
+            ACCESS_DEV_BYPASS: "1",
+          },
+          // The control database of saas mode (wrangler.jsonc is the
+          // self-host configuration and does not bind it).
+          d1Databases: { LEGACY_DB: "gomameshi-legacy", DB: "gomameshi-control" },
         },
       };
     }),

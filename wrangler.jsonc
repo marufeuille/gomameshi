@@ -58,6 +58,10 @@
     }
   ],
   "vars": {
+    // "selfhost"（Cloudflare Access の持ち主1人だけ）か "saas"（Google でサインインした誰でも）。
+    // 未設定・空は "selfhost"。それ以外の値のあいだは、同意画面も /mcp も全員を断る。
+    // "saas" で使う D1（DB）とシークレットは DEPLOY.md を参照。
+    "APP_MODE": "selfhost",
     // MCP クライアントがつなぐ URL。トークンはこのリソース宛てにだけ発行する。
     "MCP_RESOURCE_URL": "https://gomameshi.marufeuille.workers.dev/mcp",
     // Cloudflare Access のチーム名と、/authorize を守る Access アプリケーションの AUD タグ。

@@ -49,7 +49,10 @@ export class UserDb extends DurableObject<Env> {
     this.mcp = createUserMcpHandler(this.db);
     void ctx.blockConcurrencyWhile(async () => {
       applyUserMigrations(ctx.storage);
-      if (isSelfhostObject(ctx.id, env)) await this.importLegacyOnce();
+      if (isSelfhostObject(ctx.id, env)) {
+        await this.importLegacyOnce();
+        this.anonymizeOwnerAuditOnce();
+      }
     });
   }
 
@@ -208,7 +211,33 @@ export class UserDb extends DurableObject<Env> {
       throw new Error(`legacy import refused: ${report.problems.join("; ")}`);
     }
     this.importSync(snapshot, { key: "legacy_import", value: { report } });
+    this.anonymizeOwnerAudit();
     console.log(JSON.stringify({ msg: "legacy import done", report: summarize(report) }));
+  }
+
+  /**
+   * Audit rows written before grants carried only a user id named the owner
+   * by email. In the self-host object every row is the owner's, so they all
+   * become "selfhost". Runs once, after the legacy import (which brings the
+   * old rows in), and again after any later legacy import.
+   */
+  private anonymizeOwnerAuditOnce(): void {
+    if (this.meta("audit_owner_anonymized") != null) return;
+    this.anonymizeOwnerAudit();
+  }
+
+  private anonymizeOwnerAudit(): void {
+    this.ctx.storage.transactionSync(() => {
+      const changed = this.ctx.storage.sql.exec(
+        "UPDATE audit_logs SET user_id = ? WHERE user_id <> ?",
+        SELFHOST_USER,
+        SELFHOST_USER,
+      ).rowsWritten;
+      this.setMeta(
+        "audit_owner_anonymized",
+        JSON.stringify({ at: new Date().toISOString(), rows: changed }),
+      );
+    });
   }
 
   /** The recorded outcome of the one-time D1 import, if any. */

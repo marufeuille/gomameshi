@@ -328,6 +328,9 @@ describe("OAuth + MCP", () => {
       expect.arrayContaining(["create_food", "log_meal", "update_meal_log", "delete_meal_log"]),
     );
     expect(audit.data.logs.every((l) => l.clientId !== "unknown")).toBe(true);
+    // Self-hosted: the audit log names the one user "selfhost", never an email.
+    const owners = await userSql<{ user_id: string }>("SELECT DISTINCT user_id FROM audit_logs");
+    expect(owners).toEqual([{ user_id: "selfhost" }]);
   });
 
   it("refuses meal-log writes outside the last 7 days and audits the refusal", async () => {
