@@ -21,6 +21,8 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 
 - `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`
 - `SESSION_SECRET` / `TRIAL_HASH_PEPPER`（本番とは別の値）
+- `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID` / `PLAN_MONTHLY_YEN`（`290`）
+- `SUPPORT_EMAIL`（任意。`/terms`・`/privacy`・`/tokushoho`・`/account` の連絡先表示用）
 
 dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブがデプロイの前に当てる。
 
@@ -30,12 +32,14 @@ dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブが�
 
 ## 動作モード（`APP_MODE`）
 
+ごまめしは 1 つのコードベースで **セルフホスト（1 人用）** と **SaaS モード（複数人向け一般公開）** の 2 通りの運用に対応している。
+
 | `APP_MODE` | 誰が使えるか | 同意画面の本人確認 | データ |
 |---|---|---|---|
-| `selfhost`（既定。未設定・空も同じ） | 持ち主1人 | Cloudflare Access | UserDb `selfhost` 1つ |
+| `selfhost`（既定。未設定・空も同じ） | 持ち主1人（Workers Free プラン可） | Cloudflare Access | UserDb `selfhost` 1つ |
 | `saas` | Google でサインインした人 | Google ログイン＋ブラウザのセッション | 利用者ごとの UserDb ＋ 管理用 D1（`DB`） |
 
-それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` は `selfhost` の設定。以下、「saas モードで動かす」までは `selfhost` の手順。
+それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` のトップレベルは `selfhost`、`env.dev` は `saas` の設定。以下、「saas モードで動かす」まではセルフホストの手順。
 
 2つのモードで同じ KV（`OAUTH_KV`）を使い回さない（モードを切り替えるときは KV も分ける）。
 
@@ -182,6 +186,19 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 5. `data_purged_at` を記録する
 
 2 のあとで止まった分は、毎日の Cron が仕上げる。残るのはトライアル記録（`sub` のハッシュ）と、個人情報を消した `users` の行（内部 ID・Stripe の顧客 ID・日時）。
+
+### 公開ページと表記（LP・規約・プライバシーポリシー・特商法）
+
+`APP_MODE="saas"` のときは、トップページ（`/`、LP）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）を公開し、アカウント画面・同意画面・フッターから相互にリンクする（`selfhost` モードでは `/terms`・`/privacy`・`/tokushoho` は 404）。
+
+連絡先メールアドレスや運営者情報は公開リポジトリへ直書きせず、環境変数または `wrangler secret put` で注入する（未設定でも動作は止まらない）。
+
+| 名前 | 中身 | 未設定時の表示 |
+|---|---|---|
+| `SUPPORT_EMAIL` | 問い合わせ先メールアドレス（`/terms`・`/privacy`・`/tokushoho`・`/account` に表示） | 「準備中」（`/account` では非表示） |
+| `OPERATOR_NAME` | 任意。販売事業者・運営統括責任者の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
+| `OPERATOR_ADDRESS` | 任意。所在地の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
+| `OPERATOR_PHONE` | 任意。電話番号の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 
 ## AI からつなぐ
 

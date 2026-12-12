@@ -33,6 +33,12 @@ export interface OptionalBindings {
   STRIPE_PRICE_ID?: string;
   /** That Price in yen, tax included, as shown before checkout (e.g. "290"). */
   PLAN_MONTHLY_YEN?: string;
+  /** Contact email shown on /terms, /privacy, /tokushoho and /account (saas only). */
+  SUPPORT_EMAIL?: string;
+  /** Optional overrides for /tokushoho; unset items show "disclosed upon request". */
+  OPERATOR_NAME?: string;
+  OPERATOR_ADDRESS?: string;
+  OPERATOR_PHONE?: string;
 }
 
 export type AppEnv = Env & OptionalBindings;
@@ -92,6 +98,36 @@ export function saasConfig(env: AppEnv): { ok: true; config: SaasConfig } | { ok
   };
 }
 
+export function planMonthlyYen(env: AppEnv): number | null {
+  const yen = Number(env.PLAN_MONTHLY_YEN);
+  if (!/^\d+$/.test(env.PLAN_MONTHLY_YEN ?? "") || !Number.isSafeInteger(yen) || yen <= 0) return null;
+  return yen;
+}
+
+export interface PublicSiteConfig {
+  monthlyYen: number | null;
+  supportEmail: string | null;
+  operatorName: string | null;
+  operatorAddress: string | null;
+  operatorPhone: string | null;
+}
+
+const trimmed = (value: string | undefined): string | null => {
+  const s = value?.trim();
+  return s ? s : null;
+};
+
+/** Optional settings shown on public saas pages (/ , /terms, /privacy, /tokushoho). */
+export function publicSiteConfig(env: AppEnv): PublicSiteConfig {
+  return {
+    monthlyYen: planMonthlyYen(env),
+    supportEmail: trimmed(env.SUPPORT_EMAIL),
+    operatorName: trimmed(env.OPERATOR_NAME),
+    operatorAddress: trimmed(env.OPERATOR_ADDRESS),
+    operatorPhone: trimmed(env.OPERATOR_PHONE),
+  };
+}
+
 export interface BillingConfig {
   stripeSecretKey: string;
   webhookSecret: string;
@@ -112,8 +148,8 @@ export function billingConfig(env: AppEnv): { ok: true; config: BillingConfig } 
   }
   if (!env.STRIPE_WEBHOOK_SECRET?.startsWith("whsec_")) missing.push("STRIPE_WEBHOOK_SECRET");
   if (!env.STRIPE_PRICE_ID?.startsWith("price_")) missing.push("STRIPE_PRICE_ID");
-  const yen = Number(env.PLAN_MONTHLY_YEN);
-  if (!/^\d+$/.test(env.PLAN_MONTHLY_YEN ?? "") || !Number.isSafeInteger(yen) || yen <= 0) missing.push("PLAN_MONTHLY_YEN");
+  const yen = planMonthlyYen(env);
+  if (yen == null) missing.push("PLAN_MONTHLY_YEN");
   if (missing.length > 0) return { ok: false, missing };
   return {
     ok: true,
@@ -121,7 +157,7 @@ export function billingConfig(env: AppEnv): { ok: true; config: BillingConfig } 
       stripeSecretKey: env.STRIPE_SECRET_KEY!,
       webhookSecret: env.STRIPE_WEBHOOK_SECRET!,
       priceId: env.STRIPE_PRICE_ID!,
-      monthlyYen: yen,
+      monthlyYen: yen!,
     },
   };
 }
