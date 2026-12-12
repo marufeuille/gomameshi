@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      - run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Test
+        run: bun run test
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - name: Build client
+        run: bun run build
+      - name: Check generated Worker types are current
+        run: |
+          bun run cf-typegen
+          git diff --exit-code -- server/worker-configuration.d.ts
+        env:
+          WRANGLER_SEND_METRICS: "false"
+
+  deploy:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip until Cloudflare is set up
+        id: ready
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets are not set; skipping deploy."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          elif grep -q '"database_id": "00000000-0000-0000-0000-000000000000"' wrangler.jsonc; then
+            echo "::notice::wrangler.jsonc still has the placeholder D1 database_id; skipping deploy."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: oven-sh/setup-bun@v2
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          bun-version: 1.3.10
+      - if: steps.ready.outputs.ok == 'true'
+        run: bun install --frozen-lockfile
+      - if: steps.ready.outputs.ok == 'true'
+        run: bun run build
+      - name: Apply D1 migrations
+        if: steps.ready.outputs.ok == 'true'
+        run: bunx wrangler d1 migrations apply DB --remote
+      - name: Deploy Worker
+        if: steps.ready.outputs.ok == 'true'
+        run: bunx wrangler deploy
