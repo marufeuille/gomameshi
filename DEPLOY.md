@@ -9,7 +9,17 @@
 
 シークレットが未設定なら、`deploy` ジョブは何もせずに終わる。
 
-## 一度だけの準備
+## 動作モード（`APP_MODE`）
+
+| `APP_MODE` | 誰が使えるか | 同意画面の本人確認 | データ |
+|---|---|---|---|
+| `selfhost`（既定。未設定・空も同じ） | 持ち主1人 | Cloudflare Access | UserDb `selfhost` 1つ |
+| `saas` | Google でサインインした人 | Google ログイン＋ブラウザのセッション | 利用者ごとの UserDb ＋ 管理用 D1（`DB`） |
+
+それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` は `selfhost` の設定。以下、「saas モードで動かす」までは `selfhost` の手順。
+
+2つのモードで同じ KV（`OAUTH_KV`）を使い回さない（モードを切り替えるときは KV も分ける）。
+
 
 ### GitHub のシークレット（Settings → Secrets and variables → Actions）
 
@@ -41,6 +51,37 @@ API トークンの権限:
 
 `/mcp`・`/token`・`/register`・`/.well-known/*` は Access に入れない（入れると OAuth が通らない）。
 
+## saas モードで動かす
+
+Google でサインインした誰でも使えるようにする。メールアドレスは受け取らない（Google には `openid` だけを求め、アカウントの不変 ID `sub` だけを受け取る）。`sub` も平文では保存せず、`HMAC-SHA256(sub, TRIAL_HASH_PEPPER)` だけを持つ。
+
+1. Google Cloud で OAuth クライアント（ウェブアプリケーション）を作り、承認済みのリダイレクト URI に `<MCP のホスト>/auth/google/callback` を入れる。
+2. 管理用 D1 を作り、`wrangler.jsonc`（saas 用に別ファイルにしてよい）で `DB` として結ぶ。`migrations_dir` は `drizzle-control`。
+   ```sh
+   bunx wrangler d1 create <名前>
+   bunx wrangler d1 migrations apply DB --remote
+   ```
+3. `vars` の `APP_MODE` を `"saas"` にし、シークレットを入れる。
+
+   | 名前 | 中身 |
+   |---|---|
+   | `GOOGLE_CLIENT_ID` | 1. のクライアント ID |
+   | `GOOGLE_CLIENT_SECRET` | 1. のクライアントシークレット |
+   | `SESSION_SECRET` | 32文字以上のランダム値（`openssl rand -hex 32`）。サインイン途中の状態 Cookie の暗号化とフォームの CSRF トークンに使う |
+   | `TRIAL_HASH_PEPPER` | 32文字以上のランダム値。Google の `sub` のハッシュ鍵。**後から変えない**（変えると全アカウント・トライアル履歴・締め出しが引けなくなる） |
+
+   どれかが欠けているあいだ、サインイン・同意画面・`/mcp` は 503 を返す。`ACCESS_DEV_BYPASS` は saas モードでは効かない。
+4. `/authorize` に Cloudflare Access を被せない（`scripts/ensure-access.mjs` は `APP_MODE=saas` なら何もしない）。
+
+流れ: AI が `/authorize` を開く → セッションが無ければ `/auth/google` から Google でサインイン → 同意画面に戻る → 許可するとトークンが発行される。初めてのサインインでアカウントができ、14日間の無料トライアルが始まる（カード登録なし）。トライアルを使ったことがある Google アカウントは、作り直してもトライアルは付かない。
+
+管理用 D1 のテーブル（`drizzle-control/`）:
+
+- `users`: 内部 ID（UUID。UserDb の名前・OAuth の `userId`・監査ログの `user_id`）、`sub` のハッシュ、契約状態
+- `trial_fingerprints`: トライアルを使った `sub` のハッシュ（退会後も残す）
+- `blocked_subjects`: 締め出した `sub` のハッシュ（新規登録もサインインも断る）
+- `sessions`: ブラウザのセッション（Cookie `__Host-session` のトークンの SHA-256。30日、1日ごとに入れ替え）
+
 ## AI からつなぐ
 
 MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI のコネクタ設定にこの URL を入れると、同意画面（Access でサインイン）を経て接続される。
@@ -56,6 +97,7 @@ MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI の
 以前はデータを D1 に置いていた。`wrangler.jsonc` で旧 D1 を `LEGACY_DB` として結んだままデプロイすると、最初の `/mcp` リクエストで UserDb（`selfhost`）が一度だけ旧 D1 を読み込む。
 
 - 成分表の食品は共有マスタへの参照に置き換え（食事ログ・レシピの材料・配合食品の部品・摂取グループの食品 id を張り替える）、使用回数は `catalog_food_usage` に移す。自分で登録した食品は id のまま移す。
+- 監査ログの `user_id` は、以前の持ち主のメールアドレスから `selfhost` に置き換える（移行済みのデータも、次に UserDb が起動したとき一度だけ置き換わる）。R2 の古いバックアップと旧 D1 には元のまま残る（バックアップは90日で消える）。
 - 旧 Web UI のテーブル（`recipe_imports`・`food_research_jobs`・`assist_proposals`・`food_research`・`ai_metrics`）は移さない。
 - 取り込みは1トランザクションで、行数・日ごとの合計（kcal・PFC・食塩）・食品ごとの使用回数が移行前と一致しなければ全体を取り消し、`/mcp` はエラーを返し続ける（旧 D1 は読むだけで書き換えない）。
 - 事前に確かめるには、R2 のバックアップ（`d1/YYYY-MM-DD.json`）を落として `bun scripts/migrate-d1-to-do.ts <file>` を実行する（何も書き込まない）。

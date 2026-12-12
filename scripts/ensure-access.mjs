@@ -24,6 +24,15 @@ const APP_NAME = "gomameshi consent";
 const POLICY_NAME = "gomameshi owner";
 
 const wrangler = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+
+// Access guards the consent page only in self-host mode. In saas mode people
+// sign in with Google, and Access in front of /authorize would lock them out.
+const mode = process.env.APP_MODE ?? /"APP_MODE":\s*"([^"]*)"/.exec(wrangler)?.[1] ?? "";
+if (mode === "saas") {
+  console.log("::notice::APP_MODE is saas; skipping Access setup.");
+  process.exit(0);
+}
+
 const resource = /"MCP_RESOURCE_URL":\s*"([^"]+)"/.exec(wrangler)?.[1];
 if (!resource) throw new Error("MCP_RESOURCE_URL not found in wrangler.jsonc");
 const host = new URL(resource).host;

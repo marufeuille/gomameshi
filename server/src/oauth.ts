@@ -2,32 +2,47 @@
 // dynamic client registration and the token endpoint come from the
 // library; the consent page at /authorize is ours.
 //
-// /authorize is the only place a person signs in. It is protected by
-// Cloudflare Access at the edge, and the Worker verifies the Access JWT
-// again here, so only the owner can approve a client. Codes are only ever
-// sent to redirect URIs on REDIRECT_URI_ALLOWLIST (or loopback), whatever
-// the client registered.
+// Who may approve a client depends on APP_MODE (see config.ts):
+// - selfhost: /authorize is protected by Cloudflare Access at the edge, and
+//   the Worker verifies the Access JWT again here, so only the owner can
+//   approve a client. Every grant belongs to the one user, "selfhost".
+// - saas: the browser must have a session (Google sign-in); without one the
+//   consent page sends it to sign in and back. The grant belongs to the
+//   account's id (users.id).
+// Either way, codes are only ever sent to redirect URIs on
+// REDIRECT_URI_ALLOWLIST (or loopback), whatever the client registered.
 
 import {
   AuthorizationError,
   getOAuthApi,
+  type AuthRequest,
   type OAuthProviderOptions,
 } from "@cloudflare/workers-oauth-provider";
-import { Hono } from "hono";
-import { verifyAccessJwt, type AccessIdentity } from "./access";
+import { Hono, type Context } from "hono";
+import { verifyAccessJwt } from "./access";
+import { appMode, type AppEnv } from "./config";
+import { escapeHtml, page, redirect } from "./html";
 import { SCOPES } from "./mcp";
+import {
+  misconfigured,
+  registerSaasRoutes,
+  requireSaas,
+  saasLanding,
+  signInPath,
+  statusLine,
+  type HonoEnv,
+} from "./saasAuth";
+import { isSameOriginRequest, readSession } from "./session";
+import { SELFHOST_USER } from "./userDb";
 
+/**
+ * What a grant carries to /mcp: the user's id and nothing else (no email).
+ * Grants issued before this shape may still carry other fields; /mcp reads
+ * only `userId`.
+ */
 export interface AuthProps {
   userId: string;
-  email: string | null;
 }
-
-type AppEnv = {
-  Bindings: Env & {
-    // Local development and tests only (.dev.vars / test bindings).
-    ACCESS_DEV_BYPASS?: string;
-  };
-};
 
 export function isAllowedRedirect(uri: string, allowlist: string): boolean {
   let url: URL;
@@ -52,36 +67,205 @@ export function isAllowedRedirect(uri: string, allowlist: string): boolean {
     );
 }
 
-async function identify(
-  req: Request,
-  env: AppEnv["Bindings"],
-): Promise<AccessIdentity | null> {
-  if (env.ACCESS_DEV_BYPASS === "1") return { sub: "dev", email: "dev@localhost" };
-  return verifyAccessJwt(req.headers.get("Cf-Access-Jwt-Assertion"), {
+/** Who is approving, as the consent page shows and the grant records. */
+interface Approver {
+  userId: string;
+  /** Shown on the consent page. */
+  label: string;
+  /** Extra HTML for the consent page (account status). */
+  note?: string;
+  /** A rotated session cookie to send back. */
+  setCookie?: string;
+}
+
+/** The owner behind Cloudflare Access, or null (selfhost). */
+async function selfhostApprover(req: Request, env: AppEnv): Promise<Approver | null> {
+  if (env.ACCESS_DEV_BYPASS === "1") return { userId: SELFHOST_USER, label: "dev@localhost" };
+  const identity = await verifyAccessJwt(req.headers.get("Cf-Access-Jwt-Assertion"), {
     teamDomain: env.ACCESS_TEAM_DOMAIN,
     aud: env.ACCESS_AUD,
   });
+  if (!identity) return null;
+  return { userId: SELFHOST_USER, label: identity.email ?? identity.sub };
 }
 
-const escapeHtml = (s: string) =>
-  s.replace(/[&<>"']/g, (c) =>
-    c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === '"' ? "&quot;" : "&#39;",
-  );
+type C = Context<HonoEnv>;
 
-function page(title: string, body: string, status = 200, headers?: Headers): Response {
-  const h = new Headers(headers);
-  h.set("content-type", "text/html; charset=utf-8");
-  h.set("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
-  h.set("x-frame-options", "DENY");
-  return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
-<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:2rem auto;padding:0 1rem;line-height:1.6;color:#1b1e1a;background:#fafaf6}
-@media(prefers-color-scheme:dark){body{color:#f2f1ea;background:#131511}}
-.box{border:1px solid #8884;border-radius:10px;padding:1rem;margin:1rem 0}.warn{color:#d9480f}
-button{font-size:1rem;padding:.6rem 1.2rem;border-radius:8px;border:1px solid #d9480f;margin-right:.5rem}
-.approve{background:#d9480f;color:#fff}.deny{background:transparent;color:inherit}</style></head><body>${body}</body></html>`,
-    { status, headers: h },
+const signInRequired = () => page("ごまめし", "<p>サインインが必要です。</p>", 401);
+const badRequest = (message: string) =>
+  page("ごまめし", `<p class="warn">${escapeHtml(message)}</p>`, 400);
+
+function authorizationFailure(e: unknown): Response {
+  if (!(e instanceof AuthorizationError)) throw e;
+  if (e.redirectTo) return Response.redirect(e.redirectTo, 302);
+  return badRequest(e.description ?? "不正なリクエストです");
+}
+
+const scopeLabel: Record<string, string> = {
+  read: "食事記録・食品・目標を読む",
+  write: "記録・食品・レシピ・目標を作成・修正・削除する",
+};
+
+async function consentPage(
+  c: C,
+  getOptions: () => OAuthProviderOptions<Env>,
+  authRequest: AuthRequest,
+  approver: Approver,
+): Promise<Response> {
+  const oauth = getOAuthApi(getOptions(), c.env);
+  const details = await oauth.describeConsent(authRequest);
+  const consent = await oauth.beginConsent(authRequest);
+  const scopes = (details.scope.length > 0 ? details.scope : [...SCOPES]).filter((s) =>
+    (SCOPES as readonly string[]).includes(s),
   );
+  const headers = new Headers(consent.headers);
+  if (approver.setCookie) headers.append("set-cookie", approver.setCookie);
+  return page(
+    "ごまめしへのアクセス許可",
+    `<h1>アクセスを許可しますか？</h1>
+<div class="box">
+<p><strong>${escapeHtml(details.clientName)}</strong>${details.clientDomain ? `（${escapeHtml(details.clientDomain)}）` : "（名前はクライアントの自己申告）"}</p>
+<p>戻り先: <strong>${escapeHtml(details.redirectHost)}</strong></p>
+${details.redirectIsLoopback ? '<p class="warn">戻り先はこの端末上のアプリです。心当たりがなければ拒否してください。</p>' : ""}
+<ul>${scopes.map((s) => `<li>${escapeHtml(scopeLabel[s] ?? s)}</li>`).join("")}</ul>
+<p>サインイン中: ${escapeHtml(approver.label)}</p>
+${approver.note ?? ""}
+</div>
+<form method="post" action="/authorize">
+<input type="hidden" name="handle" value="${escapeHtml(consent.handle)}">
+${scopes.map((s) => `<input type="hidden" name="scope" value="${escapeHtml(s)}">`).join("")}
+<button class="approve" name="decision" value="approve">許可する</button>
+<button class="deny" name="decision" value="deny">拒否する</button>
+</form>`,
+    200,
+    headers,
+  );
+}
+
+/** Parses the request and checks its redirect URI; a Response means stop. */
+async function parseRequest(
+  c: C,
+  getOptions: () => OAuthProviderOptions<Env>,
+): Promise<AuthRequest | Response> {
+  const oauth = getOAuthApi(getOptions(), c.env);
+  const authRequest = await oauth.parseAuthRequest(c.req.raw);
+  if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
+    return page(
+      "ごまめし",
+      `<p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p>`,
+      400,
+    );
+  }
+  return authRequest;
+}
+
+/**
+ * The non-API routes: the consent page, sign-in (saas) and the landing
+ * page. `options` is read lazily because the provider options and this
+ * app refer to each other.
+ */
+export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
+  const app = new Hono<HonoEnv>();
+
+  app.get("/", (c) => {
+    const mode = appMode(c.env);
+    if (mode === "saas") return saasLanding();
+    if (mode === null) return misconfigured();
+    return c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。");
+  });
+
+  registerSaasRoutes(app);
+
+  app.get("/authorize", async (c) => {
+    const mode = appMode(c.env);
+    if (mode === null) return misconfigured();
+
+    if (mode === "selfhost") {
+      const approver = await selfhostApprover(c.req.raw, c.env);
+      if (!approver) return signInRequired();
+      try {
+        const parsed = await parseRequest(c, getOptions);
+        if (parsed instanceof Response) return parsed;
+        return await consentPage(c, getOptions, parsed, approver);
+      } catch (e) {
+        return authorizationFailure(e);
+      }
+    }
+
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    try {
+      // Check the request before sending anyone through Google for it.
+      const parsed = await parseRequest(c, getOptions);
+      if (parsed instanceof Response) return parsed;
+      const current = await readSession(cfg.db, c.req.raw, { rotate: true });
+      if (!current) {
+        const url = new URL(c.req.url);
+        return redirect(signInPath(`${url.pathname}${url.search}`));
+      }
+      const { account } = current.session;
+      return await consentPage(c, getOptions, parsed, {
+        userId: account.id,
+        label: "Google アカウント",
+        note: `<p>${escapeHtml(statusLine(account))}</p>`,
+        setCookie: current.setCookie,
+      });
+    } catch (e) {
+      return authorizationFailure(e);
+    }
+  });
+
+  app.post("/authorize", async (c) => {
+    const mode = appMode(c.env);
+    if (mode === null) return misconfigured();
+
+    let approver: Approver | null;
+    if (mode === "selfhost") {
+      approver = await selfhostApprover(c.req.raw, c.env);
+    } else {
+      const cfg = requireSaas(c);
+      if (cfg instanceof Response) return cfg;
+      if (!isSameOriginRequest(c.req.raw, cfg.origin)) {
+        return page("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+      }
+      const current = await readSession(cfg.db, c.req.raw);
+      approver = current ? { userId: current.session.account.id, label: "" } : null;
+    }
+    if (!approver) return signInRequired();
+
+    const oauth = getOAuthApi(getOptions(), c.env);
+    const form = await c.req.raw.clone().formData();
+    const handle = String(form.get("handle") ?? "");
+    try {
+      if (form.get("decision") !== "approve") {
+        const denied = await oauth.denyConsent(c.req.raw, handle);
+        denied.headers.set("Location", denied.redirectTo);
+        return new Response(null, { status: 302, headers: denied.headers });
+      }
+      const scope = form
+        .getAll("scope")
+        .map(String)
+        .filter((s) => (SCOPES as readonly string[]).includes(s));
+      const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
+      if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
+        return badRequest("このリダイレクト先は許可されていません。");
+      }
+      const props: AuthProps = { userId: approver.userId };
+      const { redirectTo } = await oauth.completeAuthorization({
+        request: approved.request,
+        userId: approver.userId,
+        metadata: {},
+        scope: approved.request.scope.length > 0 ? approved.request.scope : scope,
+        props,
+      });
+      approved.headers.set("Location", redirectTo);
+      return new Response(null, { status: 302, headers: approved.headers });
+    } catch (e) {
+      return authorizationFailure(e);
+    }
+  });
+
+  return app;
 }
 
 export function createOAuthOptions(
@@ -102,105 +286,4 @@ export function createOAuthOptions(
     refreshTokenTTL: 60 * 60 * 24 * 90,
     clientIdMetadataDocumentEnabled: true,
   };
-}
-
-/**
- * The non-API routes: the consent page and a plain landing response.
- * `options` is read lazily because the provider options and this app
- * refer to each other.
- */
-export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
-  const app = new Hono<AppEnv>();
-
-  app.get("/", (c) =>
-    c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。"),
-  );
-
-  app.get("/authorize", async (c) => {
-    const identity = await identify(c.req.raw, c.env);
-    if (!identity) return page("ごまめし", "<p>サインインが必要です。</p>", 401);
-    const oauth = getOAuthApi(getOptions(), c.env);
-    try {
-      const authRequest = await oauth.parseAuthRequest(c.req.raw);
-      if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
-        return page(
-          "ごまめし",
-          `<p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p>`,
-          400,
-        );
-      }
-      const details = await oauth.describeConsent(authRequest);
-      const consent = await oauth.beginConsent(authRequest);
-      const scopes = (details.scope.length > 0 ? details.scope : [...SCOPES]).filter((s) =>
-        (SCOPES as readonly string[]).includes(s),
-      );
-      const scopeLabel: Record<string, string> = {
-        read: "食事記録・食品・目標を読む",
-        write: "記録・食品・レシピ・目標を作成・修正・削除する",
-      };
-      return page(
-        "ごまめしへのアクセス許可",
-        `<h1>アクセスを許可しますか？</h1>
-<div class="box">
-<p><strong>${escapeHtml(details.clientName)}</strong>${details.clientDomain ? `（${escapeHtml(details.clientDomain)}）` : "（名前はクライアントの自己申告）"}</p>
-<p>戻り先: <strong>${escapeHtml(details.redirectHost)}</strong></p>
-${details.redirectIsLoopback ? '<p class="warn">戻り先はこの端末上のアプリです。心当たりがなければ拒否してください。</p>' : ""}
-<ul>${scopes.map((s) => `<li>${escapeHtml(scopeLabel[s] ?? s)}</li>`).join("")}</ul>
-<p>サインイン中: ${escapeHtml(identity.email ?? identity.sub)}</p>
-</div>
-<form method="post" action="/authorize">
-<input type="hidden" name="handle" value="${escapeHtml(consent.handle)}">
-${scopes.map((s) => `<input type="hidden" name="scope" value="${escapeHtml(s)}">`).join("")}
-<button class="approve" name="decision" value="approve">許可する</button>
-<button class="deny" name="decision" value="deny">拒否する</button>
-</form>`,
-        200,
-        consent.headers,
-      );
-    } catch (e) {
-      if (!(e instanceof AuthorizationError)) throw e;
-      if (e.redirectTo) return Response.redirect(e.redirectTo, 302);
-      return page("ごまめし", `<p class="warn">${escapeHtml(e.description ?? "不正なリクエストです")}</p>`, 400);
-    }
-  });
-
-  app.post("/authorize", async (c) => {
-    const identity = await identify(c.req.raw, c.env);
-    if (!identity) return page("ごまめし", "<p>サインインが必要です。</p>", 401);
-    const oauth = getOAuthApi(getOptions(), c.env);
-    const form = await c.req.raw.clone().formData();
-    const handle = String(form.get("handle") ?? "");
-    try {
-      if (form.get("decision") !== "approve") {
-        const denied = await oauth.denyConsent(c.req.raw, handle);
-        denied.headers.set("Location", denied.redirectTo);
-        return new Response(null, { status: 302, headers: denied.headers });
-      }
-      const scope = form
-        .getAll("scope")
-        .map(String)
-        .filter((s) => (SCOPES as readonly string[]).includes(s));
-      const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
-      if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
-        return page("ごまめし", '<p class="warn">このリダイレクト先は許可されていません。</p>', 400);
-      }
-      const userId = identity.email ?? identity.sub;
-      const props: AuthProps = { userId, email: identity.email };
-      const { redirectTo } = await oauth.completeAuthorization({
-        request: approved.request,
-        userId,
-        metadata: {},
-        scope: approved.request.scope.length > 0 ? approved.request.scope : scope,
-        props,
-      });
-      approved.headers.set("Location", redirectTo);
-      return new Response(null, { status: 302, headers: approved.headers });
-    } catch (e) {
-      if (!(e instanceof AuthorizationError)) throw e;
-      if (e.redirectTo) return Response.redirect(e.redirectTo, 302);
-      return page("ごまめし", `<p class="warn">${escapeHtml(e.description ?? "不正なリクエストです")}</p>`, 400);
-    }
-  });
-
-  return app;
 }

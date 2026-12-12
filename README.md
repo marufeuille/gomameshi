@@ -33,10 +33,16 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 | `server/src/catalog.ts` | 共有の食品マスタ（日本食品標準成分表。全利用者が読み取り専用で使う） |
 | `server/src/userData.ts` | スナップショット形式と、単一ユーザー時代の D1 からの移行計画 |
 | `server/src/mcp.ts` | MCP ツール（監査ログ・書き込み制限・日付制限） |
+| `server/src/config.ts` | 動作モード `APP_MODE`（`selfhost` / `saas`）と、saas に要る設定の確認 |
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
-| `server/src/access.ts` | Cloudflare Access の JWT 検証（同意画面の本人確認） |
+| `server/src/access.ts` | Cloudflare Access の JWT 検証（selfhost の同意画面の本人確認） |
+| `server/src/saasAuth.ts` | Google でサインイン・ログアウト（saas） |
+| `server/src/google.ts` | Google の OpenID Connect（PKCE・ID トークンの検証） |
+| `server/src/accounts.ts` | アカウント登録・トライアル・締め出し（管理用 D1、saas） |
+| `server/src/session.ts` | ブラウザのセッション・CSRF・戻り先の検証（saas） |
 | `server/src/actions.ts` | 記録・集計・マスタのロジック（UserDb の SQLite + Drizzle） |
 | `drizzle/` | 単一ユーザー時代の D1 のマイグレーション（移行元。もう増やさない） |
+| `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション） |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
 | `test/` | Vitest（Workers ランタイム上で Durable Object・OAuth・MCP を通しで動かす） |
 

@@ -370,6 +370,9 @@ describe("one-time import from the single-user D1", () => {
     const planned = planLegacyImport(dump).snapshot;
     expect(diffFingerprints(fingerprint(planned.tables), fingerprint(snapshot.tables))).toEqual([]);
     expect(snapshot.sequences.foods).toBe(2628);
+    // Audit rows of the single-user era named the owner by email; they now say "selfhost".
+    expect(snapshot.tables.audit_logs.length).toBeGreaterThan(0);
+    expect(snapshot.tables.audit_logs.every((r) => r.user_id === "selfhost")).toBe(true);
 
     // The data is live through the tools, with the catalog merged in.
     const frequent = await toolIn<{ foods: Array<{ id: number; useCount: number }> }>(
