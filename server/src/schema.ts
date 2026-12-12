@@ -64,6 +64,8 @@ export const foods = sqliteTable("foods", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+  // Soft delete （論理削除）: set when removed; readers skip these rows.
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });
 
 export const mealLogs = sqliteTable("meal_logs", {
@@ -112,6 +114,8 @@ export const mealLogs = sqliteTable("meal_logs", {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+  // Soft delete （論理削除）: set when removed; readers skip these rows.
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });
 
 export const settings = sqliteTable("settings", {
@@ -186,6 +190,8 @@ export const recipes = sqliteTable("recipes", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+  // Soft delete （論理削除）: set when removed; readers skip these rows.
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });
 
 // recipe_imports: one in-flight (or finished) recipe estimation started
@@ -355,6 +361,8 @@ export const consumptionGroups = sqliteTable("consumption_groups", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+  // Soft delete （論理削除）: set when removed; readers skip these rows.
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });
 
 // ai_metrics: durable counters for the AI-call layer, keyed by a dotted
@@ -371,4 +379,19 @@ export const aiMetrics = sqliteTable("ai_metrics", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+// audit_logs: one row per MCP write — who (OAuth user and client), which
+// tool, the target row, the input as given and the result.
+export const auditLogs = sqliteTable("audit_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  at: integer("at", { mode: "timestamp_ms" }).notNull(),
+  userId: text("user_id").notNull(),
+  clientId: text("client_id").notNull(),
+  tool: text("tool").notNull(),
+  targetType: text("target_type"),
+  targetId: integer("target_id"),
+  inputJson: text("input_json").notNull(),
+  resultJson: text("result_json"),
+  ok: integer("ok").notNull(),
 });

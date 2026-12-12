@@ -3,15 +3,12 @@
   "name": "gomameshi",
   "main": "server/src/worker.ts",
   "compatibility_date": "2026-12-12",
+  // global_fetch_strictly_public: the OAuth server fetches client-supplied
+  // Client ID Metadata Documents, which must never reach private addresses.
+  "compatibility_flags": ["global_fetch_strictly_public"],
   "observability": {
     "enabled": true,
     "traces": { "enabled": true }
-  },
-  "assets": {
-    "directory": "client/dist",
-    "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
   },
   "d1_databases": [
     {
@@ -21,10 +18,34 @@
       "migrations_dir": "drizzle"
     }
   ],
+  "kv_namespaces": [
+    // OAuth の クライアント・グラント・トークン（workers-oauth-provider）
+    { "binding": "OAUTH_KV", "id": "2757fa2620154114aacf53ce5efa581f" }
+  ],
+  "ratelimits": [
+    {
+      // OAuth グラント（ユーザー×クライアント）ごと、/mcp の全リクエスト
+      "name": "MCP_LIMITER",
+      "namespace_id": "4801",
+      "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      // OAuth グラントごと、書き込みツールだけ
+      "name": "MCP_WRITE_LIMITER",
+      "namespace_id": "4802",
+      "simple": { "limit": 30, "period": 60 }
+    }
+  ],
   "vars": {
-    // Cloudflare Access のチーム名（https://<team>.cloudflareaccess.com の <team>）と
-    // アプリケーションの AUD タグ。どちらも空のあいだ /api は全リクエストを拒否する。
+    // MCP クライアントがつなぐ URL。トークンはこのリソース宛てにだけ発行する。
+    "MCP_RESOURCE_URL": "https://gomameshi.marufeuille.workers.dev/mcp",
+    // Cloudflare Access のチーム名（https://<team>.cloudflareaccess.com の <team>）と、
+    // /authorize を守る Access アプリケーションの AUD タグ。どちらかが空のあいだ、
+    // 同意画面は全員を拒否する（どのクライアントも認可できない）。
     "ACCESS_TEAM_DOMAIN": "",
-    "ACCESS_AUD": ""
+    "ACCESS_AUD": "",
+    // 認可コードを返してよいリダイレクト URI。カンマ区切りで、末尾の * は前方一致。
+    // ループバック（localhost / 127.0.0.1 の任意ポート）はローカルの MCP クライアント用に常に許可する。
+    "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*"
   }
 }

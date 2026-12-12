@@ -1,46 +1,48 @@
 # ごまめし
 
-PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記録する、個人用の食事ログアプリ。
-Cloudflare Workers + D1 で動き、画面からの手入力に加えて、AI からリモート MCP 経由で記録できるようにしていく（MCP は次の段階で追加）。
+PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記録する、個人用の食事ログ。
+画面は持たず、Claude・ChatGPT・Gemini などの AI からリモート MCP で読み書きする。
+データの出し方は日付範囲や件数で絞れるので、画面が欲しければ外側で自由に作れる。
 
 ## 名前について
 
 「ごま」は、このアプリを最初に作った AI エージェント（Muse）の名前。
 そのごまが日々付けてくれる食事の記録、という意味で「ごまめし」。
 
-## できること
+## できること（MCP ツール）
 
-- 食事ログ：朝食・昼食・夕食・間食ごとの記録、外食フラグ、メモ
-- 食品マスタ：日本食品標準成分表ベースのデータ＋市販品などを出典つきで登録
-- 配合食品：食品マスタの部品から計算して登録
-- レシピ：材料から栄養価を計算して登録
-- 日次サマリ：カロリーと PFC をその日の目標と対照して表示（目標は履歴つきで変更可）
-- 消費ペース：選んだ食品の消費量を買い出し用に集計
+| 種類 | ツール |
+|---|---|
+| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
+| 記録 | `log_meal`（食品×量／レシピ×人前／複合料理の構成要素）、`update_meal_log`、`delete_meal_log` |
+| マスタ | `create_food`、`update_food`、`delete_food`、`create_blend_food`、`create_recipe`、`update_recipe`、`delete_recipe` |
+| 目標など | `set_target`、`delete_target`、`save_consumption_group`、`delete_consumption_group` |
 
-写真の読み取りや栄養価の調べものはアプリではやらない。各 AI（Claude・ChatGPT・Gemini）が調べて、出典つきで登録する。
+- 栄養値は「食品マスタの値 × 量」からサーバーが計算する。AI は数値を作らない。
+- 写真の読み取りや栄養価の調べものは各 AI がやる。記録の決まりは MCP の instructions（[skills/meal-logging](skills/meal-logging/SKILL.md) と同じ内容）で全 AI に渡す。
+- 食事記録の作成・修正・削除は 6日前〜今日（日本時間）だけ。
+- 削除はすべて論理削除。書き込みはすべて監査ログに残る。
 
 ## 構成
 
 | パス | 中身 |
 |---|---|
-| `client/` | React の画面（Vite でビルドし、Workers の Static Assets で配信） |
-| `server/src/worker.ts` | Worker の入口（Hono）。`POST /api/actions` |
-| `server/src/actions.ts` | アクション定義（`{action, args}` で呼ぶ） |
-| `server/src/schema.ts` | DB スキーマ（Drizzle） |
-| `server/src/access.ts` | Cloudflare Access の JWT 検証 |
+| `server/src/worker.ts` | Worker の入口。OAuth 2.1 プロバイダの内側に `/mcp` |
+| `server/src/mcp.ts` | MCP ツール（監査ログ・書き込み制限・日付制限） |
+| `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
+| `server/src/access.ts` | Cloudflare Access の JWT 検証（同意画面の本人確認） |
+| `server/src/actions.ts` | 記録・集計・マスタのロジック（D1 + Drizzle） |
 | `drizzle/` | D1 マイグレーション |
-| `test/` | Vitest（Workers ランタイム上で D1 込みで動く） |
-
-`/api/*` は Cloudflare Access のトークンがないと 401 を返す。`ACCESS_TEAM_DOMAIN` と `ACCESS_AUD` が空のあいだは全部拒否する。
+| `test/` | Vitest（Workers ランタイム上で D1・OAuth・MCP を通しで動かす） |
 
 ## 開発
 
 ```sh
 bun install
-bun run check          # typecheck + test + build
+bun run check            # typecheck + test
 bun run db:migrate:local
-echo 'ACCESS_DEV_BYPASS=1' > .dev.vars   # ローカルだけ Access を飛ばす
-bun run dev            # http://localhost:8787
+printf 'ACCESS_DEV_BYPASS=1\nMCP_RESOURCE_URL=http://localhost:8787/mcp\n' > .dev.vars
+bun run dev              # http://localhost:8787/mcp
 ```
 
 ## デプロイ
@@ -50,4 +52,4 @@ bun run dev            # http://localhost:8787
 ## データについて
 
 - 個人の食事ログ・目標値などの実データは含まない（D1 にだけある）。
-- 食品マスタの初期データは公的な成分表に基づく。
+- 食品マスタの初期データは公的な成分表に基づく（`server/src/foodTableData.ts`）。

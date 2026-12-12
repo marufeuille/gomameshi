@@ -120,6 +120,13 @@
       "when": 1794737361620,
       "tag": "0017_add_consumption_groups",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797048000000,
+      "tag": "0018_soft_delete_and_audit_logs",
+      "breakpoints": true
     }
   ]
 }
