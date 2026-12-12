@@ -189,3 +189,35 @@ export async function verifyStripeSignature(
 export async function signStripePayload(secret: string, payload: string, t = Math.floor(Date.now() / 1000)): Promise<string> {
   return `t=${t},v1=${await hmacSha256Hex(secret, `${t}.${payload}`)}`;
 }
+
+// ---------------------------------------------------------- stopping
+
+/** Expires the customer's checkout pages that could still be paid. */
+export async function expireOpenCheckouts(stripe: StripeClient, customerId: string): Promise<void> {
+  const open = await stripe.request<{ data: Array<{ id: string }> }>("GET", "/checkout/sessions", {
+    customer: customerId,
+    status: "open",
+    limit: 100,
+  });
+  for (const s of open.data) {
+    await stripe.request("POST", `/checkout/sessions/${encodeURIComponent(s.id)}/expire`);
+  }
+}
+
+/**
+ * Ends everything that could charge this customer, at once: open checkout
+ * pages first (so none completes afterwards), then every subscription that
+ * has not ended. Safe to repeat.
+ */
+export async function stopBilling(stripe: StripeClient, customerId: string): Promise<void> {
+  await expireOpenCheckouts(stripe, customerId);
+  // Without `status`, Stripe lists every subscription that is not canceled.
+  const subs = await stripe.request<{ data: StripeSubscription[] }>("GET", "/subscriptions", {
+    customer: customerId,
+    limit: 100,
+  });
+  for (const sub of subs.data) {
+    if (sub.status === "canceled" || sub.status === "incomplete_expired") continue;
+    await stripe.request("DELETE", `/subscriptions/${encodeURIComponent(sub.id)}`);
+  }
+}

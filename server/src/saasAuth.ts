@@ -5,21 +5,21 @@
 // GET  /auth/google/callback   finish sign-in: register on first visit,
 //                              start a session, go back to return_to
 // POST /auth/logout            end the session
-// GET  /account                minimal account page (status, plan, sign out)
+//
+// The account page is in accountRoutes.ts.
 //
 // In selfhost mode these paths answer 404.
 
 import type { Context, Hono } from "hono";
 import { signInWithGoogle, type Account } from "./accounts";
-import { checkoutPlan, settleAccount } from "./billing";
-import { appMode, billingConfig, saasConfig, type AppEnv, type SaasConfig } from "./config";
+import { checkoutPlan } from "./billing";
+import { appMode, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
 import { escapeHtml, jstDate, jstDateTime, page, redirect } from "./html";
 import {
   checkCsrfToken,
   clearSessionCookie,
   createSession,
-  csrfToken,
   destroySession,
   isSameOriginRequest,
   readSession,
@@ -123,6 +123,9 @@ export function accountDetails(a: Account, now = Date.now(), monthlyYen: number 
   if (a.billingStatus === "comped" && a.cancelAtPeriodEnd && a.currentPeriodEnd != null && a.currentPeriodEnd > now) {
     lines.push("以前の有料プランは解約済みです（以降の請求はありません）。");
   }
+  if (a.billingStatus === "trialing" && a.trialEndsAt != null && now < a.trialEndsAt && a.graceEndsAt != null) {
+    lines.push(`ご契約がないまま無料トライアルが終わった場合、これまでの記録は ${jstDate(a.graceEndsAt)} に削除予定です。`);
+  }
   if (isReSignupWithoutTrial(a, now)) {
     lines.push("ご利用いただくには有料プランのご契約が必要です（無料トライアルは初回のみ）。");
   } else if ((a.billingStatus === "expired" || a.billingStatus === "canceled") && a.graceEndsAt != null) {
@@ -168,18 +171,12 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
   return parts.join("\n");
 }
 
-function logoutForm(token: string): string {
-  return `<form method="post" action="/auth/logout"><input type="hidden" name="csrf" value="${escapeHtml(token)}"><button class="deny">ログアウト</button></form>`;
-}
-
 export function registerSaasRoutes(app: Hono<HonoEnv>): void {
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     if (appMode(c.env) !== "saas") return c.notFound();
     await next();
   };
   app.use("/auth/*", saasOnly);
-  app.use("/account", saasOnly);
-  app.use("/account/*", saasOnly);
 
   app.get("/auth/google", async (c) => {
     const cfg = requireSaas(c);
@@ -278,34 +275,6 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
       await destroySession(cfg.db, c.req.raw);
     }
     return redirect("/", { "set-cookie": clearSessionCookie() }, 303);
-  });
-
-  // The account page proper (export, delete, connected AI) comes later;
-  // for now it shows the status, the plan, and lets the user sign out.
-  app.get("/account", async (c) => {
-    const cfg = requireSaas(c);
-    if (cfg instanceof Response) return cfg;
-    const current = await readSession(cfg.db, c.req.raw, { rotate: true });
-    if (!current) return redirect(signInPath("/account"));
-    const now = Date.now();
-    const account = await settleAccount(cfg.db, current.session.account, now);
-    const csrf = await csrfToken(cfg.sessionSecret, current.session);
-    const billing = billingConfig(c.env);
-    const notice =
-      c.req.query("checkout") === "done"
-        ? account.billingStatus === "active"
-          ? '<p class="box">ご契約ありがとうございます。</p>'
-          : '<p class="box">お申し込みを受け付けました。反映まで数秒かかる場合があります。しばらくしてからページを再読み込みしてください。</p>'
-        : "";
-    return page(
-      "アカウント | ごまめし",
-      `<h1>アカウント</h1>
-${notice}<div class="box"><p><strong>${escapeHtml(statusLine(account, now))}</strong></p>${accountDetails(account, now, billing.ok ? billing.config.monthlyYen : null)}</div>
-${billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : ""}
-${logoutForm(csrf)}`,
-      200,
-      current.setCookie ? { "set-cookie": current.setCookie } : undefined,
-    );
   });
 }
 

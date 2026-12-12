@@ -1,0 +1,53 @@
+// One-time invitation codes (saas mode): redeeming one makes the account
+// free of charge (`comped`). Codes are issued by the operator with
+// scripts/issue-invite-code.ts; the control D1 keeps only their SHA-256.
+// A code is 80 random bits, so it cannot be guessed and needs no pepper.
+
+import { DAY_MS, getAccount } from "./accounts";
+import { compAccount, mcpAccess } from "./billing";
+import { expireOpenCheckouts, type StripeClient } from "./stripe";
+import { sha256Hex } from "./tokens";
+
+/** Codes are typed by hand: case, spaces and hyphens do not matter. */
+export const normalizeInviteCode = (code: string): string => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+export const inviteCodeHash = (code: string): Promise<string> => sha256Hex(normalizeInviteCode(code));
+
+export type RedeemResult =
+  | { kind: "redeemed" }
+  /** Unknown, or already used. */
+  | { kind: "invalid" }
+  /** Already free by invitation: the code is left unused. */
+  | { kind: "already_comped" };
+
+export async function redeemInviteCode(
+  db: D1Database,
+  stripe: StripeClient | null,
+  accountId: string,
+  code: string,
+  now = Date.now(),
+): Promise<RedeemResult> {
+  const account = await getAccount(db, accountId);
+  if (!account) return { kind: "invalid" };
+  if (account.billingStatus === "comped" && mcpAccess(account, now).allowed) return { kind: "already_comped" };
+
+  const hash = await inviteCodeHash(code);
+  // Claiming the code first means two requests can never both use it.
+  const claimed = await db
+    .prepare("UPDATE invite_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL RETURNING comp_days")
+    .bind(now, accountId, hash)
+    .first<{ comp_days: number | null }>();
+  if (!claimed) return { kind: "invalid" };
+  try {
+    // A checkout left open in another tab must not start charging afterwards.
+    if (account.stripeCustomerId && stripe) await expireOpenCheckouts(stripe, account.stripeCustomerId);
+    await compAccount(db, stripe, accountId, claimed.comp_days == null ? null : now + claimed.comp_days * DAY_MS, now);
+  } catch (e) {
+    await db
+      .prepare("UPDATE invite_codes SET used_at = NULL, used_by = NULL WHERE code_hash = ? AND used_by = ?")
+      .bind(hash, accountId)
+      .run();
+    throw e;
+  }
+  return { kind: "redeemed" };
+}

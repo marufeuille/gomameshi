@@ -43,8 +43,8 @@ function requireBilling(c: C): BillingConfig | Response {
   return b.config;
 }
 
-/** The session behind a billing form POST, or the Response refusing it. */
-async function formSession(
+/** The session behind a form POST, or the Response refusing it. */
+export async function formSession(
   c: C,
   db: D1Database,
   origin: string,

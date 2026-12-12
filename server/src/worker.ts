@@ -5,12 +5,14 @@
 //                           served inside the caller's UserDb object
 // /authorize                consent page (selfhost: Cloudflare Access;
 //                           saas: Google sign-in session)
-// /auth/*, /account         Google sign-in and sessions (saas only)
+// /auth/*                   Google sign-in and sessions (saas only)
+// /account, /account/*      account page: connect, export, delete (saas only)
 // /billing/*, /webhooks/stripe  Stripe checkout, portal and Webhook (saas only)
 // /token, /register,
 // /.well-known/*            OAuth endpoints served by workers-oauth-provider
 
 import OAuthProvider, {
+  getOAuthApi,
   type OAuthProviderOptions,
   type OAuthResourceContext,
 } from "@cloudflare/workers-oauth-provider";
@@ -20,6 +22,8 @@ import { backupUserDb } from "./backup";
 import { deniedMessage, mcpAccess, settleAccount, settleLapsedAccounts } from "./billing";
 import { appMode, billingConfig, saasConfig, type AppEnv } from "./config";
 import { refuseToolCalls } from "./mcpGate";
+import { finishPendingPurges } from "./purge";
+import { stripeClient } from "./stripe";
 import { createAuthApp, createOAuthOptions, type AuthProps } from "./oauth";
 import { SELFHOST_USER } from "./userDb";
 
@@ -122,6 +126,14 @@ export default {
         // data deletion date is set even if the person never comes back.
         const settled = await settleLapsedAccounts(cfg.config.db);
         console.log(JSON.stringify({ msg: "billing settled", lapsed: settled }));
+        const billing = billingConfig(env as AppEnv);
+        const purged = await finishPendingPurges({
+          db: cfg.config.db,
+          users: env.USER_DB,
+          oauth: getOAuthApi(options, env),
+          stripe: billing.ok ? stripeClient(billing.config.stripeSecretKey) : null,
+        });
+        console.log(JSON.stringify({ msg: "pending purges", ...purged }));
       }
       return;
     }

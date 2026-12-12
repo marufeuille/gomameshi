@@ -42,6 +42,8 @@ export interface ImportSummary {
 export class UserDb extends DurableObject<Env> {
   private readonly db: DrizzleSqliteDODatabase<typeof schema>;
   private readonly mcp: ReturnType<typeof createUserMcpHandler>;
+  /** Set once the data is wiped, so a request already on its way cannot write again. */
+  private purged = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -58,6 +60,7 @@ export class UserDb extends DurableObject<Env> {
 
   /** Serves one /mcp request for this user. */
   async handleMcp(request: Request, authInfo: AuthInfo): Promise<Response> {
+    if (this.purged) return Response.json({ error: "invalid_token" }, { status: 401 });
     return this.mcp.fetch(request, { authInfo });
   }
 
@@ -94,6 +97,7 @@ export class UserDb extends DurableObject<Env> {
 
   /** Deletes everything this object stores. Do not call it again afterwards. */
   async purgeAll(): Promise<void> {
+    this.purged = true;
     await this.ctx.storage.deleteAll();
   }
 
