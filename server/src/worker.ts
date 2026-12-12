@@ -1,4 +1,5 @@
-// Worker entry: an OAuth 2.1 provider in front of the MCP endpoint.
+// Worker entry: an OAuth 2.1 provider in front of the MCP endpoint, plus
+// the daily backup on the Cron Trigger.
 //
 // /mcp                      MCP (streamable HTTP), bearer token required
 // /authorize                consent page (Cloudflare Access + Access JWT check)
@@ -10,6 +11,7 @@ import OAuthProvider, {
   type OAuthResourceContext,
 } from "@cloudflare/workers-oauth-provider";
 import { env as globalEnv } from "cloudflare:workers";
+import { backupDatabase } from "./backup";
 import { mcpHandler } from "./mcp";
 import { createAuthApp, createOAuthOptions, type AuthProps } from "./oauth";
 
@@ -37,5 +39,12 @@ const mcpApi = {
 let options: OAuthProviderOptions<Env>;
 const authApp = createAuthApp(() => options);
 options = createOAuthOptions(authApp, mcpApi, globalEnv.MCP_RESOURCE_URL);
+const provider = new OAuthProvider(options);
 
-export default new OAuthProvider(options);
+export default {
+  fetch: (request, env, ctx) => provider.fetch(request, env, ctx),
+  async scheduled(_controller, env) {
+    const result = await backupDatabase(env.DB, env.BACKUPS);
+    console.log(JSON.stringify({ msg: "backup done", ...result }));
+  },
+} satisfies ExportedHandler<Env>;

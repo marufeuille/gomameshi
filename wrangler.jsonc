@@ -18,6 +18,14 @@
       "migrations_dir": "drizzle"
     }
   ],
+  "r2_buckets": [
+    // 毎日の全テーブル JSON（ライフサイクルで90日後に消える）
+    { "binding": "BACKUPS", "bucket_name": "gomameshi-backups" }
+  ],
+  "triggers": {
+    // 毎日 03:00 JST にバックアップ
+    "crons": ["0 18 * * *"]
+  },
   "kv_namespaces": [
     // OAuth の クライアント・グラント・トークン（workers-oauth-provider）
     { "binding": "OAUTH_KV", "id": "2757fa2620154114aacf53ce5efa581f" }
@@ -39,9 +47,9 @@
   "vars": {
     // MCP クライアントがつなぐ URL。トークンはこのリソース宛てにだけ発行する。
     "MCP_RESOURCE_URL": "https://gomameshi.marufeuille.workers.dev/mcp",
-    // Cloudflare Access のチーム名（https://<team>.cloudflareaccess.com の <team>）と、
-    // /authorize を守る Access アプリケーションの AUD タグ。どちらかが空のあいだ、
-    // 同意画面は全員を拒否する（どのクライアントも認可できない）。
+    // Cloudflare Access のチーム名と、/authorize を守る Access アプリケーションの AUD タグ。
+    // デプロイ時に scripts/ensure-access.mjs が Access を設定し、--var で上書きする。
+    // どちらかが空のあいだ、同意画面は全員を拒否する（どのクライアントも認可できない）。
     "ACCESS_TEAM_DOMAIN": "",
     "ACCESS_AUD": "",
     // 認可コードを返してよいリダイレクト URI。カンマ区切りで、末尾の * は前方一致。

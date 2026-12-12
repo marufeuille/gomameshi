@@ -28,10 +28,17 @@ API トークンの権限:
 
 - D1 `gomameshi`
 - KV `gomameshi-oauth`（OAuth のクライアント・トークン）
+- R2 `gomameshi-backups`（毎日 03:00 JST に全テーブルの JSON。90日で消える）
 
 ### Cloudflare Access（同意画面の本人確認）
 
-`/authorize` だけを Access で守る。Access アプリケーションのチーム名と AUD を `wrangler.jsonc` の `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` に入れる。どちらかが空のあいだ、同意画面は全員を拒否する（どの AI も接続できない）。
+デプロイのたびに `scripts/ensure-access.mjs` が次を確かめ、無ければ作る。
+
+- ログイン方法（無ければ One-time PIN）
+- アカウントの Super Administrator だけを通す Access ポリシー
+- `<MCP のホスト>/authorize` だけを守る Access アプリケーション
+
+できた Access のチーム名と AUD は、`wrangler deploy --var` で Worker に渡す。Zero Trust の初期設定（チーム名の作成）だけはダッシュボードで1回必要で、それが無いあいだは同意画面が全員を拒否する（どの AI も接続できない）。
 
 `/mcp`・`/token`・`/register`・`/.well-known/*` は Access に入れない（入れると OAuth が通らない）。
 
