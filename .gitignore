@@ -11,3 +11,5 @@ server/dist/
 .space-build/
 .space-build-cvm/
 audits/
+.wrangler/
+.dev.vars
