@@ -100,6 +100,11 @@ export interface StripeSubscription {
   cancel_at_period_end: boolean;
   cancel_at: number | null;
   ended_at: number | null;
+  /**
+   * Set while payment collection is paused. The status stays "active",
+   * but nothing is being paid.
+   */
+  pause_collection?: { behavior: string; resumes_at: number | null } | null;
   /** Before API version 2025-03-31 the period lived on the subscription. */
   current_period_end?: number;
   items?: { data: Array<{ current_period_end?: number }> };

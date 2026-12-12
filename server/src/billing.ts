@@ -309,7 +309,9 @@ export async function applySubscription(
       }
     }
 
-    const status = billingStatusOf(sub.status);
+    // A subscription whose payments are paused is still "active" at
+    // Stripe, but no one is paying: access stops as when it is paused.
+    const status = billingStatusOf(sub.pause_collection ? "paused" : sub.status);
     const end = periodEnd(sub);
     let grace: number | null = null;
     if (status === "canceled") {

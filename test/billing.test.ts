@@ -549,6 +549,24 @@ describe("the whole life of a subscription", () => {
     await expectAllowed(token);
   });
 
+  it("stops /mcp while payments are paused, and opens it again when they resume", async () => {
+    const a = await newAccount();
+    const token = await mcpToken(a);
+    await checkout(await signedIn(a));
+    const sub = await completeCheckout(a, "active");
+
+    sub.pause_collection = { behavior: "void", resumes_at: null };
+    await sendEvent("customer.subscription.updated", { ...sub });
+    expect((await row(a.id))!.billing_status).toBe("canceled");
+    await expectRefused(token);
+
+    sub.pause_collection = null;
+    await sendEvent("customer.subscription.updated", { ...sub });
+    expect((await row(a.id))!.billing_status).toBe("active");
+    expect((await row(a.id))!.grace_ends_at).toBeNull();
+    await expectAllowed(token);
+  });
+
   it("keeps /mcp open while Stripe retries a failed payment", async () => {
     const a = await newAccount();
     const token = await mcpToken(a);
