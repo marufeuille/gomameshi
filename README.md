@@ -59,6 +59,29 @@ printf 'ACCESS_DEV_BYPASS=1\nMCP_RESOURCE_URL=http://localhost:8787/mcp\n' > .de
 bun run dev              # http://localhost:8787/mcp
 ```
 
+### saas モードを手元で試す
+
+Google でのサインインと Stripe（テストモード）の課金を、手元の `wrangler dev` で通しで動かす。設定は `wrangler.saas-dev.jsonc`（管理用 D1 などは手元の `.wrangler/` にだけ作られる）。
+
+1. Google Cloud で OAuth クライアント（ウェブアプリケーション）を作り、承認済みのリダイレクト URI に `http://localhost:8787/auth/google/callback` を入れる。
+2. Stripe CLI で Webhook を手元に転送する（表示される `whsec_...` を控える）。
+   ```sh
+   stripe login
+   stripe listen --forward-to localhost:8787/webhooks/stripe
+   ```
+3. `.dev.vars` を saas 用の内容にする（selfhost 用の `ACCESS_DEV_BYPASS` は saas では効かない）。
+   ```sh
+   GOOGLE_CLIENT_ID=...
+   GOOGLE_CLIENT_SECRET=...
+   SESSION_SECRET=...            # openssl rand -hex 32
+   TRIAL_HASH_PEPPER=...         # openssl rand -hex 32
+   STRIPE_SECRET_KEY=sk_test_...
+   STRIPE_WEBHOOK_SECRET=whsec_...   # 2. で表示されたもの
+   STRIPE_PRICE_ID=price_...
+   PLAN_MONTHLY_YEN=290
+   ```
+4. `bun run dev:saas` で起動し、`http://localhost:8787/` から「Google で始める」。テスト用カード `4242 4242 4242 4242` で申し込める。
+
 ## デプロイ
 
 `main` に入ると GitHub Actions が `wrangler deploy` する（UserDb のスキーマは起動時に自動で当たる）。手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
