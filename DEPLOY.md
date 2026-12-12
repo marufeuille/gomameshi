@@ -3,7 +3,26 @@
 ## 流れ
 
 1. PR を出すと CI（typecheck・テスト）が走る
-2. `main` にマージすると、CI のあと `deploy` ジョブが `wrangler deploy` を実行する
+2. `main` にマージすると、CI のあと `deploy-dev` ジョブが **dev**（Worker `gomameshi-dev`）にデプロイする
+3. **本番**（Worker `gomameshi`）へは手動でだけ出す: GitHub の Actions → CI →「Run workflow」で `target` に `production` を選ぶ
+
+## 環境
+
+| 環境 | Worker | 設定 | URL | デプロイ |
+|---|---|---|---|---|
+| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル | `https://gomameshi.marufeuille.workers.dev` | 手動（`target: production`） |
+| dev | `gomameshi-dev` | `wrangler.jsonc` の `env.dev`（`APP_MODE=saas`） | `https://gomameshi-dev.marufeuille.workers.dev` | `main` へのマージで自動 |
+
+dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ごとに別なので、dev から本番のデータには触れない。dev のデータは使い捨てでよい。
+
+### dev のシークレット
+
+`wrangler secret put <名前> --env dev` で入れる（中身は下の「saas モードで動かす」と同じ）。Google の OAuth クライアントは dev 用に作り、承認済みのリダイレクト URI を `https://gomameshi-dev.marufeuille.workers.dev/auth/google/callback` にする。
+
+- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`
+- `SESSION_SECRET` / `TRIAL_HASH_PEPPER`（本番とは別の値）
+
+dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブがデプロイの前に当てる。
 
 データは利用者ごとの Durable Object（`UserDb`、SQLite）にある。スキーマのマイグレーションは Worker に同梱され、各 UserDb が起動時に未適用分だけ当てるので、デプロイ時の手順は無い。
 
