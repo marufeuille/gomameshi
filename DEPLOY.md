@@ -317,6 +317,26 @@ bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 
 通知先は外部サービスなので、`second_live_subscription` にはアカウント ID（`/account` の「お問い合わせ用 ID」と同じ値）が入る。手で解約する先を特定するのに要るため。送り先は自分だけが読めるチャンネルにすること。
 
+### 決済に失敗したあとの扱い（`past_due`）
+
+更新の決済が失敗すると Stripe はサブスクリプションを `past_due` にし、再試行する。ごまめしは **`past_due` の間も `/mcp` を使えるままにしている**。Stripe 自身もこの運用を勧めている（"revoke access for `unpaid` or `canceled` subscriptions and allow a grace period for `past_due` subscriptions"）。カードの期限切れのような直る理由で、記録の途中に締め出されないため。規約 第4条第5項に記載済み。
+
+再試行が尽きたあとの扱いは **Stripe ダッシュボードの設定** で決まる。4つの選択肢に対してコードがどう動くか。
+
+| Stripe の設定 | サブスクの状態 | ごまめしの扱い |
+| --- | --- | --- |
+| Cancel the subscription | `canceled` | 利用停止（`billingStatusOf` → `canceled`） |
+| Mark the subscription as unpaid | `unpaid` | 利用停止（同上） |
+| Pause the subscription | `paused` | 利用停止（同上） |
+| **Leave the subscription past-due** | `past_due` のまま | **利用できたまま。止まらない** |
+
+**「Leave the subscription past-due」を選んではいけない。** この設定だけは、`past_due` が永久に続くためごまめし側でも止まらず、未払いのまま使い続けられる。規約第4条第5項の「サブスクリプションが終了した時点をもって利用停止」という前提も成り立たなくなる。**「Cancel the subscription」にすること。**
+
+あわせて確認する設定が2つ。
+
+- **再試行の期間**: 1週間・2週間・3週間・1か月・2か月から選ぶ（既定の推奨は2週間で8回）。長くするほど未払いで使える期間が伸びる
+- **Subscription status resolution**: `All invoices` を勧める。既定の `Most recent invoice` だと、古い請求を未払いのまま新しい請求を払えば `active` に戻る
+
 ### 書き出し（`exportAll`）の上限
 
 `exportAll()` は1人分の全テーブルを1つの値にして返す。頭打ちになるのは **Worker のメモリ（128 MiB）ではなく、Durable Object の RPC が1つの戻り値に課す 32 MiB の上限**。メモリに余裕があってもここで先に止まる。
