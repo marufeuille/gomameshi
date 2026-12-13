@@ -33,6 +33,7 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 - `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID` / `PLAN_MONTHLY_YEN`（`290`）
 - `ADMIN_API_TOKEN`（任意。32文字以上のランダム値。`/admin/*` と `scripts/admin.ts` を使う場合）
 - `SUPPORT_EMAIL`（任意。`/terms`・`/privacy`・`/tokushoho`・`/account` の連絡先表示用）
+- `ALERT_WEBHOOK_URL`（任意。日次 Cron の失敗などを知らせる先。未設定なら通知しない）
 
 管理用 D1 のマイグレーションは、`deploy-dev`／`deploy` の各ジョブが Worker のデプロイ前に当てる（dev は `--env dev`、本番はトップレベル）。
 
@@ -123,6 +124,7 @@ Google でサインインした誰でも使えるようにする。メールア�
    | `SESSION_SECRET` | 32文字以上のランダム値（`openssl rand -hex 32`）。サインイン途中の状態 Cookie の暗号化とフォームの CSRF トークンに使う |
    | `TRIAL_HASH_PEPPER` | 32文字以上のランダム値。Google の `sub` のハッシュ鍵。**後から変えない**（変えると全アカウント・トライアル履歴・締め出しが引けなくなる） |
    | `ADMIN_API_TOKEN` | 任意。32文字以上のランダム値（`openssl rand -hex 32`）。`/admin/*` と `scripts/admin.ts` で使う（未設定時は `/admin/*` が 503） |
+   | `ALERT_WEBHOOK_URL` | 任意。運用者向け通知の送り先（下の「気づく仕組み」） |
 
    上の必須4つ（`GOOGLE_CLIENT_ID`〜`TRIAL_HASH_PEPPER`）のどれかが欠けているあいだ、サインイン・同意画面・`/mcp` は 503 を返す。`ACCESS_DEV_BYPASS` は saas モードでは効かない。
 4. `/authorize` に Cloudflare Access を被せない（`scripts/ensure-access.mjs` は `APP_MODE=saas` なら何もしない）。
@@ -290,6 +292,30 @@ bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 `/register` がゆるいのは、AI クライアントのサーバーが叩くので複数の利用者が同じ IP を共有しうるため。本物のトラフィックが当たらない水準にしてある。
 
 **これで止まらないもの**: Cloudflare の数え方は**ロケーション単位**で全体ではないので、実際の上限は「限度 × 攻撃者が到達するロケーション数」になる。また `period` は 10 秒か 60 秒しか選べないので、1 分より長い窓は表現できない。したがって**時間をかけて多数の IP から無料トライアルを取り続ける行為は止まらない**。トライアルの判定は `HMAC(Google sub)` だけなので、そこを塞ぐにはレート制限ではなく Turnstile か別のフィンガープリントが要る。
+
+### 気づく仕組み（運用者向け通知）
+
+誰も見ていないところで動くのは日次 Cron（03:00 JST）と Stripe の Webhook の2つ。どちらも失敗が黙って過ぎる。とくに削除が走らないと、**規約に書いた削除予定日を過ぎても利用者のデータが残る**（バグではなく、利用者に伝えた内容との齟齬になる）。
+
+`ALERT_WEBHOOK_URL` を入れると、次のときに POST する。未設定なら何も送らない（入れていないデプロイの挙動は従来どおり）。
+
+| 通知 | いつ |
+| --- | --- |
+| `cron_failed` | 日次 Cron が例外で終わったとき。`APP_MODE` が不正、saas の設定不足、バックアップ失敗を含む |
+| `purge_failed` | 猶予期間切れの削除に失敗した件数が 1 以上 |
+| `purge_backlog` | 1 回の上限（`DEFAULT_PURGE_BATCH_LIMIT` = 50）いっぱいまで削除した＝滞留の疑い |
+| `second_live_subscription` | 同じアカウントに有効なサブスクリプションが2つ。Stripe で手動解約が要る（GOMA-215 の方針） |
+
+本文は JSON で、`content`（Discord が読む）と `text`（Slack が読む）に同じ一文が入る。`event` と `detail` も入っているので、他の受け口でも扱える。**Discord か Slack の Incoming Webhook の URL をそのまま入れれば動く。**
+
+性質として決めてあること。
+
+- **呼び出し元を巻き込まない**: 通知が失敗しても例外にしない。壊れた Webhook のせいで Stripe の Webhook が失敗扱いになると、Stripe が再送を始めて事態が悪くなる。タイムアウトは3秒
+- **URL はログに出さない**。シークレットなので、失敗時もステータスだけ残す
+- Cron は通知を送ったあと、**例外は再送出する**。Cloudflare 側でも失敗として記録されるようにするため
+- `purge_failed` が出たときは `cron_failed` を重ねて送らない（同じ事象に2通来ないように）
+
+通知先は外部サービスなので、`second_live_subscription` にはアカウント ID（`/account` の「お問い合わせ用 ID」と同じ値）が入る。手で解約する先を特定するのに要るため。送り先は自分だけが読めるチャンネルにすること。
 
 ### 監視用ログメッセージ（Observability）
 
