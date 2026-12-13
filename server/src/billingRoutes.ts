@@ -98,7 +98,8 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
         origin: cfg.origin,
         trialEnd: plan.trialEnd,
       });
-      return redirect(url, undefined, 303);
+      // Paid already, not recorded yet: the account page says to wait.
+      return redirect(url ?? "/account?checkout=done", undefined, 303);
     } catch (e) {
       if (!(e instanceof StripeError)) throw e;
       console.error(JSON.stringify({ msg: "checkout failed", status: e.status, code: e.code, error: e.message }));

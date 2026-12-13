@@ -205,6 +205,27 @@ export async function expireOpenCheckouts(stripe: StripeClient, customerId: stri
 }
 
 /**
+ * Expires the customer's open checkout pages except the `keep` newest
+ * ones (Stripe lists newest first), so that requests running at the same
+ * time agree on which page survives. A page that stopped being open in
+ * the meantime (400) is left as it is.
+ */
+export async function retireCheckouts(stripe: StripeClient, customerId: string, keep: number): Promise<void> {
+  const open = await stripe.request<{ data: Array<{ id: string }> }>("GET", "/checkout/sessions", {
+    customer: customerId,
+    status: "open",
+    limit: 100,
+  });
+  for (const s of open.data.slice(keep)) {
+    try {
+      await stripe.request("POST", `/checkout/sessions/${encodeURIComponent(s.id)}/expire`);
+    } catch (e) {
+      if (!(e instanceof StripeError && e.status === 400)) throw e;
+    }
+  }
+}
+
+/**
  * Ends everything that could charge this customer, at once: open checkout
  * pages first (so none completes afterwards), then every subscription that
  * has not ended. Safe to repeat.
