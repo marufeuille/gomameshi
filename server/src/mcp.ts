@@ -100,6 +100,25 @@ function sanitize(value: unknown): unknown {
 
 export type UserDatabase = DrizzleSqliteDODatabase<typeof schema>;
 
+interface Pfc {
+  kcal: number | null;
+  proteinG: number | null;
+  fatG: number | null;
+  carbsG: number | null;
+}
+
+interface LoggedEntry {
+  kcal: number;
+  proteinG: number;
+  fatG: number;
+  carbsG: number;
+}
+
+function round(n: number, digits: number): number {
+  const k = 10 ** digits;
+  return Math.round(n * k) / k;
+}
+
 export function buildServer(grant: Grant, db: UserDatabase): McpServer {
   const ctx = createCtx(db as DrizzleSqliteDODatabase<Record<string, unknown>>);
 
@@ -186,6 +205,72 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     return row;
   }
 
+  /** The target that applies to a date: the newest history entry on or
+   * before it, else the current settings when there is no history yet. */
+  async function loadTargetResolver(): Promise<(date: string) => Pfc | null> {
+    const [{ entries }, current] = await Promise.all([
+      call("listTargetHistory", {}),
+      call("getSettings", {}),
+    ]);
+    // entries are oldest first.
+    const newestFirst = [...entries].reverse();
+    return (date: string) => {
+      const h = newestFirst.find((e) => e.effectiveDate <= date);
+      if (h) return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
+      return entries.length === 0 && current.targetKcal != null
+        ? {
+            kcal: current.targetKcal,
+            proteinG: current.targetProteinG,
+            fatG: current.targetFatG,
+            carbsG: current.targetCarbsG,
+          }
+        : null;
+    };
+  }
+
+  /**
+   * What a meal report needs, computed here so no AI does the arithmetic
+   * （GitHub #21): this meal's total, the day's total, the day's target and
+   * what is left of it (negative when over). Target fields are null when
+   * unset.
+   */
+  async function mealReport(date: string, entries: LoggedEntry[]) {
+    const [{ summaries }, targetFor] = await Promise.all([
+      call("getDailySummaries", { startDate: date, endDate: date }),
+      loadTargetResolver(),
+    ]);
+    const day = summaries[0]!;
+    const target = targetFor(date);
+    const sum = (k: keyof Pfc) => entries.reduce((n, e) => n + (e[k] ?? 0), 0);
+    const left = (t: number | null | undefined, eaten: number, digits: number) =>
+      t == null ? null : round(t - eaten, digits);
+    return {
+      meal: {
+        kcal: Math.round(sum("kcal")),
+        proteinG: round(sum("proteinG"), 1),
+        fatG: round(sum("fatG"), 1),
+        carbsG: round(sum("carbsG"), 1),
+      },
+      day: {
+        date,
+        kcal: day.kcal,
+        proteinG: day.proteinG,
+        fatG: day.fatG,
+        carbsG: day.carbsG,
+        saltG: day.saltG,
+        target,
+        remaining: target
+          ? {
+              kcal: left(target.kcal, day.kcal, 0),
+              proteinG: left(target.proteinG, day.proteinG, 1),
+              fatG: left(target.fatG, day.fatG, 1),
+              carbsG: left(target.carbsG, day.carbsG, 1),
+            }
+          : null,
+      },
+    };
+  }
+
   const server = new McpServer(
     { name: "gomameshi", version: "1.0.0" },
     { instructions: INSTRUCTIONS },
@@ -213,28 +298,10 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
         if (!(days >= 0 && days <= 92)) {
           throw new Error("期間指定が不正です（最大93日）");
         }
-        const [{ summaries }, { entries }, current] = await Promise.all([
+        const [{ summaries }, targetFor] = await Promise.all([
           call("getDailySummaries", args),
-          call("listTargetHistory", {}),
-          call("getSettings", {}),
+          loadTargetResolver(),
         ]);
-        // entries are oldest first; the target for a day is the newest
-        // entry whose effectiveDate is on or before it.
-        const newestFirst = [...entries].reverse();
-        const targetFor = (date: string) => {
-          const h = newestFirst.find((e) => e.effectiveDate <= date);
-          if (h) {
-            return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
-          }
-          return entries.length === 0 && current.targetKcal != null
-            ? {
-                kcal: current.targetKcal,
-                proteinG: current.targetProteinG,
-                fatG: current.targetFatG,
-                carbsG: current.targetCarbsG,
-              }
-            : null;
-        };
         return {
           summaries: summaries.map((s) => ({ ...s, target: targetFor(s.date) })),
         };
@@ -258,7 +325,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "食品マスタの検索",
       description:
-        "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前の部分一致で探す。よく使う順。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。",
+        "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前で探す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）を吸収し、名前に近い順、同じ近さならよく使う順。記録する品目の対応づけには resolve_foods を使う。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。",
       inputSchema: z.object({
         query: z.string().max(100).optional(),
         source: z.enum(["table", "label", "manual", "ai", "blend"]).optional(),
@@ -268,6 +335,18 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
       annotations: readOnly,
     },
     (args) => read(() => call("listFoods", { ...args, limit: args.limit ?? 20 })),
+  );
+
+  server.registerTool(
+    "resolve_foods",
+    {
+      title: "品名をまとめてマスタに対応づける",
+      description:
+        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。候補には記録に使う基準値と既定の単位が付く。",
+      inputSchema: Actions.resolveFoods.request,
+      annotations: readOnly,
+    },
+    (args) => read(() => call("resolveFoods", args)),
   );
 
   server.registerTool(
@@ -447,7 +526,12 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "食事を記録",
       description:
-        "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
+        [
+          "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
+          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。報告はこの値をそのまま使う。",
+          "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物などの複合料理は、成分表に料理単位の食品があれば food の1品で、無ければ dish で構成要素ごとのグラムと根拠を渡す（だし・水は excluded）。本人が残したと言った分は除く。",
+          "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値か公式ページの URL） | ほかの候補（本当にありえた別の食品だけ） |",
+        ].join("\n"),
       inputSchema: z.object({
         date: dateStr,
         slot,
@@ -461,7 +545,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
       return write("log_meal", args, "meal_log", async () => {
         assertRecentDate(args.date);
         const base = { date: args.date, slot: args.slot, eatingOut: args.eatingOut };
-        const entries: unknown[] = [];
+        const entries: LoggedEntry[] = [];
         const errors: Array<{ index: number; error: string }> = [];
         for (const [index, item] of args.items.entries()) {
           try {
@@ -497,7 +581,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
         if (entries.length === 0) {
           throw new Error(errors.map((e) => `#${e.index}: ${e.error}`).join(" / "));
         }
-        return { result: { entries, errors } };
+        return { result: { entries, errors, ...(await mealReport(args.date, entries)) } };
       });
     },
   );
@@ -545,7 +629,10 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "食品を登録",
       description:
-        "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI が調べた値。sourceName と sourceUrl 必須）／manual（手入力）。",
+        [
+          "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI が調べた値。sourceName と sourceUrl 必須）／manual（手入力）。",
+          "市販品は栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。ラベルが手に入らない（外食・廃棄済み）ときは、メーカー公式ページなどを自分で調べ、出典名と URL を付けて登録する（source は ai）。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。調べても分からなければ推測で埋めない。",
+        ].join("\n"),
       inputSchema: foodFields,
       annotations: additive,
     },

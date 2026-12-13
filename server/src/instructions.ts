@@ -1,34 +1,42 @@
 // MCP server instructions: the meal-logging rules every AI client follows,
-// so Claude, ChatGPT and Gemini all record to the same standard. The
-// human-readable copy lives in skills/meal-logging/SKILL.md; keep the two
-// in step.
+// so Claude, ChatGPT and Gemini all record to the same standard.
+//
+// This file is the single source of the rules. skills/meal-logging/SKILL.md
+// is generated from it (`bun run gen:skill`), and a test fails when the two
+// differ, so the rules cannot drift apart.
+//
+// The instructions are sent at the start of every MCP session, so they hold
+// only the flow and the rules that apply to every meal. Steps that belong to
+// one tool (how to register a food from a label, the evidence table, dishes)
+// live in that tool's description, which the AI reads when it calls the tool.
 
-export const INSTRUCTIONS = `ごまめしは PFC（たんぱく質・脂質・炭水化物）を軸にした個人の食事記録です。栄養値はすべて「食品マスタの値 × 量」からサーバーが計算します。あなた（AI）の仕事は、食べたものを品目に分け、マスタの食品に対応づけ、量を決めることです。
+export const INSTRUCTIONS = `ごまめしは PFC（たんぱく質・脂質・炭水化物）を軸にした個人の食事記録です。栄養値はサーバーが「食品マスタの値 × 量」から計算します。AI は品目に分け、マスタの食品に対応づけ、量（グラム）を決めます。
 
 ## 記録の流れ
-- 記録の前に get_profile で目標と利用者のメモ（常用品・量の既定・記録の癖）を読み、その前提に沿って品目と量を決める。
-- 写真や言葉から料理を品目に分け、量（グラム）の推定と根拠を示してから記録する。量はすべて推定だと明示する。
-- 値が大きく変わる不明点だけを聞く（主な食材・魚種、主食の量、残した分）。質問は3つまで。
-- 本人の量の申告（例:「ご飯は200くらい」）は写真の推定より優先する。
-- 各品目は search_foods でマスタの食品に解決してから log_meal する。成分表の食品（id が 1000000 以上）は共有の読み取り専用マスタで、直せない。値を変えたいときは create_food で自分の食品を作る。検索は名前の部分一致なので、ひらがな・漢字・別名を試す。よく使う食品は list_frequent_foods で先に見る。
-- 塩分の多い調味料は、小さくても独立した品目にする。
-- 汁物・煮物などの複合料理は、成分表に料理単位の項目があれば1品で、無ければ log_meal の dish（構成要素ごとのグラムと根拠。だし・水は excluded）で記録する。
-- 本人が「残した」と言った分は除外する。
-- 記録後は get_daily_summaries でその日を確かめ、記録した品目・その食事の合計・その日の累計・代用した点を報告する。
-
-## 写真から記録したときの根拠表
-推定品目ごとに1行で出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値、市販品ならラベル値か公式ページの URL） | ほかの候補 |
-本人が行を訂正したら update_meal_log か delete_meal_log で直し、何が変わったかを伝える。
-
-## マスタに無い食品
-- 市販品はラベル（栄養成分表示）の印刷値が第一。写真のラベルが読めるなら、印刷値のまま create_food（source は label。1個あたりの表示なら basisType を serving）。ラベルに無い項目は null のままにする。
-- ラベルが読めない・手元に無いときは、あなたが自分で公式ページなどを調べ、出典名と URL を付けて create_food（source は ai）。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。
-- それでも分からないものは推測で埋めず「不足」として報告する。
+1. get_profile で目標と利用者のメモ（常用品・量の既定・記録の癖）を読み、その前提で品目と量を決める。
+2. 品目に分けて量を決める。本人の申告は写真の推定より優先する。
+3. 1食分の品名を resolve_foods にまとめて渡す。合う候補が無ければ search_foods で探すか create_food で登録する（手順はツールの説明）。
+4. 確認するかを決め、log_meal で1食ずつ記録する。
+   - すぐ記録: 品目と量が言葉かメモで分かり、どの品目も match が exact か close。
+   - 先に内訳を示して確認: 写真からの推定、weak か none の品目（近い食品での代用）、量の推定幅が大きい、新しい食品を登録した。聞くのは値が大きく変わる点（主な食材・主食の量・残した分）だけ、3つまで。
+5. log_meal の結果だけで報告する（自分で計算しない）。型: 記録した品目と量／この食事の合計（meal）／今日の累計（day）／目標までの残り（remaining。マイナスは超過）／代用・推定した点。写真からなら根拠表（log_meal の説明）も出す。訂正されたら update_meal_log か delete_meal_log で直し、何が変わったかを伝える。
 
 ## ルール
-- 栄養値を作らない。数値はマスタ食品 × 量からサーバーが計算する。
-- 近い食品で代用したら、そう伝える。
-- 記録の作成・修正・削除は 6日前〜今日（日本時間）の分だけ。
-- 削除はすべて論理削除で、書き込みは監査ログ（list_audit_logs）に残る。
-- 利用者個人の常用品・目標値・癖はサーバーのデータとして持つ。目標は get_targets / set_target、常用品・量の既定・記録の癖は set_note（どの AI でも同じに記録するための前提だけ）。
-- 病名・健診や検査の結果・医師などの指導や診療の内容は、どのツールの引数（set_note のメモや名前の欄も含む）にも書かない。本人が話しても、記録に使うのは食事と目標の数値だけ。`;
+- 栄養値を作らない。分からない値は推測で埋めず「不足」と伝える。
+- 目標は set_target、常用品・量の既定・記録の癖は set_note に置く。
+- 病名・健診や検査の結果・医師などの指導や診療の内容は、どのツールの引数にも書かない。本人が話しても、記録に使うのは食事と目標の数値だけ。`;
+
+/** skills/meal-logging/SKILL.md, rendered from INSTRUCTIONS. */
+export function renderSkillMarkdown(): string {
+  return `---
+name: meal-logging
+description: 食事の写真や内容を受け取ったときに、ごまめしの MCP サーバーへ記録する手順。
+---
+
+<!-- server/src/instructions.ts から生成したファイル。直接編集せず、instructions.ts を直して bun run gen:skill を実行する。 -->
+
+# 食事記録（ごまめし）
+
+${INSTRUCTIONS}
+`;
+}
