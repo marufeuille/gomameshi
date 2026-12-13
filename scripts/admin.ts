@@ -15,6 +15,7 @@ Commands:
   invite list [--status all|active|used|revoked] [--limit <N>]
   invite revoke (--code <CODE> | --hash <HEX>) [--reason <text>]
   purge [--dry-run | --execute --yes] [--limit <N>]
+  alert-test
   audit [--limit <N>]
 
 Environment:
@@ -206,6 +207,11 @@ switch (cmd) {
       dryRun: !execute,
       ...(limit !== undefined ? { limit } : {}),
     });
+    break;
+  }
+  case "alert-test": {
+    if (positional.length !== 1 || extra !== undefined) fail("usage: bun scripts/admin.ts alert-test");
+    await request("POST", "/admin/alert/test", {});
     break;
   }
   case "audit": {

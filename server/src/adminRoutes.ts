@@ -13,6 +13,7 @@
 // POST /admin/invites               issue one-time invitation code
 // POST /admin/invites/revoke        revoke unused invitation code
 // POST /admin/cron/purge            preview (dryRun: true default) or execute maintenance
+// POST /admin/alert/test            post a test alert, to see the channel works
 // GET  /admin/audit-logs            list admin_audit_logs
 
 import { getOAuthApi, type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
@@ -32,6 +33,7 @@ import {
   type AdminImportSource,
   type InviteStatus,
 } from "./admin";
+import { sendAlert } from "./alert";
 import { adminApiToken, appMode, billingConfig, saasConfig, type AppEnv } from "./config";
 import { DEFAULT_PURGE_BATCH_LIMIT, previewDailyMaintenance, runDailyMaintenance, type PurgeDeps } from "./purge";
 import type { HonoEnv } from "./saasAuth";
@@ -398,6 +400,16 @@ export function registerAdminRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthP
       result.now,
     );
     return adminJson(result);
+  });
+
+  // Confirms the alert channel before a real failure needs it: the operator
+  // should see this where a Cron failure would land. Changes nothing, so it
+  // is safe to call as often as wanted.
+  app.post("/admin/alert/test", async (c) => {
+    if (!c.env.ALERT_WEBHOOK_URL?.trim()) return adminJson({ error: "alert_not_configured" }, 503);
+    // The URL is a secret, so the only thing to report is whether it took it.
+    if (!(await sendAlert("test", {}, c.env))) return adminJson({ error: "alert_failed" }, 502);
+    return adminJson({ delivered: true });
   });
 
   app.get("/admin/audit-logs", async (c) => {

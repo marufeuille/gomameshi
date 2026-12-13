@@ -257,11 +257,13 @@ bun scripts/admin.ts invite list [--status active|used|revoked|all]
 bun scripts/admin.ts invite revoke (--code XXXX-XXXX-XXXX-XXXX | --hash <sha256>) [--reason "..."]
 bun scripts/admin.ts purge --dry-run [--limit 50]
 bun scripts/admin.ts purge --execute --yes [--limit 50]
+bun scripts/admin.ts alert-test
 bun scripts/admin.ts audit [--limit 50]
 ```
 
 - **BAN（`ban`）**: `blocked_subjects` に `sub_hash` を登録して即時に新規登録・サインイン・`/mcp` を遮断したうえで、Stripe サブスクを即時解約し、`UserDb`・セッション・OAuth グラントを削除する。
 - **記録の取り込み（`POST /admin/accounts/<users.id>/import`）**: 空の `UserDb` にスナップショットを流し込む。`selfhost` 時代の記録を本人の saas アカウントへ移すための入口（`scripts/admin.ts` にはまだコマンドがないので curl で叩く）。移行元は `{"source":"selfhost"}`（Durable Object から Durable Object へ直接コピーするので、スナップショットが HTTP ボディに収まる必要がない）か `{"snapshot": <`/account/export` の JSON>}` のどちらか一方。移行元に指定できる名前は `selfhost` だけで、ほかのアカウントの UUID は 400（`invalid_source`）で拒否する。取り込み先にすでに記録があるときは 409（`target_not_empty`）で、既存データは一切触らない。
+- **通知の確認（`alert-test`）**: `ALERT_WEBHOOK_URL` の送り先へ確認用の1通を投げるだけで、何も変更しない（監査ログにも残さない）。詳細は下の「[気づく仕組み](#気づく仕組み運用者向け通知)」。
 - **監査ログ**: すべての管理操作は管理用 D1 の `admin_audit_logs` と構造化ログ（`msg: "admin action"`）へ記録する（招待コード平文や `sub_hash` は記録しない）。
 
 ### 日次 Cron・自動削除・バックアップと復旧
@@ -312,6 +314,18 @@ bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 | `second_live_subscription` | 同じアカウントに有効なサブスクリプションが2つ。Stripe で手動解約が要る（GOMA-215 の方針） |
 
 本文は JSON で、`content`（Discord が読む）と `text`（Slack が読む）に同じ一文が入る。`event` と `detail` も入っているので、他の受け口でも扱える。**Discord か Slack の Incoming Webhook の URL をそのまま入れれば動く。**
+
+設定したら、**届くことを一度確かめる**。`POST /admin/alert/test` が確認用の1通を同じ送り先へ投げる（何も変更しない。`ADMIN_API_TOKEN` が要る）。
+
+```
+curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $ADMIN_API_TOKEN"
+```
+
+| 応答 | 意味 |
+| --- | --- |
+| `200 {"delivered":true}` | 送り先が受け取った。チャンネルに1通届いているはず |
+| `503 {"error":"alert_not_configured"}` | `ALERT_WEBHOOK_URL` が未設定。このデプロイは何も通知しない |
+| `502 {"error":"alert_failed"}` | 送り先が拒否した（URL が誤り・失効など）。URL はシークレットなので応答にも出さない |
 
 性質として決めてあること。
 
