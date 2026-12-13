@@ -145,8 +145,7 @@ a:hover {
 a:focus-visible,
 button:focus-visible,
 input:focus-visible,
-summary:focus-visible,
-.tab-label:focus-visible {
+summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -739,7 +738,7 @@ button.deny:hover {
   color: var(--ink-secondary);
 }
 
-/* Setup & CSS-only Radio Tabs */
+/* Setup */
 .setup {
   max-width: 690px;
   margin: 0 auto;
@@ -758,68 +757,6 @@ button.deny:hover {
 .setup-box--compact {
   margin-top: 12px;
   padding: 20px 22px;
-}
-
-.tab-radio {
-  position: absolute;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.tab-list {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-  background-color: var(--bg-tabs);
-  border: 1px solid var(--border-tab);
-  border-radius: var(--radius-sm);
-  padding: 4px;
-}
-
-.tab-label {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--ink-secondary);
-  cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
-  user-select: none;
-}
-
-.tab-label svg {
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
-}
-
-#tab-claude:checked ~ .tab-list label[for="tab-claude"],
-#tab-chatgpt:checked ~ .tab-list label[for="tab-chatgpt"],
-#tab-mcp:checked ~ .tab-list label[for="tab-mcp"] {
-  background-color: var(--bg-surface);
-  color: var(--ink-primary);
-  font-weight: 600;
-  box-shadow: var(--shadow-tab);
-}
-
-.tab-panels {
-  margin-top: 20px;
-}
-
-.tab-panel {
-  display: none;
-}
-
-#tab-claude:checked ~ .tab-panels .panel-claude,
-#tab-chatgpt:checked ~ .tab-panels .panel-chatgpt,
-#tab-mcp:checked ~ .tab-panels .panel-mcp {
-  display: block;
 }
 
 .step-list {
@@ -1600,10 +1537,6 @@ body.layout-narrow .site-footer {
 
   .setup-box {
     padding: 20px 18px;
-  }
-
-  .tab-list {
-    grid-template-columns: 1fr;
   }
 
   dl.legal {

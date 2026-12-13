@@ -79,38 +79,12 @@ function connectGuide(mcpUrl: string): string {
   return `<section class="section-block">
 <h2>AI とつなぐ</h2>
 <div class="setup-box setup-box--compact">
-  <input type="radio" name="account-client-tab" id="tab-claude" class="tab-radio" checked>
-  <input type="radio" name="account-client-tab" id="tab-chatgpt" class="tab-radio">
-  <input type="radio" name="account-client-tab" id="tab-mcp" class="tab-radio">
-  <div class="tab-list" role="tablist" aria-label="接続手順">
-    <label for="tab-claude" class="tab-label" role="tab">Claude</label>
-    <label for="tab-chatgpt" class="tab-label" role="tab">ChatGPT（Web 版）</label>
-    <label for="tab-mcp" class="tab-label" role="tab">手元の MCP クライアント</label>
-  </div>
-  <div class="tab-panels">
-    <div class="tab-panel panel-claude" role="tabpanel">
-      <ol class="step-list">
-        <li class="step-item"><span class="step-idx">1</span><span>「カスタマイズ」→「コネクタ」を開く</span></li>
-        <li class="step-item"><span class="step-idx">2</span><span>「+ 追加」→「カスタムコネクタを追加」を選び、下の URL を入力する</span></li>
-        <li class="step-item"><span class="step-idx">3</span><span>画面の案内に沿って、ごまめしへのアクセスを許可する</span></li>
-      </ol>
-    </div>
-    <div class="tab-panel panel-chatgpt" role="tabpanel">
-      <ol class="step-list">
-        <li class="step-item"><span class="step-idx">1</span><span><code>chatgpt.com/plugins</code> を開く</span></li>
-        <li class="step-item"><span class="step-idx">2</span><span>「+」→「カスタム MCP サーバーを追加」を選び、下の URL を入力する</span></li>
-        <li class="step-item"><span class="step-idx">3</span><span>画面の案内に沿って、ごまめしへのアクセスを許可する</span></li>
-      </ol>
-      <p class="step-note">ご利用のプランやワークスペースの設定によっては使えない場合があります。</p>
-    </div>
-    <div class="tab-panel panel-mcp" role="tabpanel">
-      <ol class="step-list">
-        <li class="step-item"><span class="step-idx">1</span><span>Streamable HTTP と OAuth に対応したクライアントに下の URL を登録します。</span></li>
-        <li class="step-item"><span class="step-idx">2</span><div><span>Claude Code の場合:</span><code class="step-code">claude mcp add --transport http gomameshi ${url}</code></div></li>
-        <li class="step-item"><span class="step-idx">3</span><span>その後、<code>/mcp</code> からサインインします。</span></li>
-      </ol>
-    </div>
-  </div>
+  <ol class="step-list">
+    <li class="step-item"><span class="step-idx">1</span><span>お使いのクライアントの設定で、カスタムコネクタ（MCP サーバー）として下の URL を追加します。</span></li>
+    <li class="step-item"><span class="step-idx">2</span><span>画面の案内に沿ってサインインし、ごまめしへのアクセスを許可します。</span></li>
+  </ol>
+  <p class="step-note">追加する場所の呼び名や画面の作りは、クライアント側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
+  <p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${url}</code></p>
   <div class="connector-sheet">
     <div class="connector-field">
       <div class="connector-field-label"><span>MCP サーバーの URL</span></div>
