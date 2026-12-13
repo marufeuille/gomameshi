@@ -26,12 +26,12 @@ type C = Context<HonoEnv>;
 const MAX_WEBHOOK_BYTES = 1_000_000;
 
 const notReady = () =>
-  saasPage("ごまめし", "<p>お支払いの受付を準備中です。しばらくしてからお試しください。</p>", 503);
-const badRequest = () => saasPage("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+  saasPage("ごまめし", '<div class="box"><p>お支払いの受付を準備中です。しばらくしてからお試しください。</p></div>', 503);
+const badRequest = () => saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
 const stripeDown = () =>
   saasPage(
     "ごまめし",
-    '<p class="warn">決済サービスとの通信に失敗しました。しばらくしてからお試しください。</p><p><a href="/account">アカウントへ戻る</a></p>',
+    '<div class="warn-box"><p class="warn">決済サービスとの通信に失敗しました。しばらくしてからお試しください。</p></div><p><a href="/account">アカウントへ戻る</a></p>',
     502,
   );
 
@@ -77,7 +77,7 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     if (got.form.get("agree") !== "1") {
       return saasPage(
         "ごまめし",
-        '<p class="warn">確認欄にチェックを入れてからお進みください。</p><p><a href="/account">アカウントへ戻る</a></p>',
+        '<div class="warn-box"><p class="warn">確認欄にチェックを入れてからお進みください。</p></div><p><a href="/account">アカウントへ戻る</a></p>',
         400,
       );
     }

@@ -24,6 +24,7 @@ import { registerAccountRoutes } from "./accountRoutes";
 import { registerAdminRoutes } from "./adminRoutes";
 import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, type AppEnv } from "./config";
+import { BRAND_MARK_SVG, FAVICON_SVG, heroImageBytes } from "./heroImageData";
 import { escapeHtml, page, redirect } from "./html";
 import { SCOPES } from "./mcp";
 import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
@@ -96,9 +97,9 @@ async function selfhostApprover(req: Request, env: AppEnv): Promise<Approver | n
 
 type C = Context<HonoEnv>;
 
-const signInRequired = () => page("ごまめし", "<p>サインインが必要です。</p>", 401);
+const signInRequired = () => page("ごまめし", '<div class="box"><p>サインインが必要です。</p></div>', 401);
 const badRequest = (message: string) =>
-  page("ごまめし", `<p class="warn">${escapeHtml(message)}</p>`, 400);
+  page("ごまめし", `<div class="warn-box"><p class="warn">${escapeHtml(message)}</p></div>`, 400);
 
 function authorizationFailure(e: unknown): Response {
   if (!(e instanceof AuthorizationError)) throw e;
@@ -127,24 +128,29 @@ async function consentPage(
   if (approver.setCookie) headers.append("set-cookie", approver.setCookie);
   return page(
     "ごまめしへのアクセス許可",
-    `<h1>アクセスを許可しますか？</h1>
-<div class="box">
+    `<div class="consent-card">
+<div class="consent-brand">${BRAND_MARK_SVG}<span>ごまめし</span></div>
+<h1>アクセスを許可しますか？</h1>
+<div class="consent-box">
 <p><strong>${escapeHtml(details.clientName)}</strong>${details.clientDomain ? `（${escapeHtml(details.clientDomain)}）` : "（名前はクライアントの自己申告）"}</p>
 <p>戻り先: <strong>${escapeHtml(details.redirectHost)}</strong></p>
 ${details.redirectIsLoopback ? '<p class="warn">戻り先はこの端末上のアプリです。心当たりがなければ拒否してください。</p>' : ""}
 <ul>${scopes.map((s) => `<li>${escapeHtml(scopeLabel[s] ?? s)}</li>`).join("")}</ul>
-<p>サインイン中: ${escapeHtml(approver.label)}</p>
+<p class="muted">サインイン中: ${escapeHtml(approver.label)}</p>
 ${approver.note ?? ""}
 </div>
 <form method="post" action="/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(consent.handle)}">
 ${scopes.map((s) => `<input type="hidden" name="scope" value="${escapeHtml(s)}">`).join("")}
-<button class="approve" name="decision" value="approve">許可する</button>
-<button class="deny" name="decision" value="deny">拒否する</button>
-</form>`,
+<div class="actions">
+<button class="btn btn-accent approve" name="decision" value="approve">許可する</button>
+<button class="btn btn-soft deny" name="decision" value="deny">拒否する</button>
+</div>
+</form>
+</div>`,
     200,
     headers,
-    approver.footer ? { footer: approver.footer } : undefined,
+    approver.footer ? { footer: approver.footer, layout: "narrow" } : { layout: "narrow" },
   );
 }
 
@@ -158,7 +164,7 @@ async function parseRequest(
   if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
     return page(
       "ごまめし",
-      `<p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p>`,
+      `<div class="warn-box"><p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p></div>`,
       400,
     );
   }
@@ -185,8 +191,32 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
     if (c.req.path === "/admin" || c.req.path.startsWith("/admin/") || c.req.path.startsWith("/webhooks/")) {
       return Response.json({ error: "internal_error" }, { status: 500 });
     }
-    return page("ごまめし", '<p class="warn">エラーが発生しました。しばらくしてからお試しください。</p>', 500);
+    return page(
+      "ごまめし",
+      '<div class="warn-box"><p class="warn">エラーが発生しました。しばらくしてからお試しください。</p></div>',
+      500,
+    );
   });
+
+  app.get("/favicon.svg", () =>
+    new Response(FAVICON_SVG, {
+      headers: {
+        "content-type": "image/svg+xml; charset=utf-8",
+        "cache-control": "public, max-age=86400",
+        "x-content-type-options": "nosniff",
+      },
+    }),
+  );
+
+  app.get("/assets/hero.jpg", () =>
+    new Response(heroImageBytes(), {
+      headers: {
+        "content-type": "image/jpeg",
+        "cache-control": "public, max-age=31536000, immutable",
+        "x-content-type-options": "nosniff",
+      },
+    }),
+  );
 
   app.get("/", (c) => {
     const mode = appMode(c.env);
@@ -252,7 +282,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
       const cfg = requireSaas(c);
       if (cfg instanceof Response) return cfg;
       if (!isSameOriginRequest(c.req.raw, cfg.origin)) {
-        return page("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+        return page("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
       }
       const current = await readSession(cfg.db, c.req.raw);
       approver = current ? { userId: current.session.account.id, label: "" } : null;

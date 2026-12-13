@@ -48,7 +48,7 @@ const stateCookie = (value: string, maxAge: number) =>
   `${STATE_COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
 
 export const misconfigured = () =>
-  page("ごまめし", "<p>現在ご利用いただけません。しばらくしてからお試しください。</p>", 503);
+  page("ごまめし", '<div class="box"><p>現在ご利用いただけません。しばらくしてからお試しください。</p></div>', 503);
 
 /** The saas settings, or the 503 page when anything is missing. */
 export function requireSaas(c: C): SaasConfig | Response {
@@ -151,25 +151,25 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
         : inTrial
           ? "初回のお支払い: お申し込み時（残りの無料期間は終了となります）"
           : "初回のお支払い: お申し込み時";
-    parts.push(`<form method="post" action="/billing/checkout" class="box">${token}
+    parts.push(`<form method="post" action="/billing/checkout" class="card-surface">${token}
 <p><strong>有料プランを申し込む（${price}）</strong></p>
-<ul><li>契約内容: ごまめし 有料プラン（期間の定めなし・1か月ごとの自動更新。最低利用期間はありません）</li>
+<ul class="terms-list"><li>契約内容: ごまめし 有料プラン（期間の定めなし・1か月ごとの自動更新。最低利用期間はありません）</li>
 <li>料金: ${price}（1か月あたり／自動更新）</li>
 <li>お支払い方法: クレジットカードなど（次の Stripe 決済画面で選択できます）</li>
 <li>${escapeHtml(firstCharge)}</li>
 <li>2回目以降のお支払い: 初回お支払い日から1か月ごとに自動課金</li>
 <li>利用開始: 手続き完了後すぐにご利用いただけます</li>
 <li>解約・返金: 次回更新日時までにアカウント画面からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、お申し込み後のキャンセル・日割り・返金はありません</li></ul>
-<p><label><input type="checkbox" name="agree" value="1" required> <a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>・<a href="/tokushoho">特定商取引法に基づく表記</a>および上記の内容を確認しました</label></p>
-<button class="approve">お支払い手続きへ進む</button></form>`);
+<label class="check-label"><input type="checkbox" name="agree" value="1" required> <span><a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>・<a href="/tokushoho">特定商取引法に基づく表記</a>および上記の内容を確認しました</span></label>
+<button class="btn btn-accent approve">お支払い手続きへ進む</button></form>`);
   }
   if (a.stripeCustomerId && a.stripeSubscriptionId) {
     const portalLabel =
       a.billingStatus === "active" || a.billingStatus === "past_due"
         ? "お支払い・契約の管理"
         : "お支払い履歴・領収書";
-    parts.push(`<form method="post" action="/billing/portal">${token}
-<button class="deny">${portalLabel}</button></form>`);
+    parts.push(`<form method="post" action="/billing/portal" class="actions">${token}
+<button class="btn btn-soft deny">${portalLabel}</button></form>`);
   }
   return parts.join("\n");
 }
@@ -211,22 +211,24 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     const cfg = requireSaas(c);
     if (cfg instanceof Response) return cfg;
     const clear = { "set-cookie": stateCookie("", 0) };
-    const retry = `<p><a href="${escapeHtml(signInPath(DEFAULT_RETURN))}">もう一度サインインする</a></p>`;
+    const retry = `<p><a class="btn btn-soft" href="${escapeHtml(signInPath(DEFAULT_RETURN))}">もう一度サインインする</a></p>`;
 
     const sealed = readCookie(c.req.raw, STATE_COOKIE);
     const st = sealed ? await unseal<SignInState>(cfg.sessionSecret, STATE_PURPOSE, sealed) : null;
     if (!st || typeof st.exp !== "number" || st.exp < Date.now()) {
-      return saasPage("ごまめし", `<p class="warn">サインインの有効期限が切れました。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<div class="warn-box"><p class="warn">サインインの有効期限が切れました。</p></div>${retry}`, 400, clear);
     }
     const state = c.req.query("state");
     if (!state || !timingSafeEqual(state, st.state)) {
-      return saasPage("ごまめし", `<p class="warn">サインインを確認できませんでした。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<div class="warn-box"><p class="warn">サインインを確認できませんでした。</p></div>${retry}`, 400, clear);
     }
     if (c.req.query("error")) {
-      return saasPage("ごまめし", `<p>サインインを中止しました。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<div class="box"><p>サインインを中止しました。</p></div>${retry}`, 400, clear);
     }
     const code = c.req.query("code");
-    if (!code) return saasPage("ごまめし", `<p class="warn">不正なリクエストです。</p>${retry}`, 400, clear);
+    if (!code) {
+      return saasPage("ごまめし", `<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>${retry}`, 400, clear);
+    }
 
     let sub: string | null;
     try {
@@ -241,15 +243,15 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     } catch (e) {
       if (!(e instanceof GoogleSignInError)) throw e;
       console.error(JSON.stringify({ msg: "google sign-in failed", error: e.message }));
-      return saasPage("ごまめし", `<p class="warn">Google との通信に失敗しました。</p>${retry}`, 502, clear);
+      return saasPage("ごまめし", `<div class="warn-box"><p class="warn">Google との通信に失敗しました。</p></div>${retry}`, 502, clear);
     }
     if (!sub) {
-      return saasPage("ごまめし", `<p class="warn">サインインを確認できませんでした。</p>${retry}`, 400, clear);
+      return saasPage("ごまめし", `<div class="warn-box"><p class="warn">サインインを確認できませんでした。</p></div>${retry}`, 400, clear);
     }
 
     const result = await signInWithGoogle(cfg.db, cfg.pepper, sub);
     if (result.kind === "blocked") {
-      return saasPage("ごまめし", "<p>このアカウントではご利用いただけません。</p>", 403, clear);
+      return saasPage("ごまめし", '<div class="box"><p>このアカウントではご利用いただけません。</p></div>', 403, clear);
     }
     // A fresh session on every sign-in; whatever session this browser had ends.
     await destroySession(cfg.db, c.req.raw);
@@ -267,13 +269,13 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     const cfg = requireSaas(c);
     if (cfg instanceof Response) return cfg;
     if (!isSameOriginRequest(c.req.raw, cfg.origin)) {
-      return saasPage("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+      return saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
     }
     const current = await readSession(cfg.db, c.req.raw);
     if (current) {
       const form = await c.req.raw.formData();
       if (!(await checkCsrfToken(cfg.sessionSecret, current.session, form.get("csrf")))) {
-        return saasPage("ごまめし", '<p class="warn">不正なリクエストです。</p>', 403);
+        return saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
       }
       await destroySession(cfg.db, c.req.raw);
     }
