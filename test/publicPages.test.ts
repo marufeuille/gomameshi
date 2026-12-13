@@ -40,7 +40,7 @@ async function call(path: string, init: RequestInit = {}, withEnv: Env = saasEnv
 function expectSecurityHeaders(res: Response): void {
   expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
   expect(res.headers.get("content-security-policy")).toBe(
-    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'",
   );
   expect(res.headers.get("x-frame-options")).toBe("DENY");
   expect(res.headers.get("x-content-type-options")).toBe("nosniff");
@@ -98,12 +98,39 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("月額290円（税込）");
     expect(html).toContain("/auth/google?return_to=%2Faccount");
     expect(html).toContain("セルフホスト");
+    expect(html).toContain("/assets/hero.jpg");
+    expect(html).toContain("/favicon.svg");
+    expect(html).toContain(env.MCP_RESOURCE_URL);
+    expect(html).not.toContain("images.tryjuice.ai");
+    expect(html).not.toContain("maru.sh");
+    expect(html).not.toContain("病名");
+    expect(html).not.toContain("<script");
     expectFooterLinks(html);
 
     // Still renders cleanly if PLAN_MONTHLY_YEN is not set.
     const noPrice = await call("/", {}, { ...saasEnv, PLAN_MONTHLY_YEN: undefined } as unknown as Env);
     expect(noPrice.status).toBe(200);
-    expect(await noPrice.text()).toContain("有料プラン");
+    const noPriceHtml = await noPrice.text();
+    expect(noPriceHtml).toContain("有料プラン");
+    expect(noPriceHtml).not.toContain("月額290円");
+  });
+
+  it("serves the self-hosted astronaut SVG favicon and hero JPEG", async () => {
+    const favicon = await call("/favicon.svg", {}, env);
+    expect(favicon.status).toBe(200);
+    expect(favicon.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
+    expect(favicon.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await favicon.text()).toContain("<svg");
+
+    const hero = await call("/assets/hero.jpg");
+    expect(hero.status).toBe(200);
+    expect(hero.headers.get("content-type")).toBe("image/jpeg");
+    expect(hero.headers.get("cache-control")).toContain("immutable");
+    expect(hero.headers.get("x-content-type-options")).toBe("nosniff");
+    const bytes = new Uint8Array(await hero.arrayBuffer());
+    expect(bytes.length).toBeGreaterThan(10000);
+    expect(bytes[0]).toBe(0xff);
+    expect(bytes[1]).toBe(0xd8);
   });
 
   it("serves /terms with disclaimer, retention policy, comps, suspension and liability cap", async () => {

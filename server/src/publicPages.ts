@@ -5,7 +5,8 @@
 
 import type { Context, Hono } from "hono";
 import { appMode, publicSiteConfig, type AppEnv, type PublicSiteConfig } from "./config";
-import { escapeHtml, page } from "./html";
+import { BRAND_MARK_SVG } from "./heroImageData";
+import { escapeHtml, page, type PageLayout } from "./html";
 
 type PublicEnv = { Bindings: AppEnv };
 type C = Context<PublicEnv>;
@@ -14,6 +15,16 @@ export const GITHUB_REPO_URL = "https://github.com/marufeuille/gomameshi";
 export const LEGAL_EFFECTIVE_DATE = "2026年12月12日";
 
 const DISCLOSE_ON_REQUEST = "請求があった場合に遅滞なく開示いたします";
+
+export function saasHeader(): string {
+  return `<div class="topbar-wrap"><header class="topbar">
+<a href="/" class="topbar-brand">${BRAND_MARK_SVG}<span>ごまめし</span></a>
+<nav class="topbar-nav" aria-label="メインナビゲーション">
+<a href="/account" class="topbar-link">アカウント</a>
+<a href="${GITHUB_REPO_URL}" class="topbar-link topbar-link--github" rel="noopener noreferrer">GitHub</a>
+</nav>
+</header></div>`;
+}
 
 export function saasFooter(): string {
   return `<footer class="site-footer"><nav aria-label="フッター">
@@ -30,12 +41,18 @@ export function saasPage(
   body: string,
   status = 200,
   headers?: HeadersInit,
-  opts?: { wide?: boolean },
+  opts?: { wide?: boolean; layout?: PageLayout; description?: string },
 ): Response {
-  return page(title, body, status, headers, { wide: opts?.wide, footer: saasFooter() });
+  return page(title, body, status, headers, {
+    wide: opts?.wide,
+    layout: opts?.layout ?? (opts?.wide ? "wide" : "narrow"),
+    header: saasHeader(),
+    footer: saasFooter(),
+    description: opts?.description,
+  });
 }
 
-const topNav = '<nav class="top"><a href="/">← ごまめし トップへ</a></nav>';
+const topNav = '<nav class="top-nav"><a href="/">← ごまめし トップへ</a></nav>';
 
 function priceText(monthlyYen: number | null, fallback: string): string {
   return monthlyYen != null ? `月額${monthlyYen.toLocaleString("ja-JP")}円（税込）` : fallback;
@@ -49,69 +66,311 @@ function contactHtml(email: string | null): string {
 export function saasLanding(env: AppEnv): Response {
   const cfg = publicSiteConfig(env);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
+  const mcpUrl = escapeHtml(env.MCP_RESOURCE_URL);
   return saasPage(
     "ごまめし — AI から使う PFC 食事ログ MCP サーバー",
     `<section class="hero">
-<h1>ごまめし</h1>
-<p class="lead">Claude・ChatGPT などの AI から使う、PFC（たんぱく質・脂質・炭水化物）を軸にした個人の食事記録 MCP サーバーです。</p>
-<p>専用のアプリや入力画面はありません。普段使っている AI に食事の写真や内容を送るだけで、品目の整理・栄養計算・日ごとの集計まで会話の中で完結します。</p>
-<div class="actions">
-<a class="button" href="/auth/google?return_to=%2Faccount">Google で始める（14日間無料）</a>
-<a href="/account">登録済みの方（アカウント画面）</a>
-</div>
-<p class="muted">クレジットカードの登録なしで 14 日間お試しいただけます。期間終了後に自動で課金されることはありません。</p>
+  <div class="hero-copy">
+    <div class="eyebrow">
+      <span class="eyebrow-sq" aria-hidden="true"></span>
+      <span>MCP · PFC MEAL LOG</span>
+    </div>
+    <h1 class="hero-h1">
+      <span class="hero-h1-line">AI に話しかけるだけの、</span>
+      <span class="hero-h1-line">PFC 食事ログ。</span>
+    </h1>
+    <p class="hero-lead">専用のアプリや入力画面はありません。普段使っている Claude や ChatGPT に食事の写真や内容を送るだけで、品目の整理・栄養計算・日ごとの集計まで会話の中で完結します。</p>
+    <div class="hero-actions">
+      <a href="/auth/google?return_to=%2Faccount" class="btn btn-primary">Google で始める（14日間無料）</a>
+      <a href="/account" class="btn btn-soft">登録済みの方（アカウント画面）</a>
+    </div>
+    <p class="hero-note">クレジットカードの登録なしで 14 日間お試しいただけます。期間終了後に自動で課金されることはありません。</p>
+  </div>
+  <div class="hero-visual">
+    <img src="/assets/hero.jpg" width="1536" height="861" alt="ごまめしのイラスト" decoding="async">
+  </div>
 </section>
 
-<h2>特徴</h2>
-<div class="grid">
-<div class="card">
-<h3>AI に話しかけるだけ</h3>
-<p>食事の写真やテキストを送ると、AI が品目と量を整理して記録します。どの対応 AI からつないでも同じ記録を読み書きできます。</p>
-</div>
-<div class="card">
-<h3>公的成分表に基づくサーバー計算</h3>
-<p>日本食品標準成分表（八訂）増補2023（約2,500品目）を共有マスタとして内蔵し、栄養値はすべてサーバーが計算します。AI は数値を作りません。</p>
-</div>
-<div class="card">
-<h3>データ分離と持ち出し</h3>
-<p>利用者ごとに独立したデータベース（Cloudflare Durable Objects）で保管します。いつでも全データを JSON で書き出し、即時退会できます。</p>
-</div>
-<div class="card">
-<h3>最小限の情報だけを持つ設計</h3>
-<p>Google ログインでは識別情報のみを受け取り、メールアドレスは保存しません。病名・健診結果・医師等の指導内容も取得・保存しません。</p>
-</div>
-</div>
+<section class="try-now">
+  <div class="eyebrow">
+    <span class="eyebrow-sq" aria-hidden="true"></span>
+    <span>TRY IT NOW</span>
+  </div>
+  <h2 class="section-heading">こんな風に話しかけてください</h2>
+  <div class="prompt-pill">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10 11H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.2-1.2 3.8-3 4.5"/>
+      <path d="M19 11h-4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.2-1.2 3.8-3 4.5"/>
+    </svg>
+    <span>お昼に鶏むね肉のグリル 150g、白米 180g、わかめ味噌汁を食べた</span>
+  </div>
+</section>
 
-<h2>対応クライアント</h2>
-<ul>
-<li><strong>Claude</strong>: 「カスタマイズ」→「コネクタ」からカスタムコネクタとして接続できます。</li>
-<li><strong>ChatGPT（Web 版）</strong>: <code>chatgpt.com/plugins</code> からカスタム MCP サーバーとして接続できます（ご利用のプランやワークスペース設定によっては使えない場合があります）。</li>
-<li><strong>手元の MCP クライアント</strong>: Claude Code など、Streamable HTTP と OAuth 2.1 に対応したクライアントから接続できます。</li>
-</ul>
-<p class="muted">ログイン後のアカウント画面に、接続用の専用 URL と手順が表示されます。</p>
+<section class="chat-wrap" aria-label="AI との会話による食事記録の例">
+  <div class="chat-window">
+    <div class="chat-header">
+      <div class="chat-header-left">
+        <span class="chat-avatar" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 12c2-4 5-4 7 0s5 4 9 0"/>
+          </svg>
+        </span>
+        <span class="chat-title">ごまめし</span>
+      </div>
+      <span class="chat-tool-pill">log_meal · 記録完了</span>
+    </div>
+    <div class="chat-body">
+      <p class="chat-user-msg">お昼に鶏むね肉のグリル 150g、白米 180g、わかめ味噌汁を食べた</p>
+      <div class="chat-results">
+        <div class="chat-row">
+          <span class="chat-row-label">この食事</span>
+          <div class="chat-row-data">
+            <span class="chat-figures">542 kcal · P 40.8g · F 5.1g · C 78.4g</span>
+            <span class="meter-track" aria-hidden="true"><span class="meter-fill meter-fill--total"></span></span>
+          </div>
+        </div>
+        <div class="chat-row">
+          <span class="chat-row-label">今日の累計</span>
+          <div class="chat-row-data">
+            <span class="chat-figures">1,180 kcal · P 86.2g · F 28.4g · C 138.0g</span>
+          </div>
+        </div>
+        <div class="chat-row">
+          <span class="chat-row-label">目標まで残り</span>
+          <div class="chat-row-data">
+            <span class="chat-figures">820 kcal · P 63.8g · F 26.6g · C 87.0g</span>
+            <span class="meter-stack" aria-hidden="true">
+              <span class="meter-track"><span class="meter-fill meter-fill--p"></span></span>
+              <span class="meter-track"><span class="meter-fill meter-fill--f"></span></span>
+              <span class="meter-track"><span class="meter-fill meter-fill--c"></span></span>
+            </span>
+          </div>
+        </div>
+      </div>
+      <div class="chat-caption">
+        <span>日本食品標準成分表（八訂）増補2023 に基づきサーバーが計算</span>
+        <a href="${GITHUB_REPO_URL}" class="chat-caption-link" rel="noopener noreferrer">
+          <span>GitHub</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 17L17 7"/>
+            <path d="M9 7h8v8"/>
+          </svg>
+        </a>
+      </div>
+    </div>
+  </div>
+</section>
 
-<h2>料金とデータの保管</h2>
-<div class="box">
-<ul>
-<li><strong>無料トライアル</strong>: 初回登録から 14 日間無料（クレジットカード登録不要・自動課金なし）。</li>
-<li><strong>有料プラン</strong>: ${escapeHtml(price)}／毎月自動更新。最低利用期間はなく、アカウント画面からいつでも解約できます。</li>
-<li><strong>トライアル中の申し込み</strong>: 残り期間が 48 時間以上あれば残りの無料期間を引き継ぎます（終了後に課金開始）。</li>
-<li><strong>終了後のデータ保管</strong>: トライアル終了後は 30 日間、有料プラン解約後は 90 日間保管します。退会時は即時に削除します。</li>
-</ul>
-</div>
+<section class="features">
+  <div class="section-header">
+    <span class="icon-badge" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z"/>
+      </svg>
+    </span>
+    <div class="eyebrow">
+      <span class="eyebrow-sq" aria-hidden="true"></span>
+      <span>FEATURES</span>
+    </div>
+    <h2 class="section-heading">特徴</h2>
+    <p class="section-intro">品目の整理は AI、栄養計算とデータ保管はサーバーが担当します。</p>
+  </div>
+  <div class="features-grid">
+    <article class="feature-card">
+      <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 12a8.5 8.5 0 0 1-8.5 8.5 8.4 8.4 0 0 1-4-.9L3 21l1.4-5.5A8.5 8.5 0 1 1 21 12z"/>
+        <path d="M12 8v4"/>
+        <path d="M10 10h4"/>
+      </svg>
+      <h3 class="feature-title">AI に話しかけるだけ</h3>
+      <p class="feature-body">食事の写真やテキストを送ると、AI が品目と量を整理して記録します。どの対応 AI からつないでも同じ記録を読み書きできます。</p>
+    </article>
+    <article class="feature-card">
+      <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/>
+        <polyline points="14 3 14 9 20 9"/>
+        <line x1="8" y1="13" x2="16" y2="13"/>
+        <line x1="8" y1="17" x2="13" y2="17"/>
+      </svg>
+      <h3 class="feature-title">公的成分表に基づくサーバー計算</h3>
+      <p class="feature-body">日本食品標準成分表（八訂）増補2023（約2,500品目）を共有マスタとして内蔵し、栄養値はすべてサーバーが計算します。AI は数値を作りません。</p>
+    </article>
+    <article class="feature-card">
+      <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+        <polyline points="7 10 12 15 17 10"/>
+        <line x1="12" y1="15" x2="12" y2="3"/>
+      </svg>
+      <h3 class="feature-title">データ分離と持ち出し</h3>
+      <p class="feature-body">利用者ごとに独立したデータベース（Cloudflare Durable Objects）で保管します。いつでも全データを JSON で書き出し、即時退会できます。</p>
+    </article>
+    <article class="feature-card">
+      <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/>
+        <polyline points="9 12 11 14 15 10"/>
+      </svg>
+      <h3 class="feature-title">最小限の情報だけを持つ設計</h3>
+      <p class="feature-body">Google ログインでは識別情報のみを受け取り、メールアドレスや氏名は保存しません。記録に必要な情報だけで動きます。</p>
+    </article>
+  </div>
+</section>
 
-<h2>ご利用上の注意</h2>
-<ul>
-<li>本サービスは日々の食事記録・栄養計算を補助するツールであり、医療行為・診療・栄養指導を行うものではありません。</li>
-<li>病名、健康診断や検査の結果、医師等の指導や診療の内容は送信・保存しないでください。</li>
-</ul>
+<section class="setup">
+  <div class="section-header">
+    <span class="icon-badge" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="4 17 10 11 4 5"/>
+        <line x1="12" y1="19" x2="20" y2="19"/>
+      </svg>
+    </span>
+    <div class="eyebrow">
+      <span class="eyebrow-sq" aria-hidden="true"></span>
+      <span>SETUP</span>
+    </div>
+    <h2 class="section-heading">対応クライアント</h2>
+    <p class="section-intro">ログイン後のアカウント画面に、接続用の専用 URL と手順が表示されます。</p>
+  </div>
+  <div class="setup-box">
+    <input type="radio" name="client-tab" id="tab-claude" class="tab-radio" checked>
+    <input type="radio" name="client-tab" id="tab-chatgpt" class="tab-radio">
+    <input type="radio" name="client-tab" id="tab-mcp" class="tab-radio">
+    <div class="tab-list" role="tablist" aria-label="対応クライアントの接続手順">
+      <label for="tab-claude" class="tab-label" role="tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v18"/><path d="M3 12h18"/>
+          <path d="M5.6 5.6l12.8 12.8"/><path d="M18.4 5.6L5.6 18.4"/>
+        </svg>
+        <span>Claude</span>
+      </label>
+      <label for="tab-chatgpt" class="tab-label" role="tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="8"/>
+          <path d="M12 4a8 8 0 0 1 5.6 13.6"/>
+          <path d="M12 20a8 8 0 0 1-5.6-13.6"/>
+        </svg>
+        <span>ChatGPT（Web 版）</span>
+      </label>
+      <label for="tab-mcp" class="tab-label" role="tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="4 17 10 11 4 5"/>
+          <line x1="12" y1="19" x2="20" y2="19"/>
+        </svg>
+        <span>手元の MCP クライアント</span>
+      </label>
+    </div>
+    <div class="tab-panels">
+      <div class="tab-panel panel-claude" role="tabpanel">
+        <ol class="step-list">
+          <li class="step-item"><span class="step-idx">1</span><span>「カスタマイズ」→「コネクタ」を開く</span></li>
+          <li class="step-item"><span class="step-idx">2</span><span>「+ 追加」→「カスタムコネクタを追加」を選び、下の URL を入力する</span></li>
+          <li class="step-item"><span class="step-idx">3</span><span>画面の案内に沿って、ごまめしへのアクセスを許可する</span></li>
+        </ol>
+      </div>
+      <div class="tab-panel panel-chatgpt" role="tabpanel">
+        <ol class="step-list">
+          <li class="step-item"><span class="step-idx">1</span><span><code>chatgpt.com/plugins</code> を開く</span></li>
+          <li class="step-item"><span class="step-idx">2</span><span>「+」→「カスタム MCP サーバーを追加」を選び、下の URL を入力する</span></li>
+          <li class="step-item"><span class="step-idx">3</span><span>画面の案内に沿って、ごまめしへのアクセスを許可する</span></li>
+        </ol>
+        <p class="step-note">ご利用のプランやワークスペース設定によっては使えない場合があります。</p>
+      </div>
+      <div class="tab-panel panel-mcp" role="tabpanel">
+        <ol class="step-list">
+          <li class="step-item"><span class="step-idx">1</span><span>Streamable HTTP と OAuth 2.1 に対応したクライアント（Claude Code 等）から接続できます</span></li>
+          <li class="step-item"><span class="step-idx">2</span><div><span>Claude Code の場合は次のコマンドで登録します</span><code class="step-code">claude mcp add --transport http gomameshi ${mcpUrl}</code></div></li>
+          <li class="step-item"><span class="step-idx">3</span><span>その後、<code>/mcp</code> からサインインしてアクセスを許可する</span></li>
+        </ol>
+      </div>
+    </div>
+    <div class="connector-sheet">
+      <div class="connector-head">
+        <span class="connector-tile" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z"/>
+          </svg>
+        </span>
+        <div class="connector-title">ごまめし MCP</div>
+      </div>
+      <div class="connector-field">
+        <div class="connector-field-label">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 13a5 5 0 0 0 7.5 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/>
+            <path d="M14 11a5 5 0 0 0-7.5 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/>
+          </svg>
+          <span>MCP サーバー URL</span>
+        </div>
+        <div class="connector-field-val">${mcpUrl}</div>
+      </div>
+    </div>
+  </div>
+</section>
 
-<h2>自分で動かす（セルフホスト）</h2>
-<p>ソースコードは Apache-2.0 ライセンスで公開しています。1 人用のセルフホスト構成（Cloudflare Access 認証＋単一 Durable Object）では Cloudflare Workers の無料プランでも運用できます。</p>
-<p><a href="${GITHUB_REPO_URL}" rel="noopener noreferrer">GitHub リポジトリ（marufeuille/gomameshi）</a></p>`,
+<section class="pricing">
+  <div class="section-header">
+    <span class="icon-badge" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M9.5 9.5L12 12l2.5-2.5"/>
+        <line x1="12" y1="12" x2="12" y2="16.5"/>
+        <line x1="9.5" y1="14" x2="14.5" y2="14"/>
+      </svg>
+    </span>
+    <div class="eyebrow">
+      <span class="eyebrow-sq" aria-hidden="true"></span>
+      <span>PRICING</span>
+    </div>
+    <h2 class="section-heading">料金とデータの保管</h2>
+    <p class="section-intro">14 日間の無料トライアルのあと、いつでも解約できる月額プランで続けられます。</p>
+  </div>
+  <div class="pricing-grid">
+    <div class="price-card">
+      <div class="price-row">
+        <span class="price-plan">クラウド版</span>
+        <span class="price-amount">${escapeHtml(price)}</span>
+      </div>
+      <p class="price-desc"><strong>無料トライアル</strong>: 初回登録から 14 日間無料（クレジットカード登録不要・自動課金なし）。</p>
+      <p class="price-desc"><strong>有料プラン</strong>: ${escapeHtml(price)}／毎月自動更新。最低利用期間はなく、アカウント画面からいつでも解約できます。</p>
+    </div>
+    <div class="pricing-terms">
+      <p><strong>トライアル中の申し込み</strong>: 残り期間が 48 時間以上あれば残りの無料期間を引き継ぎます（終了後に課金開始）。</p>
+      <p><strong>終了後のデータ保管</strong>: トライアル終了後は 30 日間、有料プラン解約後は 90 日間保管します。退会時は即時に削除します。</p>
+      <p><strong>いつでも書き出し</strong>: アカウント画面から全データを JSON 形式でダウンロードできます。</p>
+    </div>
+  </div>
+</section>
+
+<section class="self-host" id="self-host">
+  <div class="section-header">
+    <span class="icon-badge" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="6" y1="3" x2="6" y2="15"/>
+        <circle cx="18" cy="6" r="3"/>
+        <circle cx="6" cy="18" r="3"/>
+        <path d="M18 9a9 9 0 0 1-9 9"/>
+      </svg>
+    </span>
+    <div class="eyebrow">
+      <span class="eyebrow-sq" aria-hidden="true"></span>
+      <span>SELF-HOST</span>
+    </div>
+    <h2 class="section-heading">自分で動かす（セルフホスト）</h2>
+  </div>
+  <div class="self-host-box">
+    <h3 class="data-title">セルフホスト</h3>
+    <p class="data-body">ソースコードは Apache-2.0 ライセンスで公開しています。1 人用のセルフホスト構成（Cloudflare Access 認証＋単一 Durable Object）では Cloudflare Workers の無料プランでも運用できます。</p>
+    <div class="self-host-meta">
+      <span>Cloudflare Workers · Durable Objects</span>
+      <a href="${GITHUB_REPO_URL}" class="self-host-link" rel="noopener noreferrer">GitHub リポジトリ（marufeuille/gomameshi） →</a>
+    </div>
+  </div>
+</section>`,
     200,
     undefined,
-    { wide: true },
+    {
+      layout: "landing",
+      description:
+        "Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。普段使っている AI に食事の内容を送るだけで、品目の整理・栄養計算・日ごとの集計まで会話の中で完結します。",
+    },
   );
 }
 
@@ -121,6 +380,7 @@ export function termsPage(cfg: PublicSiteConfig): Response {
   return saasPage(
     "利用規約 | ごまめし",
     `${topNav}
+<article class="legal-article">
 <h1>利用規約</h1>
 <p class="muted">制定日: ${LEGAL_EFFECTIVE_DATE}</p>
 <p>この利用規約（以下「本規約」といいます）は、ごまめし運営者（以下「運営者」といいます）が提供する食事記録 MCP サーバーサービス「ごまめし」のホスティング版（SaaS、以下「本サービス」といいます）の利用条件を定めるものです。利用者は、本規約に同意したうえで本サービスを利用するものとします。</p>
@@ -202,7 +462,8 @@ export function termsPage(cfg: PublicSiteConfig): Response {
 <ol>
 <li>本規約の準拠法は日本法とし、本サービスに関して生じた紛争については、運営者の所在地を管轄する日本の裁判所を第一審の専属的合意管轄裁判所とします。</li>
 <li>本サービスに関するお問い合わせ窓口: ${contactHtml(cfg.supportEmail)}（アカウント画面に表示される「お問い合わせ用 ID」をお知らせください）</li>
-</ol>`,
+</ol>
+</article>`,
     200,
     undefined,
     { wide: true },
@@ -214,6 +475,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
   return saasPage(
     "プライバシーポリシー | ごまめし",
     `${topNav}
+<article class="legal-article">
 <h1>プライバシーポリシー</h1>
 <p class="muted">制定日: ${LEGAL_EFFECTIVE_DATE}</p>
 <p>ごまめし運営者（以下「運営者」といいます）は、食事記録 MCP サーバーサービス「ごまめし」のホスティング版（SaaS、以下「本サービス」といいます）における利用者情報の取扱いについて、次のとおりプライバシーポリシーを定めます。</p>
@@ -278,7 +540,8 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 
 <h2>8. ポリシーの変更およびお問い合わせ窓口</h2>
 <p>運営者は、法令の改正やサービス内容の変更に応じて本ポリシーを改定することがあります。重要な変更がある場合は本サービス上でお知らせします。</p>
-<p>個人情報の取扱いに関するお問い合わせ窓口: ${contactHtml(cfg.supportEmail)}（ご本人確認のため、アカウント画面に表示される「お問い合わせ用 ID」をお知らせください）</p>`,
+<p>個人情報の取扱いに関するお問い合わせ窓口: ${contactHtml(cfg.supportEmail)}（ご本人確認のため、アカウント画面に表示される「お問い合わせ用 ID」をお知らせください）</p>
+</article>`,
     200,
     undefined,
     { wide: true },
@@ -334,11 +597,13 @@ export function tokushohoPage(cfg: PublicSiteConfig): Response {
   return saasPage(
     "特定商取引法に基づく表記 | ごまめし",
     `${topNav}
+<article class="legal-article">
 <h1>特定商取引法に基づく表記</h1>
 <dl class="legal">
 ${rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${v}</dd>`).join("\n")}
 </dl>
-${omissionNote}`,
+${omissionNote}
+</article>`,
     200,
     undefined,
     { wide: true },
@@ -350,7 +615,9 @@ export function registerPublicRoutes(app: Hono<PublicEnv>): void {
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     const mode = appMode(c.env);
     if (mode === "selfhost") return c.notFound();
-    if (mode === null) return page("ごまめし", "<p>現在ご利用いただけません。しばらくしてからお試しください。</p>", 503);
+    if (mode === null) {
+      return page("ごまめし", '<div class="box"><p>現在ご利用いただけません。しばらくしてからお試しください。</p></div>', 503);
+    }
     await next();
   };
   app.use("/terms", saasOnly);
