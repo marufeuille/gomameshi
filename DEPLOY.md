@@ -391,7 +391,7 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 
 MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI のコネクタ設定にこの URL を入れると、同意画面（Access でサインイン）を経て接続される。
 
-認可コードを返せるのは `REDIRECT_URI_ALLOWLIST` に載っている戻り先（Claude・ChatGPT）とループバック（ローカルの MCP クライアント）だけ。ほかの AI を使うときは、その AI のコールバック URL を足す。
+認可コードを返せるのは `REDIRECT_URI_ALLOWLIST` に載っている戻り先（Claude・ChatGPT・Gemini）とループバック（ローカルの MCP クライアント）だけ。ほかの AI を使うときは、その AI のコールバック URL を足す。
 
 ## 初期データ
 

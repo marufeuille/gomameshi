@@ -156,6 +156,13 @@ describe("helpers", () => {
     const list = env.REDIRECT_URI_ALLOWLIST;
     expect(isAllowedRedirect("https://claude.ai/api/mcp/auth_callback", list)).toBe(true);
     expect(isAllowedRedirect("https://chatgpt.com/connector/oauth/abc123", list)).toBe(true);
+    expect(
+      isAllowedRedirect(
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-52e2fd82ab4ecfcbdfe62703",
+        list,
+      ),
+    ).toBe(true);
+    expect(isAllowedRedirect("https://oauth-redirect.googleusercontent.com/r/other-app", list)).toBe(false);
     expect(isAllowedRedirect("http://127.0.0.1:33418/callback", list)).toBe(true);
     expect(isAllowedRedirect("http://localhost:7777/oauth/callback", list)).toBe(true);
     expect(isAllowedRedirect("https://evil.example/api/mcp/auth_callback", list)).toBe(false);
