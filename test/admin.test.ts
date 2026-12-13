@@ -53,10 +53,19 @@ let subscriptions: FakeSub[] = [];
 let failCustomers = new Set<string>();
 let stripeDown = false;
 
+// The operator alert webhook (ALERT_WEBHOOK_URL), answered in the same mock.
+const ALERT_URL = "https://alert.invalid/hook";
+let alertPosts: Record<string, unknown>[] = [];
+let alertStatus = 204;
+
 const realFetch = globalThis.fetch;
 beforeAll(() => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
+    if (url.href === ALERT_URL) {
+      alertPosts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(null, { status: alertStatus });
+    }
     if (url.origin !== "https://api.stripe.com") return realFetch(input, init);
 
     const method = init?.method ?? "GET";
@@ -113,6 +122,8 @@ beforeEach(() => {
   subscriptions = [];
   failCustomers = new Set();
   stripeDown = false;
+  alertPosts = [];
+  alertStatus = 204;
 });
 
 // ---------------------------------------------------------------- helpers
@@ -340,6 +351,7 @@ describe("admin access control and general user isolation", () => {
     const user = await newUser();
     expect((await adminCall("GET", `/admin/accounts/${user.account.id}`, undefined, ADMIN_TOKEN, env)).status).toBe(404);
     expect((await adminCall("POST", "/admin/cron/purge", {}, ADMIN_TOKEN, env)).status).toBe(404);
+    expect((await adminCall("POST", "/admin/alert/test", {}, ADMIN_TOKEN, env)).status).toBe(404);
     const importPath = `/admin/accounts/${user.account.id}/import`;
     expect((await adminCall("POST", importPath, { source: "selfhost" }, ADMIN_TOKEN, env)).status).toBe(404);
 
@@ -358,6 +370,7 @@ describe("admin access control and general user isolation", () => {
       ["GET", `/admin/accounts/${user.account.id}`, undefined],
       ["POST", "/admin/invites", {}],
       ["POST", "/admin/cron/purge", { dryRun: true }],
+      ["POST", "/admin/alert/test", {}],
       ["GET", "/admin/audit-logs", undefined],
       ["POST", `/admin/accounts/${user.account.id}/import`, { source: "selfhost" }],
     ] as const) {
@@ -940,5 +953,35 @@ describe("daily auto-purge Cron and dry-run", () => {
     expect((await readAccount(env.DB, okUser2.account.id))!.billingStatus).toBe("deleted");
     const todayKey = `control/${new Date().toISOString().slice(0, 10)}.json`;
     expect(await env.BACKUPS.get(todayKey)).not.toBeNull();
+  });
+});
+
+describe("alert channel check", () => {
+  const alertEnv = { ...saasEnv, ALERT_WEBHOOK_URL: ALERT_URL } as Env;
+
+  it("posts a test alert the operator can recognise as a test", async () => {
+    const res = await adminCall("POST", "/admin/alert/test", {}, ADMIN_TOKEN, alertEnv);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ delivered: true });
+
+    expect(alertPosts).toHaveLength(1);
+    expect(alertPosts[0]!.event).toBe("test");
+    expect(String(alertPosts[0]!.content)).toContain("通知の確認");
+  });
+
+  it("says the webhook is unset rather than reporting success", async () => {
+    const res = await adminCall("POST", "/admin/alert/test", {}, ADMIN_TOKEN, saasEnv);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "alert_not_configured" });
+    expect(alertPosts).toEqual([]);
+  });
+
+  it("reports a webhook that refuses, without leaking the URL", async () => {
+    alertStatus = 500;
+    const res = await adminCall("POST", "/admin/alert/test", {}, ADMIN_TOKEN, alertEnv);
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toEqual({ error: "alert_failed" });
+    expect(JSON.stringify(body)).not.toContain("alert.invalid");
   });
 });
