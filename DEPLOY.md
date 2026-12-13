@@ -10,10 +10,19 @@
 
 | 環境 | Worker | 設定 | URL | デプロイ |
 |---|---|---|---|---|
-| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル | `https://gomameshi.marufeuille.workers.dev` | 手動（`target: production`） |
+| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル（`APP_MODE=saas`） | `https://gomameshi.app` | 手動（`target: production`） |
 | dev | `gomameshi-dev` | `wrangler.jsonc` の `env.dev`（`APP_MODE=saas`） | `https://gomameshi-dev.marufeuille.workers.dev` | `main` へのマージで自動 |
 
 dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ごとに別なので、dev から本番のデータには触れない。dev のデータは使い捨てでよい。
+
+### カスタムドメイン（`gomameshi.app`）
+
+本番は `gomameshi.app` だけで公開し、`workers_dev` を `false` にして `gomameshi.marufeuille.workers.dev` を閉じている（`workers_dev` は継承されるキーなので、`env.dev` には `true` を明示して dev の `workers.dev` URL を残している）。Cloudflare 側は手作業:
+
+1. ダッシュボードにゾーン `gomameshi.app` を追加し、レジストラのネームサーバーを Cloudflare のものに向ける（伝播待ち）。
+2. Worker `gomameshi` の Settings → Domains & Routes で `gomameshi.app` をカスタムドメインとして割り当てる（DNS レコードと証明書は Cloudflare が作る）。`www` を使う場合も同様に割り当てるか、リダイレクトルールを作る。
+3. SSL/TLS → Edge Certificates で HSTS を有効にする（アプリも HTML 応答に `Strict-Transport-Security` を付けているが、ゾーン全体に効かせるならこちら。`preload` リストへの登録は、しばらく運用して問題が無いのを確かめてから）。
+4. Google の OAuth クライアントの承認済みリダイレクト URI を `https://gomameshi.app/auth/google/callback` に、Stripe の Webhook エンドポイントを `https://gomameshi.app/webhooks/stripe` に更新する。
 
 ### dev のシークレット
 
@@ -24,8 +33,9 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 - `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID` / `PLAN_MONTHLY_YEN`（`290`）
 - `ADMIN_API_TOKEN`（任意。32文字以上のランダム値。`/admin/*` と `scripts/admin.ts` を使う場合）
 - `SUPPORT_EMAIL`（任意。`/terms`・`/privacy`・`/tokushoho`・`/account` の連絡先表示用）
+- `ALERT_WEBHOOK_URL`（任意。日次 Cron の失敗などを知らせる先。未設定なら通知しない）
 
-dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブがデプロイの前に当てる。
+管理用 D1 のマイグレーションは、`deploy-dev`／`deploy` の各ジョブが Worker のデプロイ前に当てる（dev は `--env dev`、本番はトップレベル）。
 
 データは利用者ごとの Durable Object（`UserDb`、SQLite）にある。スキーマのマイグレーションは Worker に同梱され、各 UserDb が起動時に未適用分だけ当てるので、デプロイ時の手順は無い。
 
@@ -40,7 +50,7 @@ dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブが�
 | `selfhost`（既定。未設定・空も同じ） | 持ち主1人（Workers Free プラン可） | Cloudflare Access | UserDb `selfhost` 1つ |
 | `saas` | Google でサインインした人 | Google ログイン＋ブラウザのセッション | 利用者ごとの UserDb ＋ 管理用 D1（`DB`） |
 
-それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` のトップレベルは `selfhost`、`env.dev` は `saas` の設定。以下、「saas モードで動かす」まではセルフホストの手順。
+それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` はトップレベル（本番）も `env.dev` も `saas` の設定（本番へのデプロイは手動の `target: production` だけなので、`main` にマージしただけでは本番には出ない）。セルフホストで使う場合は、トップレベルの `APP_MODE` を `"selfhost"` に戻す。以下、「saas モードで動かす」まではセルフホストの手順。
 
 2つのモードで同じ KV（`OAUTH_KV`）を使い回さない（モードを切り替えるときは KV も分ける）。
 
@@ -59,21 +69,41 @@ API トークンの権限:
 
 ### Cloudflare のリソース（作成済み、ID は `wrangler.jsonc`）
 
-- KV `gomameshi-oauth`（OAuth のクライアント・トークン）
+- KV `gomameshi-saas-oauth`（OAuth のクライアント・トークン。selfhost 時代の `gomameshi-oauth` とは別にしてある）
+- D1 `gomameshi-control`（saas の管理用。アカウント・試用の記録・セッション。`migrations_dir` は `drizzle-control`）
 - R2 `gomameshi-backups`（毎日 03:00 JST に UserDb の全テーブルの JSON。90日で消える）
 - Durable Object `UserDb`（`wrangler.jsonc` の `migrations` で SQLite バックエンドとして宣言。Workers Free プランでも動く）
 
-### Cloudflare Access（同意画面の本人確認）
+### Cloudflare Access
 
-デプロイのたびに `scripts/ensure-access.mjs` が次を確かめ、無ければ作る。
+デプロイのたびに `scripts/ensure-access.mjs` が次を確かめ、無ければ作る。共通して作るのは
 
 - ログイン方法（無ければ One-time PIN）
 - アカウントの Super Administrator だけを通す Access ポリシー
-- `<MCP のホスト>/authorize` だけを守る Access アプリケーション
 
-できた Access のチーム名と AUD は、`wrangler deploy --var` で Worker に渡す。Zero Trust の初期設定（チーム名の作成）だけはダッシュボードで1回必要で、それが無いあいだは同意画面が全員を拒否する（どの AI も接続できない）。
+で、そのうえで対象ごとに別のアプリケーションを作る。対象は `--env dev` で選ぶ（既定は production）。
 
-`/mcp`・`/token`・`/register`・`/.well-known/*` は Access に入れない（入れると OAuth が通らない）。
+| 対象 | 守るもの |
+| --- | --- |
+| production（selfhost） | `<MCP のホスト>/authorize` だけ。同意画面の本人確認。Worker 側も Access の JWT を検証する（`server/src/access.ts`） |
+| production（saas） | なし。Google でサインインするので、`/authorize` を Access に入れると全利用者が締め出される |
+| dev | ホスト全体。ただし機械が叩くパスは bypass で開ける |
+
+Zero Trust の初期設定（チーム名の作成）だけはダッシュボードで1回必要。selfhost でそれが無いあいだは同意画面が全員を拒否する（どの AI も接続できない）。できた Access のチーム名と AUD は `wrangler deploy --var` で Worker に渡す（selfhost でのみ使う）。
+
+**Access に入れてはいけないパス**: `/mcp`・`/token`・`/register`・`/.well-known/*`・`/webhooks/stripe`。AI クライアントのサーバーと Stripe がブラウザなしで叩くので、入れると OAuth と Webhook が通らない。
+
+#### dev を自分以外から見えなくする
+
+`gomameshi-dev` は `APP_MODE=saas` なので、URL を知った人が LP・規約・月額表示を開けてしまい、テスト用 Stripe のまま登録もできてしまう。そこで dev では**ホスト全体を Access で守り、上の5パスだけを bypass のアプリケーションで開ける**。Access は一致するアプリケーションのうち最も具体的なものを選ぶので、パス付きの bypass がホスト全体の保護に優先する。
+
+守るパスを列挙するのではなくホストを守って穴を開けているのは、あとからページを足したときに既定で非公開になるようにするため。列挙する形だと、新しいページが黙って公開される。
+
+Worker 単位の Access（`destinations` の `type: "worker"`）は使わない。`/mcp` ごと塞がるうえ、Worker 単位のポリシーは WebSocket を 403 にする。
+
+CI では `deploy-dev` ジョブの `Ensure Cloudflare Access protects dev` が実行する。`continue-on-error: true` なのでデプロイ自体は止まらないが、**初回は必ずジョブの注釈（`::error::`）を確認すること**。ここが黙って失敗していると、守れているつもりで dev が公開されたままになる。API トークンに Zero Trust（Access）の権限が要る。
+
+補助として dev だけ `X-Robots-Tag: noindex, nofollow` を返す（`env.dev.vars` の `SITE_NOINDEX`）。本番の vars には置かないので本番には付かない。
 
 ## saas モードで動かす
 
@@ -94,6 +124,7 @@ Google でサインインした誰でも使えるようにする。メールア�
    | `SESSION_SECRET` | 32文字以上のランダム値（`openssl rand -hex 32`）。サインイン途中の状態 Cookie の暗号化とフォームの CSRF トークンに使う |
    | `TRIAL_HASH_PEPPER` | 32文字以上のランダム値。Google の `sub` のハッシュ鍵。**後から変えない**（変えると全アカウント・トライアル履歴・締め出しが引けなくなる） |
    | `ADMIN_API_TOKEN` | 任意。32文字以上のランダム値（`openssl rand -hex 32`）。`/admin/*` と `scripts/admin.ts` で使う（未設定時は `/admin/*` が 503） |
+   | `ALERT_WEBHOOK_URL` | 任意。運用者向け通知の送り先（下の「気づく仕組み」） |
 
    上の必須4つ（`GOOGLE_CLIENT_ID`〜`TRIAL_HASH_PEPPER`）のどれかが欠けているあいだ、サインイン・同意画面・`/mcp` は 503 を返す。`ACCESS_DEV_BYPASS` は saas モードでは効かない。
 4. `/authorize` に Cloudflare Access を被せない（`scripts/ensure-access.mjs` は `APP_MODE=saas` なら何もしない）。
@@ -225,6 +256,7 @@ bun scripts/admin.ts audit [--limit 50]
 ```
 
 - **BAN（`ban`）**: `blocked_subjects` に `sub_hash` を登録して即時に新規登録・サインイン・`/mcp` を遮断したうえで、Stripe サブスクを即時解約し、`UserDb`・セッション・OAuth グラントを削除する。
+- **記録の取り込み（`POST /admin/accounts/<users.id>/import`）**: 空の `UserDb` にスナップショットを流し込む。`selfhost` 時代の記録を本人の saas アカウントへ移すための入口（`scripts/admin.ts` にはまだコマンドがないので curl で叩く）。移行元は `{"source":"selfhost"}`（Durable Object から Durable Object へ直接コピーするので、スナップショットが HTTP ボディに収まる必要がない）か `{"snapshot": <`/account/export` の JSON>}` のどちらか一方。移行元に指定できる名前は `selfhost` だけで、ほかのアカウントの UUID は 400（`invalid_source`）で拒否する。取り込み先にすでに記録があるときは 409（`target_not_empty`）で、既存データは一切触らない。
 - **監査ログ**: すべての管理操作は管理用 D1 の `admin_audit_logs` と構造化ログ（`msg: "admin action"`）へ記録する（招待コード平文や `sub_hash` は記録しない）。
 
 ### 日次 Cron・自動削除・バックアップと復旧
@@ -246,13 +278,95 @@ bun scripts/restore-control-sql.ts control-2026-12-12.json > restore.sql
 bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 ```
 
+### レート制限
+
+| 限度 | 単位 | 対象 |
+| --- | --- | --- |
+| `MCP_LIMITER` 120/分 | OAuth グラント（利用者×クライアント） | `/mcp` の全リクエスト |
+| `MCP_WRITE_LIMITER` 30/分 | OAuth グラント | 書き込みツールだけ |
+| `AUTH_LIMITER` 20/分 | 呼び出し元の IP | `/auth/*`（Google サインイン） |
+| `REGISTER_LIMITER` 20/分 | 呼び出し元の IP | `/register`（動的クライアント登録） |
+
+`/mcp` はトークンが要るのでグラント単位で数えられるが、サインインと登録はトークンが無い段階なので IP で数える（`CF-Connecting-IP`。Cloudflare がエッジで付け直すので、クライアントが詐称しても上書きされる）。`wrangler dev` とテストではこのヘッダーが無く、その場合は数えずに通す（全員で1つのバケツを共有するほうが害が大きいため）。IP は個人情報なのでログには出さず、「どの限度が効いたか」だけを `rate limited` に記録する。
+
+`/register` がゆるいのは、AI クライアントのサーバーが叩くので複数の利用者が同じ IP を共有しうるため。本物のトラフィックが当たらない水準にしてある。
+
+**これで止まらないもの**: Cloudflare の数え方は**ロケーション単位**で全体ではないので、実際の上限は「限度 × 攻撃者が到達するロケーション数」になる。また `period` は 10 秒か 60 秒しか選べないので、1 分より長い窓は表現できない。したがって**時間をかけて多数の IP から無料トライアルを取り続ける行為は止まらない**。トライアルの判定は `HMAC(Google sub)` だけなので、そこを塞ぐにはレート制限ではなく Turnstile か別のフィンガープリントが要る。
+
+### 気づく仕組み（運用者向け通知）
+
+誰も見ていないところで動くのは日次 Cron（03:00 JST）と Stripe の Webhook の2つ。どちらも失敗が黙って過ぎる。とくに削除が走らないと、**規約に書いた削除予定日を過ぎても利用者のデータが残る**（バグではなく、利用者に伝えた内容との齟齬になる）。
+
+`ALERT_WEBHOOK_URL` を入れると、次のときに POST する。未設定なら何も送らない（入れていないデプロイの挙動は従来どおり）。
+
+| 通知 | いつ |
+| --- | --- |
+| `cron_failed` | 日次 Cron が例外で終わったとき。`APP_MODE` が不正、saas の設定不足、バックアップ失敗を含む |
+| `purge_failed` | 猶予期間切れの削除に失敗した件数が 1 以上 |
+| `purge_backlog` | 1 回の上限（`DEFAULT_PURGE_BATCH_LIMIT` = 50）いっぱいまで削除した＝滞留の疑い |
+| `second_live_subscription` | 同じアカウントに有効なサブスクリプションが2つ。Stripe で手動解約が要る（GOMA-215 の方針） |
+
+本文は JSON で、`content`（Discord が読む）と `text`（Slack が読む）に同じ一文が入る。`event` と `detail` も入っているので、他の受け口でも扱える。**Discord か Slack の Incoming Webhook の URL をそのまま入れれば動く。**
+
+性質として決めてあること。
+
+- **呼び出し元を巻き込まない**: 通知が失敗しても例外にしない。壊れた Webhook のせいで Stripe の Webhook が失敗扱いになると、Stripe が再送を始めて事態が悪くなる。タイムアウトは3秒
+- **URL はログに出さない**。シークレットなので、失敗時もステータスだけ残す
+- Cron は通知を送ったあと、**例外は再送出する**。Cloudflare 側でも失敗として記録されるようにするため
+- `purge_failed` が出たときは `cron_failed` を重ねて送らない（同じ事象に2通来ないように）
+
+通知先は外部サービスなので、`second_live_subscription` にはアカウント ID（`/account` の「お問い合わせ用 ID」と同じ値）が入る。手で解約する先を特定するのに要るため。送り先は自分だけが読めるチャンネルにすること。
+
+### 決済に失敗したあとの扱い（`past_due`）
+
+更新の決済が失敗すると Stripe はサブスクリプションを `past_due` にし、再試行する。ごまめしは **`past_due` の間も `/mcp` を使えるままにしている**。Stripe 自身もこの運用を勧めている（"revoke access for `unpaid` or `canceled` subscriptions and allow a grace period for `past_due` subscriptions"）。カードの期限切れのような直る理由で、記録の途中に締め出されないため。規約 第4条第5項に記載済み。
+
+再試行が尽きたあとの扱いは **Stripe ダッシュボードの設定** で決まる。4つの選択肢に対してコードがどう動くか。
+
+| Stripe の設定 | サブスクの状態 | ごまめしの扱い |
+| --- | --- | --- |
+| Cancel the subscription | `canceled` | 利用停止（`billingStatusOf` → `canceled`） |
+| Mark the subscription as unpaid | `unpaid` | 利用停止（同上） |
+| Pause the subscription | `paused` | 利用停止（同上） |
+| **Leave the subscription past-due** | `past_due` のまま | **利用できたまま。止まらない** |
+
+**「Leave the subscription past-due」を選んではいけない。** この設定だけは、`past_due` が永久に続くためごまめし側でも止まらず、未払いのまま使い続けられる。規約第4条第5項の「サブスクリプションが終了した時点をもって利用停止」という前提も成り立たなくなる。**「Cancel the subscription」にすること。**
+
+あわせて確認する設定が2つ。
+
+- **再試行の期間**: 1週間・2週間・3週間・1か月・2か月から選ぶ（既定の推奨は2週間で8回）。長くするほど未払いで使える期間が伸びる
+- **Subscription status resolution**: `All invoices` を勧める。既定の `Most recent invoice` だと、古い請求を未払いのまま新しい請求を払えば `active` に戻る
+
+### 書き出し（`exportAll`）の上限
+
+`exportAll()` は1人分の全テーブルを1つの値にして返す。頭打ちになるのは **Worker のメモリ（128 MiB）ではなく、Durable Object の RPC が1つの戻り値に課す 32 MiB の上限**。メモリに余裕があってもここで先に止まる。
+
+実測（`test/exportSize.test.ts` が同じ値を見張っている）。
+
+| 指標 | 実測値 |
+| --- | --- |
+| `meal_logs` 1行あたりの JSON | 約 505 バイト |
+| `meal_logs` 1行あたりの RPC シリアライズ後 | 約 444 バイト |
+| 通ることを確認した行数 | 70,000 行（RPC で約 31 MiB） |
+| 落ちることを確認した行数 | 150,000 行（`Serialized RPC arguments or return values are limited to 32MiB`） |
+
+つまり限界は **`meal_logs` 約 75,000 行**。1日10品を記録し続けて 20 年以上にあたるので、当面は届かない。
+
+この境界を通る経路は3つ。どれも同じ上限を共有する。
+
+1. `/account/export`（saas・利用者1人分）
+2. `backupUserDb()`（selfhost の日次バックアップ）
+3. `POST /admin/accounts/:id/import` の `source: selfhost`（**書き出しと読み込みで2回跨ぐ**）
+
+**直すときに間違えやすい点**: Worker からのレスポンスをストリーミングにしても効かない。詰まるのは DO → Worker の境界なので、効くのは `exportAll()` をテーブルごと・オフセットごとに分けるか、DO から `ReadableStream` を返す形にするかのどちらか。
+
 ### 監視用ログメッセージ（Observability）
 
 `wrangler.jsonc` で Workers Observability（ログ・トレース）が有効になっており、主要な事象は次の JSON 構造化ログ（`msg` フィールド）で出力される。
 
 - Cron・バックアップ: `daily maintenance`, `control backup done`, `control backup failed`, `grace purge failed`, `purge failed`, `grace purge skipped: live stripe subscription`, `backup done`
 - Stripe Webhook: `stripe event`, `stripe event anomaly`（`customer_mismatch` / `no_account`）, `stripe event failed`, `stripe webhook invalid signature`
-- レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write"`）, `admin unauthorized`, `admin action`, `unhandled error`
+- レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write" | "auth" | "register"`）, `admin unauthorized`, `admin action`, `unhandled error`
 
 ## AI からつなぐ
 
@@ -274,6 +388,32 @@ MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI の
 - 取り込みは1トランザクションで、行数・日ごとの合計（kcal・PFC・食塩）・食品ごとの使用回数が移行前と一致しなければ全体を取り消し、`/mcp` はエラーを返し続ける（旧 D1 は読むだけで書き換えない）。
 - 事前に確かめるには、R2 のバックアップ（`d1/YYYY-MM-DD.json`）を落として `bun scripts/migrate-d1-to-do.ts <file>` を実行する（何も書き込まない）。
 - 移行を確かめたら `LEGACY_DB` のブロックを `wrangler.jsonc` から外してよい。
+
+## selfhost から saas へ切り替えるとき（オーナー本人の記録の移動）
+
+`APP_MODE` を `selfhost` から `saas` に切り替えると、オーナーも Google サインインで新しい UUID のアカウントになり、それまでの記録が入った `UserDb("selfhost")` はどのアカウントからも参照されなくなる（データは消えない）。本人のアカウントへ移すには、切替デプロイのあとに一度だけ管理 API の `import` を実行する。
+
+1. saas モードでデプロイしたあと、Google でサインインしてアカウントを作る（まだ何も記録しない。`UserDb` が空でないと取り込みは拒否される）。
+2. 自分の `users.id` を調べる。`/account` 画面か、管理 API の `GET /admin/accounts/<id>` で確かめる。
+3. 取り込みを実行する（下の curl）。応答は取り込んだテーブルごとの行数。
+4. AI から `get_daily_summaries` を呼び、従来の記録が返ることを確かめる。
+
+```sh
+# 1. 取り込み（移行元は selfhost のみ許可。:id は自分の users.id）
+curl -sS -X POST "https://gomameshi.app/admin/accounts/$USER_ID/import" \
+  -H "authorization: Bearer $GOMAMESHI_ADMIN_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"source":"selfhost","reason":"APP_MODE switch"}'
+
+# 2. 取り込み結果（監査ログ）の確認
+curl -sS "https://gomameshi.app/admin/audit-logs?limit=5" \
+  -H "authorization: Bearer $GOMAMESHI_ADMIN_TOKEN"
+```
+
+- 取り込みは1トランザクションで、行数・日ごとの合計（kcal・PFC・食塩）・食品ごとの使用回数が一致しなければ全体を取り消す（D1 からの移行と同じ検証）。
+- 移行元（`UserDb("selfhost")`）は読むだけで消さない。移動を確かめたあとも、しばらくは残しておいてよい。
+- すでに記録があるアカウントには取り込めない（409 `target_not_empty`）。やり直したいときは、先に `/account` から退会してアカウントを作り直す。
+- R2 のバックアップ（`do/selfhost/YYYY-MM-DD.json`）やブラウザから落とした `/account/export` の JSON から戻すこともできる。その場合は `{"snapshot": <JSON>}` をボディに入れる（大きいファイルは Worker のボディ上限に当たるので、原則 `{"source":"selfhost"}` を使う）。
 
 ## 目標値の初期設定
 

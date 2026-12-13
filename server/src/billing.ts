@@ -22,6 +22,7 @@
 // never overwrites the account's current one, a canceled subscription
 // never comes back to life, and deleted or comped accounts are left alone.
 
+import { sendAlert } from "./alert";
 import {
   ACCOUNT_COLUMNS,
   DAY_MS,
@@ -330,6 +331,13 @@ export async function applySubscription(
       if (!LIVE.has(sub.status)) return "other_subscription";
       if (row.stripe_subscription_id != null && (row.billing_status === "active" || row.billing_status === "past_due")) {
         console.warn(JSON.stringify({ msg: "second live subscription", user: row.id, current: row.stripe_subscription_id, other: sub.id }));
+        // Decided in GOMA-215: cancel the extra one by hand. That only works
+        // if someone hears about it, so this is not left to the log alone.
+        await sendAlert("second_live_subscription", {
+          user: row.id,
+          current: row.stripe_subscription_id,
+          other: sub.id,
+        });
         return "other_subscription";
       }
     }

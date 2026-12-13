@@ -23,6 +23,8 @@ import { deniedMessage, mcpAccess, settleAccount } from "./billing";
 import { appMode, billingConfig, saasConfig, type AppEnv } from "./config";
 import { refuseToolCalls } from "./mcpGate";
 import { runDailyMaintenance } from "./purge";
+import { sendAlert } from "./alert";
+import { rateLimitPublic } from "./rateLimit";
 import { stripeClient } from "./stripe";
 import { createAuthApp, createOAuthOptions, type AuthProps } from "./oauth";
 import { SELFHOST_USER } from "./userDb";
@@ -115,8 +117,36 @@ options = createOAuthOptions(authApp, mcpApi, globalEnv.MCP_RESOURCE_URL);
 const provider = new OAuthProvider(options);
 
 export default {
-  fetch: (request, env, ctx) => provider.fetch(request, env, ctx),
+  async fetch(request, env, ctx) {
+    // Before the router: /auth/* and /register are reachable with no token,
+    // so the per-grant limiter on /mcp cannot cover them.
+    const limited = await rateLimitPublic(request, env);
+    if (limited) return limited;
+    return provider.fetch(request, env, ctx);
+  },
   async scheduled(_controller, env) {
+    // Nobody is watching the Cron: whatever goes wrong, tell the operator
+    // before letting the invocation fail.
+    try {
+      await runScheduled(env);
+    } catch (e) {
+      if (!(e instanceof AlertedError)) {
+        await sendAlert("cron_failed", { error: e instanceof Error ? e.message : String(e) }, env as AppEnv);
+      }
+      throw e;
+    }
+  },
+} satisfies ExportedHandler<Env>;
+
+/**
+ * An error the operator has already been told about in a more specific
+ * alert, so the wrapper above does not send a second, vaguer one.
+ */
+class AlertedError extends Error {}
+
+/** The daily job: billing settlement, purges, session cleanup, backups. */
+async function runScheduled(env: Env): Promise<void> {
+  {
     const mode = appMode(env);
     if (mode === "selfhost") {
       const result = await backupUserDb(env.USER_DB, SELFHOST_USER, env.BACKUPS);
@@ -125,13 +155,13 @@ export default {
     }
     if (mode === null) {
       console.error(JSON.stringify({ msg: "cron skipped: invalid APP_MODE", mode: env.APP_MODE }));
-      return;
+      throw new Error(`cron skipped: invalid APP_MODE ${env.APP_MODE}`);
     }
 
     const cfg = saasConfig(env as AppEnv);
     if (!cfg.ok) {
       console.error(JSON.stringify({ msg: "daily maintenance skipped: saas settings missing", missing: cfg.missing }));
-      return;
+      throw new Error(`daily maintenance skipped: saas settings missing (${cfg.missing.join(", ")})`);
     }
 
     const now = Date.now();
@@ -158,10 +188,19 @@ export default {
       );
     }
 
-    if (backupErr) throw backupErr;
+    // A purge that did not happen means data outliving the deletion date the
+    // terms promise, so it gets its own message rather than a generic one.
     const failures = maintenance.gracePurges.failed + maintenance.pendingPurges.failed;
     if (failures > 0) {
-      throw new Error(`daily maintenance completed with ${failures} purge failure(s)`);
+      await sendAlert("purge_failed", { failed: failures, ids: maintenance.gracePurges.ids }, env as AppEnv);
+    } else if (maintenance.gracePurges.done >= maintenance.limit) {
+      // The batch filled up, so there may be more accounts still waiting.
+      await sendAlert("purge_backlog", { limit: maintenance.limit }, env as AppEnv);
     }
-  },
-} satisfies ExportedHandler<Env>;
+
+    if (backupErr) throw backupErr;
+    if (failures > 0) {
+      throw new AlertedError(`daily maintenance completed with ${failures} purge failure(s)`);
+    }
+  }
+}

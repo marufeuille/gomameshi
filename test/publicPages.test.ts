@@ -150,6 +150,15 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("ハッシュ値");
     expect(html).toContain("直近 1 か月間");
     expect(html).toContain("故意または重過失");
+
+    // Shutting the service down: notice period, pro-rated refund of the unused
+    // term, and the window to export before the data goes.
+    expect(html).toContain("提供の終了の予告");
+    expect(html).toContain("終了日の 30 日前までに");
+    expect(html).toContain("未経過分の料金を日割りで計算して返金します");
+    expect(html).toContain("第4条第4項の返金に関する定めは、この場合には適用しません");
+    expect(html).toContain("第8条第4項に定める場合を除き行いません");
+    expect(html).toContain("終了日から 30 日が経過した時点");
     expectFooterLinks(html);
   });
 
@@ -170,6 +179,48 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("最大 90 日間");
     expect(html).toContain("代替措置として本サービス上での公表");
     expectFooterLinks(html);
+  });
+
+  it("serves /privacy with the disclosure-request procedure and the cross-border transfer notice", async () => {
+    const res = await call("/privacy", {}, { ...saasEnv, SUPPORT_EMAIL: "help@example.com" } as Env);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    // Disclosure etc. requests (開示等の請求).
+    expect(html).toContain("開示等の請求の手続き");
+    expect(html).toContain("利用目的の通知");
+    expect(html).toContain("訂正・追加・削除");
+    expect(html).toContain("利用停止・消去");
+    expect(html).toContain("第三者提供に係る記録の開示");
+    expect(html).toContain('href="mailto:help@example.com"');
+    expect(html).toContain("お問い合わせ用 ID");
+    expect(html).toContain("Google アカウントのメールアドレスからご送信");
+    expect(html).toContain("<strong>手数料</strong>: 無料です。");
+    expect(html).toContain("1 か月以内を目安");
+    // Cloudflare はクラウド例外（提供にも委託にも当たらない）、Stripe と Google は
+    // 外国にある第三者への提供。ここを取り違えると法28条の同意の要否が変わる。
+    expect(html).toContain("「提供」にも「委託」にも当たらない");
+    expect(html).toContain("外国にある第三者への提供</strong>に当たります");
+    expect(html).toContain("外的環境の把握");
+    expect(html).toContain("/account/export");
+    expect(html).toContain("/account/delete");
+
+    // Transfers to third parties in a foreign country (外国にある第三者への提供).
+    expect(html).toContain("外国にある第三者への提供");
+    expect(html).toContain("外国（米国）にある事業者");
+    expect(html).toContain("Cloudflare, Inc.");
+    expect(html).toContain("Stripe, Inc.");
+    expect(html).toContain("Google LLC");
+    expect(html).toContain("外国にある第三者への提供についての考え方");
+    expect(html).toContain("所在国の制度");
+    expect(html).toContain("遅滞なく回答");
+
+    // The contact address stays a placeholder when SUPPORT_EMAIL is unset.
+    const noEmail = await call("/privacy");
+    const noEmailHtml = await noEmail.text();
+    expect(noEmailHtml).toContain("開示等の請求の手続き");
+    expect(noEmailHtml).toContain("準備中");
+    expect(noEmailHtml).not.toContain("mailto:");
   });
 
   it("serves /tokushoho with request-disclosure defaults and optional env overrides escaped", async () => {

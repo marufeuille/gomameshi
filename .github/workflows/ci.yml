@@ -66,6 +66,10 @@ jobs:
           bun-version-file: package.json
       - if: steps.ready.outputs.ok == 'true'
         run: bun install --frozen-lockfile
+      - name: Ensure Cloudflare Access protects dev
+        if: steps.ready.outputs.ok == 'true'
+        continue-on-error: true
+        run: node scripts/ensure-access.mjs --env dev
       - name: Apply control database migrations
         if: steps.ready.outputs.ok == 'true'
         run: bunx wrangler d1 migrations apply DB --remote --env dev
@@ -116,6 +120,9 @@ jobs:
         if: steps.ready.outputs.ok == 'true'
         continue-on-error: true
         run: node scripts/ensure-access.mjs
+      - name: Apply control database migrations
+        if: steps.ready.outputs.ok == 'true'
+        run: bunx wrangler d1 migrations apply DB --remote
       - name: Ensure backups expire after 90 days
         if: steps.ready.outputs.ok == 'true'
         continue-on-error: true
@@ -130,10 +137,13 @@ jobs:
         env:
           ACCESS_TEAM_DOMAIN: ${{ steps.access.outputs.team_domain }}
           ACCESS_AUD: ${{ steps.access.outputs.aud }}
+          ACCESS_MODE: ${{ steps.access.outputs.mode }}
         run: |
           set -- 
           if [ -n "$ACCESS_TEAM_DOMAIN" ] && [ -n "$ACCESS_AUD" ]; then
             set -- --var "ACCESS_TEAM_DOMAIN:$ACCESS_TEAM_DOMAIN" --var "ACCESS_AUD:$ACCESS_AUD"
+          elif [ "$ACCESS_MODE" = "saas" ]; then
+            echo "::notice::saas mode; people sign in with Google and Access does not guard the consent page."
           else
             echo "::warning::Access is not configured; the consent page will refuse everyone until it is."
           fi

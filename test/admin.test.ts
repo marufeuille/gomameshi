@@ -11,6 +11,7 @@ import { inviteCodeHash } from "../server/src/invite";
 import { runDailyMaintenance } from "../server/src/purge";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
+import { USER_TABLES } from "../server/src/userMigrations";
 import worker from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -239,6 +240,77 @@ const userTables = (id: string) =>
       .map((r) => r.name),
   );
 
+let seedRpcId = 0;
+/**
+ * Calls one MCP tool straight inside a UserDb, to seed an object no account
+ * points at (the self-host object after APP_MODE flips to saas).
+ */
+async function seedTool(name: string, tool: string, args: unknown): Promise<void> {
+  const stub = env.USER_DB.get(env.USER_DB.idFromName(name));
+  const res = await stub.handleMcp(
+    new Request("https://test.example/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: ++seedRpcId,
+        method: "tools/call",
+        params: { name: tool, arguments: args },
+      }),
+    }),
+    { token: "seed", clientId: `seed-${name}`, scopes: ["read", "write"], extra: { props: { userId: name } } },
+  );
+  const text = await res.text();
+  if (text.includes('"isError":true')) throw new Error(`seeding ${tool} failed: ${text}`);
+}
+
+const jstToday = () =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(
+    new Date(),
+  );
+
+/** One MCP tool call through the Worker (/mcp), with its JSON result parsed. */
+async function mcpJson<T>(accessToken: string, tool: string, args: unknown): Promise<T> {
+  const res = await mcpCall(accessToken, "tools/call", { name: tool, arguments: args });
+  expect(res.status, `${tool} http status`).toBe(200);
+  const raw = await res.text();
+  const msg = (
+    res.headers.get("content-type")?.includes("text/event-stream")
+      ? raw
+          .split("\n")
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+          .find((m) => "result" in m || "error" in m)!
+      : (JSON.parse(raw) as Record<string, unknown>)
+  ) as { result?: { content: Array<{ text: string }>; isError?: boolean } };
+  const text = msg.result!.content[0]!.text;
+  if (msg.result!.isError === true) throw new Error(`${tool} failed: ${text}`);
+  return JSON.parse(text) as T;
+}
+
+/**
+ * Empties a UserDb's user tables without purging the object (the schema and
+ * the instance stay usable). Tests in this file share one storage stack, so
+ * the one object they all read as an import source is reset per test.
+ */
+const clearUserDb = (name: string) =>
+  runInDurableObject(env.USER_DB.get(env.USER_DB.idFromName(name)), async (_i, state) => {
+    for (const t of USER_TABLES) state.storage.sql.exec(`DELETE FROM "${t}"`);
+  });
+
+/** Rows this account's UserDb holds across every user table. */
+const userRowCount = (id: string) =>
+  runInDurableObject(env.USER_DB.get(env.USER_DB.idFromName(id)), async (_i, state) =>
+    USER_TABLES.reduce(
+      (n, t) => n + state.storage.sql.exec<{ n: number }>(`SELECT count(*) AS n FROM "${t}"`).one().n,
+      0,
+    ),
+  );
+
 async function makePaying(user: User): Promise<FakeSub> {
   const customer = `cus_${user.account.id}`;
   const sub: FakeSub = {
@@ -268,11 +340,14 @@ describe("admin access control and general user isolation", () => {
     const user = await newUser();
     expect((await adminCall("GET", `/admin/accounts/${user.account.id}`, undefined, ADMIN_TOKEN, env)).status).toBe(404);
     expect((await adminCall("POST", "/admin/cron/purge", {}, ADMIN_TOKEN, env)).status).toBe(404);
+    const importPath = `/admin/accounts/${user.account.id}/import`;
+    expect((await adminCall("POST", importPath, { source: "selfhost" }, ADMIN_TOKEN, env)).status).toBe(404);
 
     const noToken = { ...saasEnv, ADMIN_API_TOKEN: undefined } as unknown as Env;
     const shortToken = { ...saasEnv, ADMIN_API_TOKEN: "short" } as Env;
     expect((await adminCall("GET", `/admin/accounts/${user.account.id}`, undefined, ADMIN_TOKEN, noToken)).status).toBe(503);
     expect((await adminCall("POST", "/admin/invites", {}, ADMIN_TOKEN, shortToken)).status).toBe(503);
+    expect((await adminCall("POST", importPath, { source: "selfhost" }, ADMIN_TOKEN, noToken)).status).toBe(503);
   });
 
   it("rejects missing/wrong tokens, normal user session cookies, and MCP OAuth tokens", async () => {
@@ -284,6 +359,7 @@ describe("admin access control and general user isolation", () => {
       ["POST", "/admin/invites", {}],
       ["POST", "/admin/cron/purge", { dryRun: true }],
       ["GET", "/admin/audit-logs", undefined],
+      ["POST", `/admin/accounts/${user.account.id}/import`, { source: "selfhost" }],
     ] as const) {
       expect((await adminCall(method, path, body, null)).status, `${path} no auth`).toBe(401);
       expect((await adminCall(method, path, body, "b".repeat(48))).status, `${path} wrong token`).toBe(401);
@@ -516,6 +592,185 @@ describe("ban administration", () => {
     const retry = await adminCall("POST", `/admin/accounts/${user.account.id}/ban`, { reason: "retry" });
     expect(retry.status).toBe(200);
     expect(await userTables(user.account.id)).toEqual([]);
+  });
+});
+
+describe("account data import (selfhost object → saas account)", () => {
+  const SELFHOST = "selfhost";
+
+  beforeEach(() => clearUserDb(SELFHOST));
+
+  async function seedSelfhost(date: string): Promise<void> {
+    await seedTool(SELFHOST, "set_target", {
+      effectiveDate: date,
+      kcal: 2000,
+      proteinG: 100,
+      fatG: 60,
+      carbsG: 250,
+    });
+    await seedTool(SELFHOST, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [{ type: "food", foodId: 1_012_004, quantity: 1, unit: "個" }],
+    });
+    await seedTool(SELFHOST, "set_note", { key: "habit.x", category: "habit", content: "夜は少なめ" });
+  }
+
+  interface Summaries {
+    summaries: Array<{ date: string; logged: boolean; kcal: number; target: { kcal: number } | null }>;
+  }
+  interface Profile {
+    notes: Array<{ key: string; content: string }>;
+  }
+
+  const dayOf = (accessToken: string, date: string) =>
+    mcpJson<Summaries>(accessToken, "get_daily_summaries", { startDate: date, endDate: date }).then(
+      (d) => d.summaries[0]!,
+    );
+
+  it("copies the self-host object into an empty account, which then reads its own history", async () => {
+    const date = jstToday();
+    await seedSelfhost(date);
+    const owner = await newUser();
+    const conn = await connect(owner);
+
+    // Nothing of the old records is visible before the import.
+    expect(await dayOf(conn.accessToken, date)).toMatchObject({ logged: false, target: null });
+
+    const res = await adminCall("POST", `/admin/accounts/${owner.account.id}/import`, {
+      source: SELFHOST,
+      reason: "APP_MODE switch",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    const summary = (await res.json()) as { rows: Record<string, number> };
+    expect(summary.rows.meal_logs).toBe(1);
+    expect(summary.rows.user_notes).toBe(1);
+    expect(summary.rows.target_history).toBe(1);
+
+    // The completion condition: the owner's own account serves the old records.
+    const day = await dayOf(conn.accessToken, date);
+    expect(day.logged).toBe(true);
+    expect(day.kcal).toBeGreaterThan(0);
+    expect(day.target).toMatchObject({ kcal: 2000 });
+    expect((await mcpJson<Profile>(conn.accessToken, "get_profile", {})).notes).toEqual([
+      expect.objectContaining({ key: "habit.x", content: "夜は少なめ" }),
+    ]);
+
+    // The source object is only read, never emptied.
+    const left = await runInDurableObject(env.USER_DB.get(env.USER_DB.idFromName(SELFHOST)), async (_i, state) =>
+      state.storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM meal_logs").one().n,
+    );
+    expect(left).toBe(1);
+
+    const logs = (await (await adminCall("GET", "/admin/audit-logs?limit=10")).json()) as {
+      logs: Array<{ action: string; targetId: string | null; detail: Record<string, unknown> | null }>;
+    };
+    const entry = logs.logs.find((l) => l.action === "account.import" && l.targetId === owner.account.id);
+    expect(entry).toBeDefined();
+    expect(entry!.detail).toMatchObject({ source: SELFHOST, reason: "APP_MODE switch" });
+    expect(entry!.detail!.sourceRows).toBeGreaterThan(0);
+    // Counts only: no row of the user's own data lands in the control database.
+    expect(JSON.stringify(entry!.detail)).not.toContain("夜は少なめ");
+  });
+
+  it("accepts a snapshot in the body, as produced by /account/export", async () => {
+    const date = jstToday();
+    await seedSelfhost(date);
+    const snapshot = await env.USER_DB.get(env.USER_DB.idFromName(SELFHOST)).exportAll();
+    const owner = await newUser();
+
+    const res = await adminCall("POST", `/admin/accounts/${owner.account.id}/import`, { snapshot });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { rows: Record<string, number> }).rows.meal_logs).toBe(1);
+
+    const conn = await connect(owner);
+    expect(await dayOf(conn.accessToken, date)).toMatchObject({ logged: true });
+  });
+
+  it("refuses sources it does not allow, malformed bodies, and unknown accounts", async () => {
+    const owner = await newUser();
+    const other = await newUser();
+    await seedTool(other.account.id, "set_note", { key: "habit.y", category: "habit", content: "他人のメモ" });
+    const path = `/admin/accounts/${owner.account.id}/import`;
+
+    // Another account's UUID is a valid Durable Object name but not an allowed source.
+    const foreign = await adminCall("POST", path, { source: other.account.id });
+    expect(foreign.status).toBe(400);
+    expect(await foreign.json()).toMatchObject({ error: "invalid_source", allowedSources: [SELFHOST] });
+
+    for (const body of [{ source: "backups" }, { source: "../selfhost" }, { source: "SELFHOST" }, { source: 1 }]) {
+      expect((await adminCall("POST", path, body)).status, JSON.stringify(body)).toBe(400);
+    }
+    // Exactly one of source / snapshot.
+    expect((await adminCall("POST", path, {})).status).toBe(400);
+    expect((await adminCall("POST", path, { source: SELFHOST, snapshot: { format: "x" } })).status).toBe(400);
+    expect((await adminCall("POST", path, { snapshot: [] })).status).toBe(400);
+    expect((await adminCall("POST", path, { source: SELFHOST, reason: 5 })).status).toBe(400);
+
+    // Bad ids and accounts that do not exist.
+    expect((await adminCall("POST", "/admin/accounts/not-a-uuid/import", { source: SELFHOST })).status).toBe(400);
+    const missing = await adminCall("POST", `/admin/accounts/${crypto.randomUUID()}/import`, { source: SELFHOST });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "not_found" });
+
+    // Nothing of the other account leaked in, and nothing was imported at all.
+    expect(await userRowCount(owner.account.id)).toBe(0);
+    const logs = (await (await adminCall("GET", "/admin/audit-logs?limit=50")).json()) as {
+      logs: Array<{ action: string; targetId: string | null }>;
+    };
+    expect(logs.logs.some((l) => l.action.startsWith("account.import") && l.targetId === owner.account.id)).toBe(false);
+  });
+
+  it("refuses an empty source and a target that already holds records", async () => {
+    const owner = await newUser();
+    const path = `/admin/accounts/${owner.account.id}/import`;
+
+    // The self-host object has nothing to move.
+    const empty = await adminCall("POST", path, { source: SELFHOST });
+    expect(empty.status).toBe(409);
+    expect(await empty.json()).toEqual({ error: "source_empty" });
+
+    const date = jstToday();
+    await seedSelfhost(date);
+    const conn = await connect(owner);
+    await mcpJson(conn.accessToken, "set_note", { key: "habit.new", category: "habit", content: "新しいメモ" });
+
+    const res = await adminCall("POST", path, { source: SELFHOST, reason: "second attempt" });
+    expect(res.status).toBe(409);
+    expect((await res.json()) as { error: string }).toMatchObject({ error: "target_not_empty" });
+
+    // The already-stored note is untouched, and the refusal is on the record.
+    expect((await mcpJson<Profile>(conn.accessToken, "get_profile", {})).notes).toEqual([
+      expect.objectContaining({ key: "habit.new" }),
+    ]);
+    const logs = (await (await adminCall("GET", "/admin/audit-logs?limit=20")).json()) as {
+      logs: Array<{ action: string; targetId: string | null; detail: Record<string, unknown> | null }>;
+    };
+    const refused = logs.logs.find((l) => l.action === "account.import.refused" && l.targetId === owner.account.id);
+    expect(refused).toBeDefined();
+    expect(refused!.detail).toMatchObject({ source: SELFHOST, kind: "target_not_empty" });
+  });
+
+  it("rolls back and reports a snapshot that does not verify", async () => {
+    const date = jstToday();
+    await seedSelfhost(date);
+    const snapshot = await env.USER_DB.get(env.USER_DB.idFromName(SELFHOST)).exportAll();
+    const owner = await newUser();
+    const path = `/admin/accounts/${owner.account.id}/import`;
+
+    expect((await adminCall("POST", path, { snapshot: { ...snapshot, format: "something-else" } })).status).toBe(400);
+
+    const bad = structuredClone(snapshot) as unknown as { tables: { user_notes: Array<Record<string, unknown>> } };
+    bad.tables.user_notes = [{ ...bad.tables.user_notes[0]!, nope: 1 }];
+    const res = await adminCall("POST", path, { snapshot: bad });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "invalid_snapshot" });
+    expect(await userRowCount(owner.account.id)).toBe(0);
+
+    // After the rollback the real snapshot still goes in.
+    expect((await adminCall("POST", path, { source: SELFHOST })).status).toBe(200);
   });
 });
 

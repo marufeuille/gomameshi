@@ -41,6 +41,19 @@ export interface OptionalBindings {
   OPERATOR_PHONE?: string;
   /** Operator-only Bearer token for /admin/* endpoints (saas only, >= 32 chars). */
   ADMIN_API_TOKEN?: string;
+  /**
+   * Where to post operator alerts (Cron failures, purge failures and
+   * backlogs, a second live subscription). Anything that takes a JSON body;
+   * the payload carries both Discord's `content` and Slack's `text`.
+   * Unset means no alerts are sent.
+   */
+  ALERT_WEBHOOK_URL?: string;
+  /**
+   * Set (to anything non-blank) only on the dev deployment: every browser
+   * response carries `X-Robots-Tag: noindex, nofollow`. Never set in
+   * production — see env.dev.vars in wrangler.jsonc.
+   */
+  SITE_NOINDEX?: string;
 }
 
 export type AppEnv = Env & OptionalBindings;
