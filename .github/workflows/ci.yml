@@ -116,6 +116,9 @@ jobs:
         if: steps.ready.outputs.ok == 'true'
         continue-on-error: true
         run: node scripts/ensure-access.mjs
+      - name: Apply control database migrations
+        if: steps.ready.outputs.ok == 'true'
+        run: bunx wrangler d1 migrations apply DB --remote
       - name: Ensure backups expire after 90 days
         if: steps.ready.outputs.ok == 'true'
         continue-on-error: true

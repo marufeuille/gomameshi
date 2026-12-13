@@ -10,10 +10,19 @@
 
 | 環境 | Worker | 設定 | URL | デプロイ |
 |---|---|---|---|---|
-| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル | `https://gomameshi.marufeuille.workers.dev` | 手動（`target: production`） |
+| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル（`APP_MODE=saas`） | `https://gomameshi.app` | 手動（`target: production`） |
 | dev | `gomameshi-dev` | `wrangler.jsonc` の `env.dev`（`APP_MODE=saas`） | `https://gomameshi-dev.marufeuille.workers.dev` | `main` へのマージで自動 |
 
 dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ごとに別なので、dev から本番のデータには触れない。dev のデータは使い捨てでよい。
+
+### カスタムドメイン（`gomameshi.app`）
+
+本番は `gomameshi.app` だけで公開し、`workers_dev` を `false` にして `gomameshi.marufeuille.workers.dev` を閉じている（`workers_dev` は継承されるキーなので、`env.dev` には `true` を明示して dev の `workers.dev` URL を残している）。Cloudflare 側は手作業:
+
+1. ダッシュボードにゾーン `gomameshi.app` を追加し、レジストラのネームサーバーを Cloudflare のものに向ける（伝播待ち）。
+2. Worker `gomameshi` の Settings → Domains & Routes で `gomameshi.app` をカスタムドメインとして割り当てる（DNS レコードと証明書は Cloudflare が作る）。`www` を使う場合も同様に割り当てるか、リダイレクトルールを作る。
+3. SSL/TLS → Edge Certificates で HSTS を有効にする（アプリも HTML 応答に `Strict-Transport-Security` を付けているが、ゾーン全体に効かせるならこちら。`preload` リストへの登録は、しばらく運用して問題が無いのを確かめてから）。
+4. Google の OAuth クライアントの承認済みリダイレクト URI を `https://gomameshi.app/auth/google/callback` に、Stripe の Webhook エンドポイントを `https://gomameshi.app/webhooks/stripe` に更新する。
 
 ### dev のシークレット
 
@@ -25,7 +34,7 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 - `ADMIN_API_TOKEN`（任意。32文字以上のランダム値。`/admin/*` と `scripts/admin.ts` を使う場合）
 - `SUPPORT_EMAIL`（任意。`/terms`・`/privacy`・`/tokushoho`・`/account` の連絡先表示用）
 
-dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブがデプロイの前に当てる。
+管理用 D1 のマイグレーションは、`deploy-dev`／`deploy` の各ジョブが Worker のデプロイ前に当てる（dev は `--env dev`、本番はトップレベル）。
 
 データは利用者ごとの Durable Object（`UserDb`、SQLite）にある。スキーマのマイグレーションは Worker に同梱され、各 UserDb が起動時に未適用分だけ当てるので、デプロイ時の手順は無い。
 
@@ -40,7 +49,7 @@ dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブが�
 | `selfhost`（既定。未設定・空も同じ） | 持ち主1人（Workers Free プラン可） | Cloudflare Access | UserDb `selfhost` 1つ |
 | `saas` | Google でサインインした人 | Google ログイン＋ブラウザのセッション | 利用者ごとの UserDb ＋ 管理用 D1（`DB`） |
 
-それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` のトップレベルは `selfhost`、`env.dev` は `saas` の設定。以下、「saas モードで動かす」まではセルフホストの手順。
+それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` はトップレベル（本番）も `env.dev` も `saas` の設定（本番へのデプロイは手動の `target: production` だけなので、`main` にマージしただけでは本番には出ない）。セルフホストで使う場合は、トップレベルの `APP_MODE` を `"selfhost"` に戻す。以下、「saas モードで動かす」まではセルフホストの手順。
 
 2つのモードで同じ KV（`OAUTH_KV`）を使い回さない（モードを切り替えるときは KV も分ける）。
 
@@ -59,7 +68,8 @@ API トークンの権限:
 
 ### Cloudflare のリソース（作成済み、ID は `wrangler.jsonc`）
 
-- KV `gomameshi-oauth`（OAuth のクライアント・トークン）
+- KV `gomameshi-saas-oauth`（OAuth のクライアント・トークン。selfhost 時代の `gomameshi-oauth` とは別にしてある）
+- D1 `gomameshi-control`（saas の管理用。アカウント・試用の記録・セッション。`migrations_dir` は `drizzle-control`）
 - R2 `gomameshi-backups`（毎日 03:00 JST に UserDb の全テーブルの JSON。90日で消える）
 - Durable Object `UserDb`（`wrangler.jsonc` の `migrations` で SQLite バックエンドとして宣言。Workers Free プランでも動く）
 
@@ -225,6 +235,7 @@ bun scripts/admin.ts audit [--limit 50]
 ```
 
 - **BAN（`ban`）**: `blocked_subjects` に `sub_hash` を登録して即時に新規登録・サインイン・`/mcp` を遮断したうえで、Stripe サブスクを即時解約し、`UserDb`・セッション・OAuth グラントを削除する。
+- **記録の取り込み（`POST /admin/accounts/<users.id>/import`）**: 空の `UserDb` にスナップショットを流し込む。`selfhost` 時代の記録を本人の saas アカウントへ移すための入口（`scripts/admin.ts` にはまだコマンドがないので curl で叩く）。移行元は `{"source":"selfhost"}`（Durable Object から Durable Object へ直接コピーするので、スナップショットが HTTP ボディに収まる必要がない）か `{"snapshot": <`/account/export` の JSON>}` のどちらか一方。移行元に指定できる名前は `selfhost` だけで、ほかのアカウントの UUID は 400（`invalid_source`）で拒否する。取り込み先にすでに記録があるときは 409（`target_not_empty`）で、既存データは一切触らない。
 - **監査ログ**: すべての管理操作は管理用 D1 の `admin_audit_logs` と構造化ログ（`msg: "admin action"`）へ記録する（招待コード平文や `sub_hash` は記録しない）。
 
 ### 日次 Cron・自動削除・バックアップと復旧
@@ -274,6 +285,32 @@ MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI の
 - 取り込みは1トランザクションで、行数・日ごとの合計（kcal・PFC・食塩）・食品ごとの使用回数が移行前と一致しなければ全体を取り消し、`/mcp` はエラーを返し続ける（旧 D1 は読むだけで書き換えない）。
 - 事前に確かめるには、R2 のバックアップ（`d1/YYYY-MM-DD.json`）を落として `bun scripts/migrate-d1-to-do.ts <file>` を実行する（何も書き込まない）。
 - 移行を確かめたら `LEGACY_DB` のブロックを `wrangler.jsonc` から外してよい。
+
+## selfhost から saas へ切り替えるとき（オーナー本人の記録の移動）
+
+`APP_MODE` を `selfhost` から `saas` に切り替えると、オーナーも Google サインインで新しい UUID のアカウントになり、それまでの記録が入った `UserDb("selfhost")` はどのアカウントからも参照されなくなる（データは消えない）。本人のアカウントへ移すには、切替デプロイのあとに一度だけ管理 API の `import` を実行する。
+
+1. saas モードでデプロイしたあと、Google でサインインしてアカウントを作る（まだ何も記録しない。`UserDb` が空でないと取り込みは拒否される）。
+2. 自分の `users.id` を調べる。`/account` 画面か、管理 API の `GET /admin/accounts/<id>` で確かめる。
+3. 取り込みを実行する（下の curl）。応答は取り込んだテーブルごとの行数。
+4. AI から `get_daily_summaries` を呼び、従来の記録が返ることを確かめる。
+
+```sh
+# 1. 取り込み（移行元は selfhost のみ許可。:id は自分の users.id）
+curl -sS -X POST "https://gomameshi.app/admin/accounts/$USER_ID/import" \
+  -H "authorization: Bearer $GOMAMESHI_ADMIN_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"source":"selfhost","reason":"APP_MODE switch"}'
+
+# 2. 取り込み結果（監査ログ）の確認
+curl -sS "https://gomameshi.app/admin/audit-logs?limit=5" \
+  -H "authorization: Bearer $GOMAMESHI_ADMIN_TOKEN"
+```
+
+- 取り込みは1トランザクションで、行数・日ごとの合計（kcal・PFC・食塩）・食品ごとの使用回数が一致しなければ全体を取り消す（D1 からの移行と同じ検証）。
+- 移行元（`UserDb("selfhost")`）は読むだけで消さない。移動を確かめたあとも、しばらくは残しておいてよい。
+- すでに記録があるアカウントには取り込めない（409 `target_not_empty`）。やり直したいときは、先に `/account` から退会してアカウントを作り直す。
+- R2 のバックアップ（`do/selfhost/YYYY-MM-DD.json`）やブラウザから落とした `/account/export` の JSON から戻すこともできる。その場合は `{"snapshot": <JSON>}` をボディに入れる（大きいファイルは Worker のボディ上限に当たるので、原則 `{"source":"selfhost"}` を使う）。
 
 ## 目標値の初期設定
 

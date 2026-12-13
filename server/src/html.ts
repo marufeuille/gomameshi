@@ -1,6 +1,24 @@
 // The HTML pages the Worker serves (landing, legal, account, consent, errors).
 
+import { env } from "cloudflare:workers";
+import type { AppEnv } from "./config";
 import { SITE_CSS } from "./styles";
+
+/**
+ * dev だけ検索エンジンに載せない。wrangler.jsonc の env.dev.vars にだけ
+ * SITE_NOINDEX があり、本番（トップレベル）には置かない。
+ */
+const siteNoindex = (): boolean => ((env as AppEnv).SITE_NOINDEX ?? "").trim() !== "";
+
+/**
+ * すべてのブラウザ向け応答に付ける安全側のヘッダー。
+ * HSTS はホスト単位の設定なので、ブラウザが最初に受け取る応答
+ * （ページでも 302 でも）に載っていればよい。
+ */
+function commonSecurityHeaders(h: Headers): void {
+  h.set("strict-transport-security", "max-age=31536000; includeSubDomains; preload");
+  if (siteNoindex()) h.set("x-robots-tag", "noindex, nofollow");
+}
 
 export const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) =>
@@ -36,6 +54,7 @@ export function page(
   h.set("x-content-type-options", "nosniff");
   h.set("referrer-policy", "strict-origin-when-cross-origin");
   h.set("cache-control", "no-store");
+  commonSecurityHeaders(h);
 
   const layout: PageLayout = options.layout ?? (options.wide ? "wide" : "narrow");
   const descTag = options.description
@@ -54,6 +73,7 @@ export function redirect(location: string, headers?: HeadersInit, status = 302):
   const h = new Headers(headers);
   h.set("location", location);
   h.set("cache-control", "no-store");
+  commonSecurityHeaders(h);
   return new Response(null, { status, headers: h });
 }
 

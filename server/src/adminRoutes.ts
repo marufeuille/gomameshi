@@ -8,6 +8,7 @@
 // POST /admin/accounts/:id/comp     grant free (comped) access
 // POST /admin/accounts/:id/uncomp   revoke free (comped) access
 // POST /admin/accounts/:id/ban      block Google subject + purge all data
+// POST /admin/accounts/:id/import   load a snapshot into an empty account UserDb
 // GET  /admin/invites               list invitation code metadata (hashes only)
 // POST /admin/invites               issue one-time invitation code
 // POST /admin/invites/revoke        revoke unused invitation code
@@ -20,6 +21,7 @@ import { isAccountId } from "./accounts";
 import {
   adminBanAccount,
   adminCompAccount,
+  adminImportAccountData,
   adminIssueInvite,
   adminListInvites,
   adminRevokeInvite,
@@ -27,6 +29,7 @@ import {
   inspectAccount,
   listAdminAuditLogs,
   recordAdminAction,
+  type AdminImportSource,
   type InviteStatus,
 } from "./admin";
 import { adminApiToken, appMode, billingConfig, saasConfig, type AppEnv } from "./config";
@@ -34,6 +37,8 @@ import { DEFAULT_PURGE_BATCH_LIMIT, previewDailyMaintenance, runDailyMaintenance
 import type { HonoEnv } from "./saasAuth";
 import { StripeError, stripeClient } from "./stripe";
 import { timingSafeEqual } from "./tokens";
+import type { UserSnapshot } from "./userData";
+import { SELFHOST_USER } from "./userDb";
 
 type C = Context<HonoEnv>;
 
@@ -76,6 +81,38 @@ function parseReason(raw: unknown): { ok: true; reason: string | null } | { ok: 
   if (typeof raw !== "string") return { ok: false };
   const s = raw.trim().slice(0, 500);
   return { ok: true, reason: s === "" ? null : s };
+}
+
+/**
+ * The Durable Object names `POST /admin/accounts/:id/import` may read from.
+ * Any UUID would name another user's object, so the list holds only the one
+ * object that predates saas mode: an operator token must not become "read
+ * any account's records". Account-to-account copies are deliberately absent.
+ */
+const IMPORT_SOURCES: readonly string[] = [SELFHOST_USER];
+
+type ParsedImportSource =
+  | { ok: true; source: AdminImportSource }
+  | { ok: false; error: "invalid_input" | "invalid_source" | "invalid_snapshot" };
+
+function parseImportSource(data: Record<string, unknown>): ParsedImportSource {
+  const hasSource = data.source !== undefined && data.source !== null;
+  const hasSnapshot = data.snapshot !== undefined && data.snapshot !== null;
+  // Exactly one of the two: no silent precedence between them.
+  if (hasSource === hasSnapshot) return { ok: false, error: "invalid_input" };
+
+  if (hasSource) {
+    if (typeof data.source !== "string" || !IMPORT_SOURCES.includes(data.source)) {
+      return { ok: false, error: "invalid_source" };
+    }
+    return { ok: true, source: { kind: "object", name: data.source } };
+  }
+  const snapshot = data.snapshot;
+  if (typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return { ok: false, error: "invalid_snapshot" };
+  }
+  // UserDb.importSnapshot() checks format, version, columns and totals.
+  return { ok: true, source: { kind: "snapshot", snapshot: snapshot as UserSnapshot } };
 }
 
 function parsePositiveInt(raw: unknown): number | null {
@@ -228,6 +265,42 @@ export function registerAdminRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthP
       console.error(JSON.stringify({ msg: "admin ban stripe failed", user: id, status: e.status, error: e.message }));
       return adminJson({ error: "stripe_error", blockedSubject: true, purged: false, message: e.message }, 502);
     }
+  });
+
+  // Moves records into an account whose UserDb is still empty — the owner's
+  // own selfhost object after APP_MODE flips to saas, or a snapshot from
+  // /account/export. With {"source": "selfhost"} the rows go object to
+  // object inside the Worker, so no snapshot has to fit in a request body.
+  app.post("/admin/accounts/:id/import", async (c) => {
+    const cfg = saasConfig(c.env);
+    if (!cfg.ok) return adminJson({ error: "saas_not_configured" }, 503);
+    const id = c.req.param("id");
+    if (!isAccountId(id)) return adminJson({ error: "invalid_account_id" }, 400);
+
+    const body = await readJsonBody(c);
+    if (!body.ok) return body.res;
+    const reason = parseReason(body.data.reason);
+    if (!reason.ok) return adminJson({ error: "invalid_reason" }, 400);
+
+    const source = parseImportSource(body.data);
+    if (!source.ok) {
+      return adminJson(
+        { error: source.error, ...(source.error === "invalid_source" ? { allowedSources: IMPORT_SOURCES } : {}) },
+        400,
+      );
+    }
+
+    const res = await adminImportAccountData(cfg.config.db, c.env.USER_DB, id, source.source, {
+      reason: reason.reason,
+    });
+    if (!res.ok) {
+      if (res.kind === "not_found") return adminJson({ error: "not_found" }, 404);
+      if (res.kind === "account_unavailable") return adminJson({ error: "account_unavailable" }, 409);
+      if (res.kind === "source_empty") return adminJson({ error: "source_empty" }, 409);
+      if (res.kind === "target_not_empty") return adminJson({ error: "target_not_empty", message: res.message }, 409);
+      return adminJson({ error: "invalid_snapshot", message: res.message }, 400);
+    }
+    return adminJson(res.summary);
   });
 
   app.get("/admin/invites", async (c) => {

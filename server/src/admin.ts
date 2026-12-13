@@ -3,9 +3,12 @@
 //   - granting / revoking comped status
 //   - banning an account (immediate data purge + blocked_subjects entry)
 //   - issuing / listing / revoking one-time invitation codes
+//   - moving a snapshot into an empty account UserDb (selfhost → saas)
 //   - recording every admin action in admin_audit_logs and structured logs
 //
-// Never store or log plaintext invite codes or sub_hash values here.
+// Never store or log plaintext invite codes or sub_hash values here, and
+// never put a user's own rows (foods, meals, notes) in an audit detail —
+// only counts.
 
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import {
@@ -20,6 +23,8 @@ import { compAccount, readAccount, uncompAccount } from "./billing";
 import { generateInviteCode, inviteCodeHash } from "./invite";
 import { listAllGrants, purgeAccount, type PurgeDeps } from "./purge";
 import { expireOpenCheckouts, type StripeClient } from "./stripe";
+import type { UserSnapshot } from "./userData";
+import type { ImportSummary, UserDb } from "./userDb";
 
 export interface AdminAuditEntry {
   id: number;
@@ -383,4 +388,95 @@ export async function adminBanAccount(
     now,
   );
   return { ok: true, id: accountId, previousStatus: row.billing_status, blockedSubject: true, purged: true };
+}
+
+// ------------------------------------------------------------ data import
+
+/**
+ * Where the rows come from: another Durable Object of this deployment (the
+ * route decides which names are allowed — never take one from the request
+ * unchecked), or a snapshot sent in the request body.
+ */
+export type AdminImportSource =
+  | { kind: "object"; name: string }
+  | { kind: "snapshot"; snapshot: UserSnapshot };
+
+export type AdminImportResult =
+  | { ok: true; summary: ImportSummary; sourceRows: number }
+  | {
+      ok: false;
+      kind: "not_found" | "account_unavailable" | "source_empty" | "target_not_empty" | "invalid_snapshot";
+      message?: string;
+    };
+
+const totalRows = (snapshot: UserSnapshot): number =>
+  Object.values(snapshot.tables ?? {}).reduce((n, rows) => n + (Array.isArray(rows) ? rows.length : 0), 0);
+
+/**
+ * Loads a snapshot into an account's (empty) UserDb — the one way the
+ * owner's self-hosted records reach their saas account after APP_MODE
+ * flips. With `kind: "object"` the rows go straight from one Durable
+ * Object to the other, so nothing has to travel through an HTTP body.
+ *
+ * UserDb.importSnapshot() refuses unless every user table of the target is
+ * empty and verifies the result against the snapshot (row counts, daily
+ * totals, food use) inside one transaction, so a partial import cannot be
+ * left behind; the refusals surface here as `target_not_empty` /
+ * `invalid_snapshot`.
+ */
+export async function adminImportAccountData(
+  db: D1Database,
+  users: DurableObjectNamespace<UserDb>,
+  accountId: string,
+  source: AdminImportSource,
+  opts: { reason?: string | null; now?: number } = {},
+): Promise<AdminImportResult> {
+  const now = opts.now ?? Date.now();
+  const detail = {
+    source: source.kind === "object" ? source.name : "snapshot",
+    reason: opts.reason ?? null,
+  };
+
+  const account = await getAccount(db, accountId);
+  if (!account) {
+    const anyRow = await readAccount(db, accountId);
+    return { ok: false, kind: anyRow ? "account_unavailable" : "not_found" };
+  }
+
+  const snapshot =
+    source.kind === "snapshot"
+      ? source.snapshot
+      : await users.get(users.idFromName(source.name)).exportAll();
+  const sourceRows = totalRows(snapshot);
+  if (sourceRows === 0) return { ok: false, kind: "source_empty" };
+
+  let summary: ImportSummary;
+  try {
+    summary = await users.get(users.idFromName(accountId)).importSnapshot(snapshot);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    const kind = /not empty/.test(message)
+      ? ("target_not_empty" as const)
+      : /unsupported snapshot format|unknown columns|import verification failed/.test(message)
+        ? ("invalid_snapshot" as const)
+        : null;
+    await recordAdminAction(
+      db,
+      "account.import.refused",
+      accountId,
+      { ...detail, sourceRows, kind: kind ?? "error", error: message.slice(0, 300) },
+      now,
+    );
+    if (!kind) throw e;
+    return { ok: false, kind, message };
+  }
+
+  await recordAdminAction(
+    db,
+    "account.import",
+    accountId,
+    { ...detail, sourceRows, rows: summary.rows },
+    now,
+  );
+  return { ok: true, summary, sourceRows };
 }

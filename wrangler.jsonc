@@ -6,6 +6,11 @@
   // global_fetch_strictly_public: the OAuth server fetches client-supplied
   // Client ID Metadata Documents, which must never reach private addresses.
   "compatibility_flags": ["global_fetch_strictly_public"],
+  // 本番はカスタムドメイン gomameshi.app だけで公開し、
+  // gomameshi.marufeuille.workers.dev は閉じる。
+  // この項目は継承されるキーなので、env.dev には明示的に true を書いてある
+  // （書かないと dev の gomameshi-dev.marufeuille.workers.dev も閉じてしまう）。
+  "workers_dev": false,
   "observability": {
     "enabled": true,
     "traces": { "enabled": true }
@@ -21,6 +26,14 @@
     { "tag": "v1", "new_sqlite_classes": ["UserDb"] }
   ],
   "d1_databases": [
+    {
+      // 管理用 D1（saas）: アカウント・試用の記録・ブラウザセッション。
+      // マイグレーションは drizzle-control/ にあり、CI がデプロイ前に適用する。
+      "binding": "DB",
+      "database_name": "gomameshi-control",
+      "database_id": "1d473da0-e510-4a4b-80a8-f0df370d82d1",
+      "migrations_dir": "drizzle-control"
+    },
     {
       // 単一ユーザー時代のデータベース。初回起動時に UserDb("selfhost") へ
       // 一度だけ読み込む（書き換えはしない）。移行を確かめたら外してよい。
@@ -41,7 +54,9 @@
   },
   "kv_namespaces": [
     // OAuth の クライアント・グラント・トークン（workers-oauth-provider）
-    { "binding": "OAUTH_KV", "id": "2757fa2620154114aacf53ce5efa581f" }
+    // 旧 id 2757fa2620154114aacf53ce5efa581f は selfhost 時代のもの。
+    // 切替が済んで問題がなければ削除してよい。
+    { "binding": "OAUTH_KV", "id": "383a34af6b6a41b5bfce3b07d0e8bdad" }
   ],
   "ratelimits": [
     {
@@ -61,9 +76,11 @@
     // "selfhost"（Cloudflare Access の持ち主1人だけ）か "saas"（Google でサインインした誰でも）。
     // 未設定・空は "selfhost"。それ以外の値のあいだは、同意画面も /mcp も全員を断る。
     // "saas" で使う D1（DB）とシークレットは DEPLOY.md を参照。
-    "APP_MODE": "selfhost",
+    // 本番は "saas"。本番へのデプロイは Actions の手動実行（target: production）だけなので、
+    // この値を main にマージしても、その操作をするまで本番には出ない。
+    "APP_MODE": "saas",
     // MCP クライアントがつなぐ URL。トークンはこのリソース宛てにだけ発行する。
-    "MCP_RESOURCE_URL": "https://gomameshi.marufeuille.workers.dev/mcp",
+    "MCP_RESOURCE_URL": "https://gomameshi.app/mcp",
     // Cloudflare Access のチーム名と、/authorize を守る Access アプリケーションの AUD タグ。
     // デプロイ時に scripts/ensure-access.mjs が Access を設定し、--var で上書きする。
     // どちらかが空のあいだ、同意画面は全員を拒否する（どのクライアントも認可できない）。
@@ -79,6 +96,9 @@
     // リソースはすべて dev 専用。Durable Object も Worker ごとに別なので、上の本番のデータには触れない。
     // シークレットは `wrangler secret put <名前> --env dev` で入れる（DEPLOY.md）。
     "dev": {
+      // workers_dev は継承されるキー。トップレベルが false なので、
+      // dev の gomameshi-dev.marufeuille.workers.dev を残すために明示的に true にする。
+      "workers_dev": true,
       "durable_objects": {
         "bindings": [{ "name": "USER_DB", "class_name": "UserDb" }]
       },
@@ -102,6 +122,8 @@
       "vars": {
         "APP_MODE": "saas",
         "MCP_RESOURCE_URL": "https://gomameshi-dev.marufeuille.workers.dev/mcp",
+        // dev だけ検索エンジンに載せない（X-Robots-Tag と /robots.txt）。本番には付けない。
+        "SITE_NOINDEX": "1",
         "ACCESS_TEAM_DOMAIN": "",
         "ACCESS_AUD": "",
         "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*"

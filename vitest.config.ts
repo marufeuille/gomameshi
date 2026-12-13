@@ -18,9 +18,14 @@ export default defineConfig({
             TEST_MIGRATIONS: migrations,
             TEST_CONTROL_MIGRATIONS: controlMigrations,
             ACCESS_DEV_BYPASS: "1",
+            // wrangler.jsonc is the production (saas) configuration, but the
+            // tests' baseline `env` is self-host: every saas test overrides
+            // APP_MODE explicitly, so pinning the baseline here keeps the two
+            // modes covered without the deploy config deciding which one the
+            // bare `env` means.
+            APP_MODE: "selfhost",
           },
-          // The control database of saas mode (wrangler.jsonc is the
-          // self-host configuration and does not bind it).
+          // The control database of saas mode.
           d1Databases: { LEGACY_DB: "gomameshi-legacy", DB: "gomameshi-control" },
         },
       };
