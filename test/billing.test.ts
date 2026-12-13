@@ -80,6 +80,8 @@ interface FakeStripe {
   idempotent: Map<string, unknown>;
   subscriptions: Map<string, StripeSubscription>;
   checkouts: URLSearchParams[];
+  /** Checkout pages that can still be paid, newest first. */
+  openCheckouts: Array<{ id: string; customer: string }>;
   portals: URLSearchParams[];
   requests: string[];
   failNext: number;
@@ -94,6 +96,7 @@ const resetStripe = () => {
     idempotent: new Map(),
     subscriptions: new Map(),
     checkouts: [],
+    openCheckouts: [],
     portals: [],
     requests: [],
     failNext: 0,
@@ -128,12 +131,21 @@ async function fakeStripe(url: URL, init: RequestInit | undefined): Promise<Resp
     return Response.json(c);
   }
   if (method === "GET" && path === "/checkout/sessions") {
-    return Response.json({ data: [] });
+    const customer = url.searchParams.get("customer");
+    return Response.json({ data: stripe.openCheckouts.filter((s) => s.customer === customer) });
   }
   if (method === "POST" && path === "/checkout/sessions") {
     stripe.checkouts.push(form);
     const s = id("cs");
+    stripe.openCheckouts.unshift({ id: s, customer: form.get("customer")! });
     return Response.json({ id: s, url: `https://checkout.stripe.com/c/pay/${s}` });
+  }
+  const expire = /^\/checkout\/sessions\/([^/]+)\/expire$/.exec(path);
+  if (method === "POST" && expire) {
+    const i = stripe.openCheckouts.findIndex((s) => s.id === expire[1]);
+    if (i < 0) return Response.json({ error: { message: "not open" } }, { status: 400 });
+    stripe.openCheckouts.splice(i, 1);
+    return Response.json({ id: expire[1] });
   }
   if (method === "POST" && path === "/billing_portal/sessions") {
     stripe.portals.push(form);
@@ -437,6 +449,38 @@ describe("checkout and portal", () => {
     expect((await checkout(jar)).status).toBe(303);
     expect(stripe.customers.size).toBe(1);
     expect(stripe.checkouts[1]!.get("customer")).toBe(customer);
+  });
+
+  it("keeps only the newest checkout page payable, so two tabs cannot both subscribe", async () => {
+    const jar = await signedIn(await newAccount());
+    const first = (await checkout(jar)).headers.get("location")!;
+    const second = (await checkout(jar)).headers.get("location")!;
+    expect(stripe.openCheckouts).toHaveLength(1);
+    expect(second.endsWith(stripe.openCheckouts[0]!.id)).toBe(true);
+    expect(first).not.toBe(second);
+  });
+
+  it("leaves one page payable when two requests run at once", async () => {
+    const jar = await signedIn(await newAccount());
+    const { csrf } = await accountPage(jar);
+    const post = () => postForm(jar, "/billing/checkout", { csrf, agree: "1" });
+    const both = await Promise.all([post(), post()]);
+    expect(both.map((r) => r.status)).toEqual([303, 303]);
+    expect(stripe.openCheckouts).toHaveLength(1);
+  });
+
+  it("makes no checkout page once paid, even before the Webhook arrives", async () => {
+    const a = await newAccount();
+    const jar = await signedIn(a);
+    await checkout(jar);
+    const customer = (await readAccount(env.DB, a.id))!.stripeCustomerId!;
+    makeSubscription(a.id, customer, "trialing");
+    stripe.openCheckouts = [];
+    stripe.checkouts.length = 0;
+
+    const res = await checkout(jar);
+    expect(res.headers.get("location")).toBe("/account?checkout=done");
+    expect(stripe.checkouts).toHaveLength(0);
   });
 
   it("bills at once when less than 48 hours of trial are left", async () => {

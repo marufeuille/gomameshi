@@ -35,6 +35,7 @@ import {
 import { jstDate } from "./html";
 import {
   periodEnd,
+  retireCheckouts,
   StripeError,
   type StripeCheckoutSession,
   type StripeClient,
@@ -180,10 +181,27 @@ export async function ensureCustomer(db: D1Database, stripe: StripeClient, a: Ac
   return row.stripe_customer_id;
 }
 
+/** Whether Stripe already has a paid subscription (the Webhook may not have arrived yet). */
+async function hasPaidSubscription(stripe: StripeClient, customerId: string): Promise<boolean> {
+  const subs = await stripe.request<{ data: StripeSubscription[] }>("GET", "/subscriptions", {
+    customer: customerId,
+    limit: 100,
+  });
+  return subs.data.some((s) => !s.pause_collection && billingStatusOf(s.status) !== "canceled");
+}
+
+/**
+ * The URL of a new Checkout page, or null if the customer has already paid.
+ * Only the newest page stays payable, so two tabs cannot each start a
+ * subscription.
+ */
 export async function createCheckoutSession(
   stripe: StripeClient,
   args: { accountId: string; customerId: string; priceId: string; origin: string; trialEnd: number | null },
-): Promise<string> {
+): Promise<string | null> {
+  // Close older pages first: none can complete after the check below.
+  await retireCheckouts(stripe, args.customerId, 0);
+  if (await hasPaidSubscription(stripe, args.customerId)) return null;
   const session = await stripe.request<StripeCheckoutSession>("POST", "/checkout/sessions", {
     mode: "subscription",
     customer: args.customerId,
@@ -195,6 +213,8 @@ export async function createCheckoutSession(
     metadata: { user_id: args.accountId },
     subscription_data: { metadata: { user_id: args.accountId }, trial_end: args.trialEnd },
   });
+  // Another request may have made a page at the same time.
+  await retireCheckouts(stripe, args.customerId, 1);
   return session.url;
 }
 
