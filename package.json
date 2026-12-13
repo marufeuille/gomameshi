@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit -p server/tsconfig.json && tsc --noEmit -p test/tsconfig.json",
     "test": "vitest run",
     "check": "bun run typecheck && bun run test",
+    "gen:skill": "bun scripts/gen-skill.ts",
     "cf-typegen": "wrangler types --strict-vars=false server/worker-configuration.d.ts",
     "deploy": "wrangler deploy"
   },

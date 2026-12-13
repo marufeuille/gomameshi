@@ -38,7 +38,7 @@ Google アカウントでサインインするだけで使えるホスティン�
 | 目標など | `set_target`、`delete_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |
 
 - 栄養値は「食品マスタの値 × 量」からサーバーが計算する。AI は数値を作らない。
-- 写真の読み取りや栄養価の調べものは各 AI がやる。記録の決まりは MCP の instructions（[skills/meal-logging](skills/meal-logging/SKILL.md) と同じ内容）で全 AI に渡す。
+- 写真の読み取りや栄養価の調べものは各 AI がやる。記録の決まりは MCP の instructions で全 AI に渡す。正本は `server/src/instructions.ts` で、[skills/meal-logging](skills/meal-logging/SKILL.md) はそこから `bun run gen:skill` で生成する。
 - 食事記録の作成・修正・削除は 6日前〜今日（日本時間）だけ。
 - 削除はすべて論理削除。書き込みはすべて監査ログに残る。
 

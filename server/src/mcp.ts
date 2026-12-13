@@ -447,7 +447,11 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "食事を記録",
       description:
-        "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
+        [
+          "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
+          "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物などの複合料理は、成分表に料理単位の食品があれば food の1品で、無ければ dish で構成要素ごとのグラムと根拠を渡す（だし・水は excluded）。本人が残したと言った分は除く。",
+          "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値か公式ページの URL） | ほかの候補（本当にありえた別の食品だけ） |",
+        ].join("\n"),
       inputSchema: z.object({
         date: dateStr,
         slot,
@@ -545,7 +549,10 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "食品を登録",
       description:
-        "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI が調べた値。sourceName と sourceUrl 必須）／manual（手入力）。",
+        [
+          "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI が調べた値。sourceName と sourceUrl 必須）／manual（手入力）。",
+          "市販品は栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。ラベルが手に入らない（外食・廃棄済み）ときは、メーカー公式ページなどを自分で調べ、出典名と URL を付けて登録する（source は ai）。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。調べても分からなければ推測で埋めない。",
+        ].join("\n"),
       inputSchema: foodFields,
       annotations: additive,
     },
