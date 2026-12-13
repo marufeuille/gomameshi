@@ -73,17 +73,36 @@ API トークンの権限:
 - R2 `gomameshi-backups`（毎日 03:00 JST に UserDb の全テーブルの JSON。90日で消える）
 - Durable Object `UserDb`（`wrangler.jsonc` の `migrations` で SQLite バックエンドとして宣言。Workers Free プランでも動く）
 
-### Cloudflare Access（同意画面の本人確認）
+### Cloudflare Access
 
-デプロイのたびに `scripts/ensure-access.mjs` が次を確かめ、無ければ作る。
+デプロイのたびに `scripts/ensure-access.mjs` が次を確かめ、無ければ作る。共通して作るのは
 
 - ログイン方法（無ければ One-time PIN）
 - アカウントの Super Administrator だけを通す Access ポリシー
-- `<MCP のホスト>/authorize` だけを守る Access アプリケーション
 
-できた Access のチーム名と AUD は、`wrangler deploy --var` で Worker に渡す。Zero Trust の初期設定（チーム名の作成）だけはダッシュボードで1回必要で、それが無いあいだは同意画面が全員を拒否する（どの AI も接続できない）。
+で、そのうえで対象ごとに別のアプリケーションを作る。対象は `--env dev` で選ぶ（既定は production）。
 
-`/mcp`・`/token`・`/register`・`/.well-known/*` は Access に入れない（入れると OAuth が通らない）。
+| 対象 | 守るもの |
+| --- | --- |
+| production（selfhost） | `<MCP のホスト>/authorize` だけ。同意画面の本人確認。Worker 側も Access の JWT を検証する（`server/src/access.ts`） |
+| production（saas） | なし。Google でサインインするので、`/authorize` を Access に入れると全利用者が締め出される |
+| dev | ホスト全体。ただし機械が叩くパスは bypass で開ける |
+
+Zero Trust の初期設定（チーム名の作成）だけはダッシュボードで1回必要。selfhost でそれが無いあいだは同意画面が全員を拒否する（どの AI も接続できない）。できた Access のチーム名と AUD は `wrangler deploy --var` で Worker に渡す（selfhost でのみ使う）。
+
+**Access に入れてはいけないパス**: `/mcp`・`/token`・`/register`・`/.well-known/*`・`/webhooks/stripe`。AI クライアントのサーバーと Stripe がブラウザなしで叩くので、入れると OAuth と Webhook が通らない。
+
+#### dev を自分以外から見えなくする
+
+`gomameshi-dev` は `APP_MODE=saas` なので、URL を知った人が LP・規約・月額表示を開けてしまい、テスト用 Stripe のまま登録もできてしまう。そこで dev では**ホスト全体を Access で守り、上の5パスだけを bypass のアプリケーションで開ける**。Access は一致するアプリケーションのうち最も具体的なものを選ぶので、パス付きの bypass がホスト全体の保護に優先する。
+
+守るパスを列挙するのではなくホストを守って穴を開けているのは、あとからページを足したときに既定で非公開になるようにするため。列挙する形だと、新しいページが黙って公開される。
+
+Worker 単位の Access（`destinations` の `type: "worker"`）は使わない。`/mcp` ごと塞がるうえ、Worker 単位のポリシーは WebSocket を 403 にする。
+
+CI では `deploy-dev` ジョブの `Ensure Cloudflare Access protects dev` が実行する。`continue-on-error: true` なのでデプロイ自体は止まらないが、**初回は必ずジョブの注釈（`::error::`）を確認すること**。ここが黙って失敗していると、守れているつもりで dev が公開されたままになる。API トークンに Zero Trust（Access）の権限が要る。
+
+補助として dev だけ `X-Robots-Tag: noindex, nofollow` を返す（`env.dev.vars` の `SITE_NOINDEX`）。本番の vars には置かないので本番には付かない。
 
 ## saas モードで動かす
 
