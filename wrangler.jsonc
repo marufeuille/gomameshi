@@ -92,6 +92,7 @@
         }
       ],
       "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "gomameshi-dev-backups" }],
+      "triggers": { "crons": ["0 18 * * *"] },
       "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "fc8e4b0488334c4983650ad8f926692a" }],
       "ratelimits": [
         // namespace_id は本番と分ける（カウンタを共有しない）

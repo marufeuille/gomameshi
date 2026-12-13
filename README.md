@@ -58,8 +58,11 @@ Google アカウントでサインインするだけで使えるホスティン�
 | `server/src/access.ts` | Cloudflare Access の JWT 検証（selfhost の同意画面の本人確認） |
 | `server/src/saasAuth.ts` | Google でサインイン・ログアウト・課金申し込み確認（saas） |
 | `server/src/accountRoutes.ts` | アカウント画面: 接続案内・接続中のアプリ・JSON ダウンロード・招待コード・退会（saas） |
-| `server/src/purge.ts` | 退会と全データの削除（saas） |
-| `server/src/invite.ts` | 招待コード（saas）。発行は `scripts/issue-invite-code.ts` |
+| `server/src/admin.ts` | 管理者操作のロジック: 無料化・BAN・招待コード・監査ログ（saas） |
+| `server/src/adminRoutes.ts` | 管理者用 API `/admin/*`（`ADMIN_API_TOKEN` による Bearer 認証、saas） |
+| `server/src/backup.ts` | 日次バックアップ: セルフホストの UserDb JSON / SaaS の管理用 D1 JSON を R2 へ保存・リストア SQL 生成 |
+| `server/src/purge.ts` | 退会・猶予期間満了アカウントの自動削除とドライラン（saas） |
+| `server/src/invite.ts` | 招待コード（saas）。発行・失効は `scripts/admin.ts` または `scripts/issue-invite-code.ts` |
 | `server/src/google.ts` | Google の OpenID Connect（PKCE・ID トークンの検証） |
 | `server/src/accounts.ts` | アカウント登録・トライアル・締め出し（管理用 D1、saas） |
 | `server/src/session.ts` | ブラウザのセッション・CSRF・戻り先の検証（saas） |
@@ -69,7 +72,9 @@ Google アカウントでサインインするだけで使えるホスティン�
 | `server/src/mcpGate.ts` | 契約が無いときの `/mcp` の断り方（接続とツール一覧は通し、ツール呼び出しに案内を返す） |
 | `server/src/actions.ts` | 記録・集計・マスタのロジック（UserDb の SQLite + Drizzle） |
 | `drizzle/` | 単一ユーザー時代の D1 のマイグレーション（移行元。もう増やさない） |
-| `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション・契約・処理済み Webhook） |
+| `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション・契約・処理済み Webhook・管理監査ログ） |
+| `scripts/admin.ts` | 管理者 CLI（`account` / `comp` / `uncomp` / `ban` / `invite` / `purge` / `audit`） |
+| `scripts/restore-control-sql.ts` | R2 の管理用 D1 JSON バックアップからリストア SQL を生成 |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
 | `test/` | Vitest（Workers ランタイム上で Durable Object・OAuth・MCP を通しで動かす） |
 

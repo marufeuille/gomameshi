@@ -21,6 +21,7 @@ import {
 import { Hono, type Context } from "hono";
 import { verifyAccessJwt } from "./access";
 import { registerAccountRoutes } from "./accountRoutes";
+import { registerAdminRoutes } from "./adminRoutes";
 import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, type AppEnv } from "./config";
 import { escapeHtml, page, redirect } from "./html";
@@ -172,6 +173,21 @@ async function parseRequest(
 export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
   const app = new Hono<HonoEnv>();
 
+  app.onError((err, c) => {
+    console.error(
+      JSON.stringify({
+        msg: "unhandled error",
+        method: c.req.method,
+        path: c.req.path,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    if (c.req.path === "/admin" || c.req.path.startsWith("/admin/") || c.req.path.startsWith("/webhooks/")) {
+      return Response.json({ error: "internal_error" }, { status: 500 });
+    }
+    return page("ごまめし", '<p class="warn">エラーが発生しました。しばらくしてからお試しください。</p>', 500);
+  });
+
   app.get("/", (c) => {
     const mode = appMode(c.env);
     if (mode === "saas") return saasLanding(c.env);
@@ -183,6 +199,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
   registerSaasRoutes(app);
   registerAccountRoutes(app, getOptions);
   registerBillingRoutes(app);
+  registerAdminRoutes(app, getOptions);
 
   app.get("/authorize", async (c) => {
     const mode = appMode(c.env);

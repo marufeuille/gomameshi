@@ -39,6 +39,8 @@ export interface OptionalBindings {
   OPERATOR_NAME?: string;
   OPERATOR_ADDRESS?: string;
   OPERATOR_PHONE?: string;
+  /** Operator-only Bearer token for /admin/* endpoints (saas only, >= 32 chars). */
+  ADMIN_API_TOKEN?: string;
 }
 
 export type AppEnv = Env & OptionalBindings;
@@ -160,4 +162,10 @@ export function billingConfig(env: AppEnv): { ok: true; config: BillingConfig } 
       monthlyYen: yen!,
     },
   };
+}
+
+/** Operator token for /admin/* endpoints (saas mode), or null if unset/too short. */
+export function adminApiToken(env: AppEnv): string | null {
+  const token = trimmed(env.ADMIN_API_TOKEN);
+  return token && token.length >= MIN_SECRET_LENGTH ? token : null;
 }

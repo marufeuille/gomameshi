@@ -69,6 +69,15 @@ jobs:
       - name: Apply control database migrations
         if: steps.ready.outputs.ok == 'true'
         run: bunx wrangler d1 migrations apply DB --remote --env dev
+      - name: Ensure dev backups expire after 90 days
+        if: steps.ready.outputs.ok == 'true'
+        continue-on-error: true
+        run: |
+          if bunx wrangler r2 bucket lifecycle list gomameshi-dev-backups | grep -q expire-90d; then
+            echo "lifecycle rule already present"
+          else
+            bunx wrangler r2 bucket lifecycle add gomameshi-dev-backups expire-90d --expire-days 90 --force
+          fi
       - name: Deploy Worker
         if: steps.ready.outputs.ok == 'true'
         run: bunx wrangler deploy --env dev

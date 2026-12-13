@@ -18,11 +18,11 @@ import OAuthProvider, {
 } from "@cloudflare/workers-oauth-provider";
 import { env as globalEnv } from "cloudflare:workers";
 import { getAccount, isAccountId, type Account } from "./accounts";
-import { backupUserDb } from "./backup";
-import { deniedMessage, mcpAccess, settleAccount, settleLapsedAccounts } from "./billing";
+import { backupControlDb, backupUserDb } from "./backup";
+import { deniedMessage, mcpAccess, settleAccount } from "./billing";
 import { appMode, billingConfig, saasConfig, type AppEnv } from "./config";
 import { refuseToolCalls } from "./mcpGate";
-import { finishPendingPurges } from "./purge";
+import { runDailyMaintenance } from "./purge";
 import { stripeClient } from "./stripe";
 import { createAuthApp, createOAuthOptions, type AuthProps } from "./oauth";
 import { SELFHOST_USER } from "./userDb";
@@ -91,6 +91,7 @@ const mcpApi = {
     const { userId } = user;
     const { success } = await env.MCP_LIMITER.limit({ key: `${userId}:${auth.clientId ?? ""}` });
     if (!success) {
+      console.warn(JSON.stringify({ msg: "rate limited", limiter: "mcp", user: userId, client: auth.clientId ?? "" }));
       return Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
     }
     if (user.saas) {
@@ -116,28 +117,51 @@ const provider = new OAuthProvider(options);
 export default {
   fetch: (request, env, ctx) => provider.fetch(request, env, ctx),
   async scheduled(_controller, env) {
-    if (appMode(env) !== "selfhost") {
-      // In saas mode per-user data is covered by Durable Object PITR, not
-      // copied to R2. Backing up the control database is not done here yet.
-      console.log(JSON.stringify({ msg: "backup skipped", mode: env.APP_MODE }));
-      const cfg = saasConfig(env as AppEnv);
-      if (cfg.ok) {
-        // Trials and comps that lapsed unused become expired, so their
-        // data deletion date is set even if the person never comes back.
-        const settled = await settleLapsedAccounts(cfg.config.db);
-        console.log(JSON.stringify({ msg: "billing settled", lapsed: settled }));
-        const billing = billingConfig(env as AppEnv);
-        const purged = await finishPendingPurges({
-          db: cfg.config.db,
-          users: env.USER_DB,
-          oauth: getOAuthApi(options, env),
-          stripe: billing.ok ? stripeClient(billing.config.stripeSecretKey) : null,
-        });
-        console.log(JSON.stringify({ msg: "pending purges", ...purged }));
-      }
+    const mode = appMode(env);
+    if (mode === "selfhost") {
+      const result = await backupUserDb(env.USER_DB, SELFHOST_USER, env.BACKUPS);
+      console.log(JSON.stringify({ msg: "backup done", ...result }));
       return;
     }
-    const result = await backupUserDb(env.USER_DB, SELFHOST_USER, env.BACKUPS);
-    console.log(JSON.stringify({ msg: "backup done", ...result }));
+    if (mode === null) {
+      console.error(JSON.stringify({ msg: "cron skipped: invalid APP_MODE", mode: env.APP_MODE }));
+      return;
+    }
+
+    const cfg = saasConfig(env as AppEnv);
+    if (!cfg.ok) {
+      console.error(JSON.stringify({ msg: "daily maintenance skipped: saas settings missing", missing: cfg.missing }));
+      return;
+    }
+
+    const now = Date.now();
+    const billing = billingConfig(env as AppEnv);
+    const maintenance = await runDailyMaintenance(
+      {
+        db: cfg.config.db,
+        users: env.USER_DB,
+        oauth: getOAuthApi(options, env),
+        stripe: billing.ok ? stripeClient(billing.config.stripeSecretKey) : null,
+      },
+      { now },
+    );
+    console.log(JSON.stringify({ msg: "daily maintenance", ...maintenance }));
+
+    let backupErr: unknown = null;
+    try {
+      const backup = await backupControlDb(cfg.config.db, env.BACKUPS, new Date(now));
+      console.log(JSON.stringify({ msg: "control backup done", ...backup }));
+    } catch (e) {
+      backupErr = e;
+      console.error(
+        JSON.stringify({ msg: "control backup failed", error: e instanceof Error ? e.message : String(e) }),
+      );
+    }
+
+    if (backupErr) throw backupErr;
+    const failures = maintenance.gracePurges.failed + maintenance.pendingPurges.failed;
+    if (failures > 0) {
+      throw new Error(`daily maintenance completed with ${failures} purge failure(s)`);
+    }
   },
 } satisfies ExportedHandler<Env>;
