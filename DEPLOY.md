@@ -317,6 +317,29 @@ bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 
 通知先は外部サービスなので、`second_live_subscription` にはアカウント ID（`/account` の「お問い合わせ用 ID」と同じ値）が入る。手で解約する先を特定するのに要るため。送り先は自分だけが読めるチャンネルにすること。
 
+### 書き出し（`exportAll`）の上限
+
+`exportAll()` は1人分の全テーブルを1つの値にして返す。頭打ちになるのは **Worker のメモリ（128 MiB）ではなく、Durable Object の RPC が1つの戻り値に課す 32 MiB の上限**。メモリに余裕があってもここで先に止まる。
+
+実測（`test/exportSize.test.ts` が同じ値を見張っている）。
+
+| 指標 | 実測値 |
+| --- | --- |
+| `meal_logs` 1行あたりの JSON | 約 505 バイト |
+| `meal_logs` 1行あたりの RPC シリアライズ後 | 約 444 バイト |
+| 通ることを確認した行数 | 70,000 行（RPC で約 31 MiB） |
+| 落ちることを確認した行数 | 150,000 行（`Serialized RPC arguments or return values are limited to 32MiB`） |
+
+つまり限界は **`meal_logs` 約 75,000 行**。1日10品を記録し続けて 20 年以上にあたるので、当面は届かない。
+
+この境界を通る経路は3つ。どれも同じ上限を共有する。
+
+1. `/account/export`（saas・利用者1人分）
+2. `backupUserDb()`（selfhost の日次バックアップ）
+3. `POST /admin/accounts/:id/import` の `source: selfhost`（**書き出しと読み込みで2回跨ぐ**）
+
+**直すときに間違えやすい点**: Worker からのレスポンスをストリーミングにしても効かない。詰まるのは DO → Worker の境界なので、効くのは `exportAll()` をテーブルごと・オフセットごとに分けるか、DO から `ReadableStream` を返す形にするかのどちらか。
+
 ### 監視用ログメッセージ（Observability）
 
 `wrangler.jsonc` で Workers Observability（ログ・トレース）が有効になっており、主要な事象は次の JSON 構造化ログ（`msg` フィールド）で出力される。
