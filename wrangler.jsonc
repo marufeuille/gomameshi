@@ -70,6 +70,21 @@
       "name": "MCP_WRITE_LIMITER",
       "namespace_id": "4802",
       "simple": { "limit": 30, "period": 60 }
+    },
+    {
+      // 呼び出し元の IP ごと、/auth/*（Google サインイン）。
+      // 通常のサインインは 2 リクエストなので、やり直しを含めても足りる。
+      "name": "AUTH_LIMITER",
+      "namespace_id": "4803",
+      "simple": { "limit": 20, "period": 60 }
+    },
+    {
+      // 呼び出し元の IP ごと、/register（動的クライアント登録）。
+      // AI クライアントのサーバーが叩くので複数の利用者が同じ IP を共有しうる。
+      // 本物のトラフィックが当たらない程度にゆるくする。
+      "name": "REGISTER_LIMITER",
+      "namespace_id": "4804",
+      "simple": { "limit": 20, "period": 60 }
     }
   ],
   "vars": {
@@ -117,7 +132,9 @@
       "ratelimits": [
         // namespace_id は本番と分ける（カウンタを共有しない）
         { "name": "MCP_LIMITER", "namespace_id": "5801", "simple": { "limit": 120, "period": 60 } },
-        { "name": "MCP_WRITE_LIMITER", "namespace_id": "5802", "simple": { "limit": 30, "period": 60 } }
+        { "name": "MCP_WRITE_LIMITER", "namespace_id": "5802", "simple": { "limit": 30, "period": 60 } },
+        { "name": "AUTH_LIMITER", "namespace_id": "5803", "simple": { "limit": 20, "period": 60 } },
+        { "name": "REGISTER_LIMITER", "namespace_id": "5804", "simple": { "limit": 20, "period": 60 } }
       ],
       "vars": {
         "APP_MODE": "saas",

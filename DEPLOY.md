@@ -276,13 +276,28 @@ bun scripts/restore-control-sql.ts control-2026-12-12.json > restore.sql
 bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 ```
 
+### レート制限
+
+| 限度 | 単位 | 対象 |
+| --- | --- | --- |
+| `MCP_LIMITER` 120/分 | OAuth グラント（利用者×クライアント） | `/mcp` の全リクエスト |
+| `MCP_WRITE_LIMITER` 30/分 | OAuth グラント | 書き込みツールだけ |
+| `AUTH_LIMITER` 20/分 | 呼び出し元の IP | `/auth/*`（Google サインイン） |
+| `REGISTER_LIMITER` 20/分 | 呼び出し元の IP | `/register`（動的クライアント登録） |
+
+`/mcp` はトークンが要るのでグラント単位で数えられるが、サインインと登録はトークンが無い段階なので IP で数える（`CF-Connecting-IP`。Cloudflare がエッジで付け直すので、クライアントが詐称しても上書きされる）。`wrangler dev` とテストではこのヘッダーが無く、その場合は数えずに通す（全員で1つのバケツを共有するほうが害が大きいため）。IP は個人情報なのでログには出さず、「どの限度が効いたか」だけを `rate limited` に記録する。
+
+`/register` がゆるいのは、AI クライアントのサーバーが叩くので複数の利用者が同じ IP を共有しうるため。本物のトラフィックが当たらない水準にしてある。
+
+**これで止まらないもの**: Cloudflare の数え方は**ロケーション単位**で全体ではないので、実際の上限は「限度 × 攻撃者が到達するロケーション数」になる。また `period` は 10 秒か 60 秒しか選べないので、1 分より長い窓は表現できない。したがって**時間をかけて多数の IP から無料トライアルを取り続ける行為は止まらない**。トライアルの判定は `HMAC(Google sub)` だけなので、そこを塞ぐにはレート制限ではなく Turnstile か別のフィンガープリントが要る。
+
 ### 監視用ログメッセージ（Observability）
 
 `wrangler.jsonc` で Workers Observability（ログ・トレース）が有効になっており、主要な事象は次の JSON 構造化ログ（`msg` フィールド）で出力される。
 
 - Cron・バックアップ: `daily maintenance`, `control backup done`, `control backup failed`, `grace purge failed`, `purge failed`, `grace purge skipped: live stripe subscription`, `backup done`
 - Stripe Webhook: `stripe event`, `stripe event anomaly`（`customer_mismatch` / `no_account`）, `stripe event failed`, `stripe webhook invalid signature`
-- レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write"`）, `admin unauthorized`, `admin action`, `unhandled error`
+- レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write" | "auth" | "register"`）, `admin unauthorized`, `admin action`, `unhandled error`
 
 ## AI からつなぐ
 

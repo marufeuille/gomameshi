@@ -23,6 +23,7 @@ import { deniedMessage, mcpAccess, settleAccount } from "./billing";
 import { appMode, billingConfig, saasConfig, type AppEnv } from "./config";
 import { refuseToolCalls } from "./mcpGate";
 import { runDailyMaintenance } from "./purge";
+import { rateLimitPublic } from "./rateLimit";
 import { stripeClient } from "./stripe";
 import { createAuthApp, createOAuthOptions, type AuthProps } from "./oauth";
 import { SELFHOST_USER } from "./userDb";
@@ -115,7 +116,13 @@ options = createOAuthOptions(authApp, mcpApi, globalEnv.MCP_RESOURCE_URL);
 const provider = new OAuthProvider(options);
 
 export default {
-  fetch: (request, env, ctx) => provider.fetch(request, env, ctx),
+  async fetch(request, env, ctx) {
+    // Before the router: /auth/* and /register are reachable with no token,
+    // so the per-grant limiter on /mcp cannot cover them.
+    const limited = await rateLimitPublic(request, env);
+    if (limited) return limited;
+    return provider.fetch(request, env, ctx);
+  },
   async scheduled(_controller, env) {
     const mode = appMode(env);
     if (mode === "selfhost") {
