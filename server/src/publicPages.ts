@@ -228,60 +228,15 @@ export function saasLanding(env: AppEnv): Response {
       <span>SETUP</span>
     </div>
     <h2 class="section-heading">対応クライアント</h2>
-    <p class="section-intro">ログイン後のアカウント画面に、接続用の専用 URL と手順が表示されます。</p>
+    <p class="section-intro">Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。接続先の URL は全利用者で共通で、ログイン後のアカウント画面でも確認できます。</p>
   </div>
   <div class="setup-box">
-    <input type="radio" name="client-tab" id="tab-claude" class="tab-radio" checked>
-    <input type="radio" name="client-tab" id="tab-chatgpt" class="tab-radio">
-    <input type="radio" name="client-tab" id="tab-mcp" class="tab-radio">
-    <div class="tab-list" role="tablist" aria-label="対応クライアントの接続手順">
-      <label for="tab-claude" class="tab-label" role="tab">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 3v18"/><path d="M3 12h18"/>
-          <path d="M5.6 5.6l12.8 12.8"/><path d="M18.4 5.6L5.6 18.4"/>
-        </svg>
-        <span>Claude</span>
-      </label>
-      <label for="tab-chatgpt" class="tab-label" role="tab">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="8"/>
-          <path d="M12 4a8 8 0 0 1 5.6 13.6"/>
-          <path d="M12 20a8 8 0 0 1-5.6-13.6"/>
-        </svg>
-        <span>ChatGPT（Web 版）</span>
-      </label>
-      <label for="tab-mcp" class="tab-label" role="tab">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="4 17 10 11 4 5"/>
-          <line x1="12" y1="19" x2="20" y2="19"/>
-        </svg>
-        <span>手元の MCP クライアント</span>
-      </label>
-    </div>
-    <div class="tab-panels">
-      <div class="tab-panel panel-claude" role="tabpanel">
-        <ol class="step-list">
-          <li class="step-item"><span class="step-idx">1</span><span>「カスタマイズ」→「コネクタ」を開く</span></li>
-          <li class="step-item"><span class="step-idx">2</span><span>「+ 追加」→「カスタムコネクタを追加」を選び、下の URL を入力する</span></li>
-          <li class="step-item"><span class="step-idx">3</span><span>画面の案内に沿って、ごまめしへのアクセスを許可する</span></li>
-        </ol>
-      </div>
-      <div class="tab-panel panel-chatgpt" role="tabpanel">
-        <ol class="step-list">
-          <li class="step-item"><span class="step-idx">1</span><span><code>chatgpt.com/plugins</code> を開く</span></li>
-          <li class="step-item"><span class="step-idx">2</span><span>「+」→「カスタム MCP サーバーを追加」を選び、下の URL を入力する</span></li>
-          <li class="step-item"><span class="step-idx">3</span><span>画面の案内に沿って、ごまめしへのアクセスを許可する</span></li>
-        </ol>
-        <p class="step-note">ご利用のプランやワークスペース設定によっては使えない場合があります。</p>
-      </div>
-      <div class="tab-panel panel-mcp" role="tabpanel">
-        <ol class="step-list">
-          <li class="step-item"><span class="step-idx">1</span><span>Streamable HTTP と OAuth 2.1 に対応したクライアント（Claude Code 等）から接続できます</span></li>
-          <li class="step-item"><span class="step-idx">2</span><div><span>Claude Code の場合は次のコマンドで登録します</span><code class="step-code">claude mcp add --transport http gomameshi ${mcpUrl}</code></div></li>
-          <li class="step-item"><span class="step-idx">3</span><span>その後、<code>/mcp</code> からサインインしてアクセスを許可する</span></li>
-        </ol>
-      </div>
-    </div>
+    <ol class="step-list">
+      <li class="step-item"><span class="step-idx">1</span><span>お使いのクライアントの設定で、カスタムコネクタ（MCP サーバー）として下の URL を追加する</span></li>
+      <li class="step-item"><span class="step-idx">2</span><span>画面の案内に沿ってサインインし、ごまめしへのアクセスを許可する</span></li>
+    </ol>
+    <p class="step-note">追加する場所の呼び名や画面の作りは、クライアント側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
+    <p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${mcpUrl}</code></p>
     <div class="connector-sheet">
       <div class="connector-head">
         <span class="connector-tile" aria-hidden="true">
