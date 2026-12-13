@@ -153,6 +153,15 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
       key: `${grant.userId}:${grant.clientId}`,
     });
     if (!success) {
+      console.warn(
+        JSON.stringify({
+          msg: "rate limited",
+          limiter: "mcp_write",
+          user: grant.userId,
+          client: grant.clientId,
+          tool,
+        }),
+      );
       return failure("書き込みが多すぎます。1分ほど待ってから再試行してください");
     }
     try {

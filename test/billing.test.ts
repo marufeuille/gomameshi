@@ -127,6 +127,9 @@ async function fakeStripe(url: URL, init: RequestInit | undefined): Promise<Resp
     if (key) stripe.idempotent.set(key, c);
     return Response.json(c);
   }
+  if (method === "GET" && path === "/checkout/sessions") {
+    return Response.json({ data: [] });
+  }
   if (method === "POST" && path === "/checkout/sessions") {
     stripe.checkouts.push(form);
     const s = id("cs");
@@ -136,11 +139,20 @@ async function fakeStripe(url: URL, init: RequestInit | undefined): Promise<Resp
     stripe.portals.push(form);
     return Response.json({ id: id("bps"), url: "https://billing.stripe.com/p/session/test" });
   }
+  if (method === "GET" && path === "/subscriptions") {
+    const customer = url.searchParams.get("customer");
+    const data = [...stripe.subscriptions.values()].filter((s) => !customer || s.customer === customer);
+    return Response.json({ data });
+  }
   const m = /^\/subscriptions\/([^/]+)$/.exec(path);
   if (m) {
     const sub = stripe.subscriptions.get(decodeURIComponent(m[1]!));
     if (!sub) return Response.json({ error: { message: "No such subscription", code: "resource_missing" } }, { status: 404 });
     if (method === "POST") sub.cancel_at_period_end = form.get("cancel_at_period_end") === "true";
+    if (method === "DELETE") {
+      sub.status = "canceled";
+      sub.ended_at = Math.floor(Date.now() / 1000);
+    }
     return Response.json(sub);
   }
   return Response.json({ error: { message: `unexpected ${method} ${path}` } }, { status: 400 });

@@ -2,10 +2,13 @@
 // that registers it in the control D1. Only the code's hash is stored, so
 // note the code down: it cannot be shown again.
 //
+// For audited remote issuance via the admin API, use:
+//   bun scripts/admin.ts invite issue [--days <日数>] [--reason <理由>]
+//
 //   bun scripts/issue-invite-code.ts            no end date
 //   bun scripts/issue-invite-code.ts --days 365 free for 365 days from use
 
-import { inviteCodeHash } from "../server/src/invite";
+import { generateInviteCode, inviteCodeHash } from "../server/src/invite";
 
 const args = process.argv.slice(2);
 let days: number | null = null;
@@ -17,12 +20,7 @@ if (args.length > 0) {
   }
 }
 
-// Crockford's base32 (no I, L, O or U); 16 characters are 80 random bits.
-const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const code = [...crypto.getRandomValues(new Uint8Array(16))]
-  .map((b) => ALPHABET[b % 32])
-  .join("")
-  .replace(/(.{4})(?=.)/g, "$1-");
+const code = generateInviteCode();
 
 const sql = `INSERT INTO invite_codes (code_hash, comp_days, created_at) VALUES ('${await inviteCodeHash(code)}', ${days ?? "NULL"}, ${Date.now()})`;
 

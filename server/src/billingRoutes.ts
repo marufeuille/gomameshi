@@ -138,6 +138,7 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     const payload = await c.req.text();
     if (payload.length > MAX_WEBHOOK_BYTES) return Response.json({ error: "too_large" }, { status: 413 });
     if (!(await verifyStripeSignature(billing.config.webhookSecret, c.req.header("stripe-signature") ?? null, payload))) {
+      console.warn(JSON.stringify({ msg: "stripe webhook invalid signature" }));
       return Response.json({ error: "invalid_signature" }, { status: 400 });
     }
 
@@ -153,7 +154,11 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
 
     try {
       const outcome = await handleStripeEvent(cfg.config.db, stripeClient(billing.config.stripeSecretKey), event);
-      console.log(JSON.stringify({ msg: "stripe event", id: event.id, type: event.type, outcome }));
+      if (outcome === "customer_mismatch" || outcome === "no_account") {
+        console.warn(JSON.stringify({ msg: "stripe event anomaly", id: event.id, type: event.type, outcome }));
+      } else {
+        console.log(JSON.stringify({ msg: "stripe event", id: event.id, type: event.type, outcome }));
+      }
       return Response.json({ received: true, outcome });
     } catch (e) {
       // Not recorded as processed: Stripe sends it again later.

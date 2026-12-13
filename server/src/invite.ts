@@ -8,6 +8,16 @@ import { compAccount, mcpAccess } from "./billing";
 import { expireOpenCheckouts, type StripeClient } from "./stripe";
 import { sha256Hex } from "./tokens";
 
+// Crockford's base32 (no I, L, O or U); 16 characters are 80 random bits.
+const INVITE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+export function generateInviteCode(): string {
+  return [...crypto.getRandomValues(new Uint8Array(16))]
+    .map((b) => INVITE_ALPHABET[b % 32])
+    .join("")
+    .replace(/(.{4})(?=.)/g, "$1-");
+}
+
 /** Codes are typed by hand: case, spaces and hyphens do not matter. */
 export const normalizeInviteCode = (code: string): string => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
@@ -34,7 +44,9 @@ export async function redeemInviteCode(
   const hash = await inviteCodeHash(code);
   // Claiming the code first means two requests can never both use it.
   const claimed = await db
-    .prepare("UPDATE invite_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL RETURNING comp_days")
+    .prepare(
+      "UPDATE invite_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL RETURNING comp_days",
+    )
     .bind(now, accountId, hash)
     .first<{ comp_days: number | null }>();
   if (!claimed) return { kind: "invalid" };

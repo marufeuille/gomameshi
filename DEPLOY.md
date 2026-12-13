@@ -22,6 +22,7 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 - `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`
 - `SESSION_SECRET` / `TRIAL_HASH_PEPPER`（本番とは別の値）
 - `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID` / `PLAN_MONTHLY_YEN`（`290`）
+- `ADMIN_API_TOKEN`（任意。32文字以上のランダム値。`/admin/*` と `scripts/admin.ts` を使う場合）
 - `SUPPORT_EMAIL`（任意。`/terms`・`/privacy`・`/tokushoho`・`/account` の連絡先表示用）
 
 dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブがデプロイの前に当てる。
@@ -53,7 +54,7 @@ dev の管理用 D1 のマイグレーションは、`deploy-dev` ジョブが�
 
 API トークンの権限:
 
-- アカウント: Workers Scripts・Workers KV Storage・Workers R2 Storage・Access: Apps and Policies（Edit）、Account Settings（Read）
+- アカウント: Workers Scripts・Workers KV Storage・Workers R2 Storage・Access: Apps and Policies（Edit）、Account Settings（Read）、および saas モードの管理用 D1 マイグレーションを使う場合は D1（Edit）
 - ゾーン（独自ドメインを使う場合）: Workers Routes・DNS（Edit）
 
 ### Cloudflare のリソース（作成済み、ID は `wrangler.jsonc`）
@@ -92,8 +93,9 @@ Google でサインインした誰でも使えるようにする。メールア�
    | `GOOGLE_CLIENT_SECRET` | 1. のクライアントシークレット |
    | `SESSION_SECRET` | 32文字以上のランダム値（`openssl rand -hex 32`）。サインイン途中の状態 Cookie の暗号化とフォームの CSRF トークンに使う |
    | `TRIAL_HASH_PEPPER` | 32文字以上のランダム値。Google の `sub` のハッシュ鍵。**後から変えない**（変えると全アカウント・トライアル履歴・締め出しが引けなくなる） |
+   | `ADMIN_API_TOKEN` | 任意。32文字以上のランダム値（`openssl rand -hex 32`）。`/admin/*` と `scripts/admin.ts` で使う（未設定時は `/admin/*` が 503） |
 
-   どれかが欠けているあいだ、サインイン・同意画面・`/mcp` は 503 を返す。`ACCESS_DEV_BYPASS` は saas モードでは効かない。
+   上の必須4つ（`GOOGLE_CLIENT_ID`〜`TRIAL_HASH_PEPPER`）のどれかが欠けているあいだ、サインイン・同意画面・`/mcp` は 503 を返す。`ACCESS_DEV_BYPASS` は saas モードでは効かない。
 4. `/authorize` に Cloudflare Access を被せない（`scripts/ensure-access.mjs` は `APP_MODE=saas` なら何もしない）。
 
 流れ: AI が `/authorize` を開く → セッションが無ければ `/auth/google` から Google でサインイン → 同意画面に戻る → 許可するとトークンが発行される。初めてのサインインでアカウントができ、14日間の無料トライアルが始まる（カード登録なし）。トライアルを使ったことがある Google アカウントは、作り直してもトライアルは付かない。
@@ -171,7 +173,8 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 - `blocked_subjects`: 締め出した `sub` のハッシュ（新規登録もサインインも断る）
 - `sessions`: ブラウザのセッション（Cookie `__Host-session` のトークンの SHA-256。30日、1日ごとに入れ替え）
 - `stripe_events`: 処理済みの Stripe Webhook イベント ID（再送を二度処理しない）
-- `invite_codes`: 招待コードの SHA-256、無料にする日数、使ったアカウント
+- `invite_codes`: 招待コードの SHA-256、無料にする日数、使ったアカウント、失効日時（`revoked_at`）
+- `admin_audit_logs`: 管理 API・手動メンテナンスの実行記録
 
 ### アカウント画面（`/account`）
 
@@ -199,6 +202,55 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 | `OPERATOR_NAME` | 任意。販売事業者・運営統括責任者の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 | `OPERATOR_ADDRESS` | 任意。所在地の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 | `OPERATOR_PHONE` | 任意。電話番号の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
+
+### 管理者用 API・CLI（`/admin/*`）
+
+`APP_MODE="saas"` かつ 32 文字以上の `ADMIN_API_TOKEN` を設定すると、管理 API（`/admin/*`）が有効になる（`selfhost` モードでは 404、`ADMIN_API_TOKEN` 未設定時は 503）。一般ユーザーのブラウザセッションや MCP の OAuth トークンからは実行できない（401）。
+
+操作には `scripts/admin.ts` を使う（環境変数 `GOMAMESHI_ADMIN_URL` と `GOMAMESHI_ADMIN_TOKEN` を設定。ローカル検証の `localhost` 以外は HTTPS のみ許可）。
+
+```sh
+bun scripts/admin.ts account <users.id>
+bun scripts/admin.ts comp <users.id> [--days 30] [--reason "..."]
+bun scripts/admin.ts uncomp <users.id> [--reason "..."]
+bun scripts/admin.ts ban <users.id> [--reason "..."] --yes
+bun scripts/admin.ts invite issue [--days 365] [--reason "..."]
+bun scripts/admin.ts invite list [--status active|used|revoked|all]
+bun scripts/admin.ts invite revoke (--code XXXX-XXXX-XXXX-XXXX | --hash <sha256>) [--reason "..."]
+bun scripts/admin.ts purge --dry-run [--limit 50]
+bun scripts/admin.ts purge --execute --yes [--limit 50]
+bun scripts/admin.ts audit [--limit 50]
+```
+
+- **BAN（`ban`）**: `blocked_subjects` に `sub_hash` を登録して即時に新規登録・サインイン・`/mcp` を遮断したうえで、Stripe サブスクを即時解約し、`UserDb`・セッション・OAuth グラントを削除する。
+- **監査ログ**: すべての管理操作は管理用 D1 の `admin_audit_logs` と構造化ログ（`msg: "admin action"`）へ記録する（招待コード平文や `sub_hash` は記録しない）。
+
+### 日次 Cron・自動削除・バックアップと復旧
+
+毎日 03:00 JST（`0 18 * * *`）の Cron Trigger はモードごとに次を実行する。
+
+- **`selfhost` モード**: `UserDb("selfhost")` の全テーブル JSON を R2 `do/selfhost/YYYY-MM-DD.json` へ保存（90 日自動失効）＋ Durable Object 標準の 30 日 PITR。
+- **`saas` モード**:
+  1. 期限切れトライアル・招待を `expired` に確定し、`grace_ends_at`（終了から 30 日後）を補完する。
+  2. `grace_ends_at <= now` となった `expired`（30 日後）／`canceled`（90 日後）アカウントを自動削除する（1 回あたり最大 50 件、削除直前に Stripe 側で有効サブスクリプションの有無を再確認）。
+  3. 途中中断した退会削除を仕上げ、期限切れブラウザセッションを掃除する。
+  4. 管理用 D1 の永続テーブル（`users`・`trial_fingerprints`・`blocked_subjects`・`stripe_events`・`invite_codes`・`admin_audit_logs`）を R2 `control/YYYY-MM-DD.json` へ保存する（90 日自動失効、揮発する `sessions` は除外）。利用者の `UserDb` は R2 へコピーせず、Durable Object 標準 30 日 PITR と本人による `/account/export` で扱う。
+  5. R2 バックアップ失敗や個別パージの失敗時は構造化エラーログを出したうえで例外を送出し、Workers Observability 上で失敗として検知できるようにする。
+
+管理用 D1 の復旧はまず Cloudflare D1 Time Travel を優先する。R2 の `control/YYYY-MM-DD.json` から戻す場合は、次で SQL を生成して適用する。
+
+```sh
+bun scripts/restore-control-sql.ts control-2026-12-12.json > restore.sql
+bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
+```
+
+### 監視用ログメッセージ（Observability）
+
+`wrangler.jsonc` で Workers Observability（ログ・トレース）が有効になっており、主要な事象は次の JSON 構造化ログ（`msg` フィールド）で出力される。
+
+- Cron・バックアップ: `daily maintenance`, `control backup done`, `control backup failed`, `grace purge failed`, `purge failed`, `grace purge skipped: live stripe subscription`, `backup done`
+- Stripe Webhook: `stripe event`, `stripe event anomaly`（`customer_mismatch` / `no_account`）, `stripe event failed`, `stripe webhook invalid signature`
+- レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write"`）, `admin unauthorized`, `admin action`, `unhandled error`
 
 ## AI からつなぐ
 

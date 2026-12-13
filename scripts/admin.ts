@@ -1,0 +1,219 @@
+// Operator CLI for /admin/* endpoints (saas mode).
+//
+// Env:
+//   GOMAMESHI_ADMIN_URL    Worker origin (https://..., or http://localhost:... for local dev)
+//   GOMAMESHI_ADMIN_TOKEN  Bearer token matching ADMIN_API_TOKEN on the Worker
+
+const USAGE = `usage: bun scripts/admin.ts [--url <origin>] <command>
+
+Commands:
+  account <userId>
+  comp <userId> [--days <N>] [--reason <text>]
+  uncomp <userId> [--reason <text>]
+  ban <userId> [--reason <text>] --yes
+  invite issue [--days <N>] [--reason <text>]
+  invite list [--status all|active|used|revoked] [--limit <N>]
+  invite revoke (--code <CODE> | --hash <HEX>) [--reason <text>]
+  purge [--dry-run | --execute --yes] [--limit <N>]
+  audit [--limit <N>]
+
+Environment:
+  GOMAMESHI_ADMIN_URL     Worker origin (or pass --url)
+  GOMAMESHI_ADMIN_TOKEN   Operator Bearer token (ADMIN_API_TOKEN)`;
+
+function fail(message: string): never {
+  console.error(message);
+  process.exit(1);
+}
+
+interface ParsedArgs {
+  positional: string[];
+  flags: Map<string, string | true>;
+}
+
+const VALUE_FLAGS = new Set(["--url", "--days", "--reason", "--status", "--limit", "--code", "--hash"]);
+const BOOL_FLAGS = new Set(["--yes", "--dry-run", "--execute", "--help", "-h"]);
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const positional: string[] = [];
+  const flags = new Map<string, string | true>();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg.startsWith("-")) {
+      if (BOOL_FLAGS.has(arg)) {
+        flags.set(arg, true);
+        continue;
+      }
+      if (VALUE_FLAGS.has(arg)) {
+        const val = argv[++i];
+        if (val === undefined) fail(`missing value for ${arg}`);
+        flags.set(arg, val);
+        continue;
+      }
+      fail(`unknown option: ${arg}`);
+    }
+    positional.push(arg);
+  }
+  return { positional, flags };
+}
+
+function stringFlag(flags: Map<string, string | true>, name: string): string | undefined {
+  const v = flags.get(name);
+  return typeof v === "string" ? v : undefined;
+}
+
+function positiveIntFlag(flags: Map<string, string | true>, name: string): number | undefined {
+  const raw = stringFlag(flags, name);
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw)) fail(`${name} must be a positive integer`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) fail(`${name} must be a positive integer`);
+  return n;
+}
+
+function validateBaseUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    fail(`invalid GOMAMESHI_ADMIN_URL: ${raw}`);
+  }
+  const local =
+    url.protocol === "http:" &&
+    (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
+  if (url.protocol !== "https:" && !local) {
+    fail("refusing non-HTTPS admin URL (only localhost/127.0.0.1/[::1] may use http://)");
+  }
+  return url.origin;
+}
+
+const { positional, flags } = parseArgs(process.argv.slice(2));
+if (flags.has("--help") || flags.has("-h") || positional.length === 0) {
+  console.log(USAGE);
+  process.exit(flags.has("--help") || flags.has("-h") ? 0 : 1);
+}
+
+const rawUrl = stringFlag(flags, "--url") ?? process.env.GOMAMESHI_ADMIN_URL;
+const token = process.env.GOMAMESHI_ADMIN_TOKEN?.trim();
+if (!rawUrl) fail("GOMAMESHI_ADMIN_URL (or --url) is required");
+if (!token) fail("GOMAMESHI_ADMIN_TOKEN is required");
+
+const origin = validateBaseUrl(rawUrl);
+
+async function request(method: "GET" | "POST", path: string, body?: unknown): Promise<void> {
+  const res = await fetch(`${origin}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let formatted = text;
+  try {
+    formatted = JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    // Keep raw text when response is not JSON.
+  }
+  if (!res.ok) {
+    console.error(`HTTP ${res.status} ${method} ${path}\n${formatted}`);
+    process.exit(1);
+  }
+  console.log(formatted);
+}
+
+const [cmd, sub, extra] = positional;
+
+switch (cmd) {
+  case "account": {
+    if (!sub || positional.length !== 2) fail("usage: bun scripts/admin.ts account <userId>");
+    await request("GET", `/admin/accounts/${encodeURIComponent(sub)}`);
+    break;
+  }
+  case "comp": {
+    if (!sub || positional.length !== 2) fail("usage: bun scripts/admin.ts comp <userId> [--days <N>] [--reason <text>]");
+    const days = positiveIntFlag(flags, "--days");
+    const reason = stringFlag(flags, "--reason");
+    await request("POST", `/admin/accounts/${encodeURIComponent(sub)}/comp`, {
+      ...(days !== undefined ? { days } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    break;
+  }
+  case "uncomp": {
+    if (!sub || positional.length !== 2) fail("usage: bun scripts/admin.ts uncomp <userId> [--reason <text>]");
+    const reason = stringFlag(flags, "--reason");
+    await request("POST", `/admin/accounts/${encodeURIComponent(sub)}/uncomp`, {
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    break;
+  }
+  case "ban": {
+    if (!sub || positional.length !== 2) fail("usage: bun scripts/admin.ts ban <userId> [--reason <text>] --yes");
+    if (!flags.has("--yes")) fail("ban deletes all user data permanently and blocks re-registration; pass --yes to confirm");
+    const reason = stringFlag(flags, "--reason");
+    await request("POST", `/admin/accounts/${encodeURIComponent(sub)}/ban`, {
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    break;
+  }
+  case "invite": {
+    if (sub === "issue") {
+      if (positional.length !== 2) fail("usage: bun scripts/admin.ts invite issue [--days <N>] [--reason <text>]");
+      const days = positiveIntFlag(flags, "--days");
+      const reason = stringFlag(flags, "--reason");
+      await request("POST", "/admin/invites", {
+        ...(days !== undefined ? { days } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      });
+    } else if (sub === "list") {
+      if (positional.length !== 2) fail("usage: bun scripts/admin.ts invite list [--status all|active|used|revoked] [--limit <N>]");
+      const status = stringFlag(flags, "--status");
+      if (status !== undefined && !["all", "active", "used", "revoked"].includes(status)) {
+        fail("--status must be one of: all, active, used, revoked");
+      }
+      const limit = positiveIntFlag(flags, "--limit");
+      const q = new URLSearchParams();
+      if (status) q.set("status", status);
+      if (limit !== undefined) q.set("limit", String(limit));
+      const suffix = q.toString() ? `?${q.toString()}` : "";
+      await request("GET", `/admin/invites${suffix}`);
+    } else if (sub === "revoke") {
+      if (positional.length !== 2) fail("usage: bun scripts/admin.ts invite revoke (--code <CODE> | --hash <HEX>) [--reason <text>]");
+      const code = stringFlag(flags, "--code");
+      const codeHash = stringFlag(flags, "--hash");
+      if ((code ? 1 : 0) + (codeHash ? 1 : 0) !== 1) fail("pass exactly one of --code or --hash");
+      const reason = stringFlag(flags, "--reason");
+      await request("POST", "/admin/invites/revoke", {
+        ...(code ? { code } : {}),
+        ...(codeHash ? { codeHash } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      });
+    } else {
+      fail("usage: bun scripts/admin.ts invite <issue|list|revoke> ...");
+    }
+    break;
+  }
+  case "purge": {
+    if (positional.length !== 1) fail("usage: bun scripts/admin.ts purge [--dry-run | --execute --yes] [--limit <N>]");
+    const execute = flags.has("--execute");
+    const dryRunFlag = flags.has("--dry-run");
+    if (execute && dryRunFlag) fail("cannot pass both --dry-run and --execute");
+    if (execute && !flags.has("--yes")) fail("--execute purges expired accounts permanently; pass --yes to confirm");
+    const limit = positiveIntFlag(flags, "--limit");
+    await request("POST", "/admin/cron/purge", {
+      dryRun: !execute,
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    break;
+  }
+  case "audit": {
+    if (positional.length !== 1 || extra !== undefined) fail("usage: bun scripts/admin.ts audit [--limit <N>]");
+    const limit = positiveIntFlag(flags, "--limit");
+    await request("GET", `/admin/audit-logs${limit !== undefined ? `?limit=${limit}` : ""}`);
+    break;
+  }
+  default:
+    fail(`unknown command: ${cmd}\n\n${USAGE}`);
+}
