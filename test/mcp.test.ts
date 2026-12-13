@@ -221,6 +221,7 @@ describe("OAuth + MCP", () => {
         "get_daily_summaries",
         "list_meal_logs",
         "search_foods",
+        "resolve_foods",
         "log_meal",
         "update_meal_log",
         "delete_meal_log",
@@ -479,6 +480,57 @@ describe("OAuth + MCP", () => {
       true,
       true,
     ]);
+  });
+
+  it("resolves a whole meal's names at once and absorbs spelling variants", async () => {
+    const mine = await tool<{ id: number }>(token, "create_food", {
+      name: "いつものプロテイン",
+      basisType: "serving",
+      basisLabel: "1杯（30g）あたり",
+      kcal: 120,
+      proteinG: 24,
+      fatG: 1,
+      carbsG: 3,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "杯",
+    });
+    type Resolved = {
+      results: Array<{
+        name: string;
+        match: string;
+        candidates: Array<{ id: number; name: string; match: string; defaultUnit: string }>;
+      }>;
+    };
+    const res = await tool<Resolved>(token, "resolve_foods", {
+      names: ["ごはん", "タマネギ", "醤油", "いつものプロテイン", "トマト", "クスクス"],
+      limit: 3,
+    });
+    expect(res.isError).toBe(false);
+    const [rice, onion, soy, protein, tomato, none] = res.data.results;
+    expect(rice).toMatchObject({ name: "ごはん", match: "exact" });
+    expect(rice!.candidates[0]).toMatchObject({ id: RICE_ID, match: "exact" });
+    expect(onion!.candidates[0]).toMatchObject({ name: "たまねぎ りん茎 生", match: "close" });
+    expect(soy!.candidates[0]).toMatchObject({ name: "こいくちしょうゆ", match: "exact" });
+    expect(protein!.candidates[0]).toMatchObject({ id: mine.data.id, match: "exact", defaultUnit: "杯" });
+    expect(tomato!.match).toBe("weak");
+    expect(none).toMatchObject({ match: "none", candidates: [] });
+    expect(rice!.candidates.length).toBeLessThanOrEqual(3);
+
+    const tooMany = await tool(token, "resolve_foods", {
+      names: Array.from({ length: 31 }, (_, i) => `食品${i}`),
+    });
+    expect(tooMany.isError).toBe(true);
+  });
+
+  it("search_foods folds kana and ranks the closest name first", async () => {
+    const found = await tool<{ foods: Array<{ name: string }>; total: number }>(token, "search_foods", {
+      query: "玉ねぎ",
+    });
+    expect(found.data.foods[0]!.name).toBe("たまねぎ りん茎 生");
+    // The old substring search is kept as a fallback: a shelf bracket still finds its foods.
+    const shelf = await tool<{ total: number }>(token, "search_foods", { query: "若どり" });
+    expect(shelf.data.total).toBeGreaterThan(0);
   });
 
   it("refuses writes to a read-only grant", async () => {

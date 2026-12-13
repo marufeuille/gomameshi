@@ -19,6 +19,12 @@ import {
   type CatalogFood,
   type FoodRow,
 } from "./catalog";
+import {
+  coreMatchKey,
+  foodCores,
+  scoreFoodMatches,
+  type MatchStrength,
+} from "./foodMatch";
 
 type Db = ReturnType<Ctx["db"]>;
 type LogRow = typeof schema.mealLogs.$inferSelect;
@@ -310,52 +316,6 @@ function normName(s: string): string {
   return s
     .toLowerCase()
     .replace(/[\s　]+/g, "")
-    .replace(/[（）()]/g, "");
-}
-
-/**
- * The match key for ingredient↔master matching: the food's identity with
- * all classification noise removed. Composition-table names look like
- * "にわとり ［若どり・主品目］ むね 皮なし 生" or "だいず ［豆腐・油揚げ類］
- * 木綿豆腐" — the ＜群＞・（〜類）tokens and the ［分類］brackets say which
- * shelf the food sits on, not what it is, and they broke naive substring
- * matching (an ingredient "鶏もも肉" never appears verbatim inside them).
- * What remains ("にわとりむね皮なし生", "だいず木綿豆腐") is what recipes
- * actually name.
- */
-/** Fold katakana to hiragana (recipes and the table mix the two freely). */
-function foldKana(s: string): string {
-  return s.replace(/[ァ-ヶ]/g, (ch) =>
-    String.fromCharCode(ch.charCodeAt(0) - 0x60),
-  );
-}
-
-/**
- * Bracket contents in table names are classification noise when they say
- * which shelf/grade the food sits on （［若どり・主品目］, ［豆腐・油揚げ
- * 類］, ［大型種肉］, ［水稲めし］) — but sometimes the bracket IS the
- * food （［ひき肉］, ［小麦粉］). Only the classification forms are
- * dropped; everything else stays as part of the name.
- */
-function isClassificationBracket(content: string): boolean {
-  return /品目|種肉|種・|水稲めし|陸稲めし/.test(content) || content.endsWith("類");
-}
-
-function coreMatchKey(s: string): string {
-  return foldKana(
-    s
-      .replace(/＜[^＞]*＞/g, "")
-      .replace(/［([^］]*)］/g, (_m, c: string) =>
-        isClassificationBracket(c) ? "" : c,
-      )
-      .replace(/\[([^\]]*)\]/g, (_m, c: string) =>
-        isClassificationBracket(c) ? "" : c,
-      )
-      .replace(/（[^）]*類）/g, "")
-      .replace(/\([^)]*\)/g, "")
-      .toLowerCase(),
-  )
-    .replace(/[\s　・,、]+/g, "")
     .replace(/[（）()]/g, "");
 }
 
@@ -1442,6 +1402,61 @@ async function bumpFoodUse(db: Db, food: FoodRow): Promise<void> {
 }
 
 /** Most used first, then most recently used, then by name (as SQL did). */
+// Match cores of catalog foods never change within an isolate, so they are
+// computed once; a user's own foods are few and computed per call.
+const catalogCoreCache = new Map<number, string[]>();
+
+/** foodCores per row, aligned with `rows`, for foodMatch.ts. */
+function coresOf(rows: readonly FoodRow[]): string[][] {
+  return rows.map((r) => {
+    if (!isCatalogFoodId(r.id)) return foodCores(r.name);
+    let cores = catalogCoreCache.get(r.id);
+    if (!cores) {
+      cores = foodCores(r.name);
+      catalogCoreCache.set(r.id, cores);
+    }
+    return cores;
+  });
+}
+
+// A resolve_foods candidate: just what is needed to pick it and log it.
+// A whole meal's candidates go back at once, so the micronutrients and
+// citations of foodOut are left out (get_foods returns them).
+const resolvedFoodOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  match: z.enum(["exact", "close", "weak"]),
+  source: z.enum(["table", "label", "manual", "ai", "blend"]),
+  basisLabel: z.string(),
+  kcal: z.number(),
+  proteinG: z.number(),
+  fatG: z.number(),
+  carbsG: z.number(),
+  saltG: z.number().nullable(),
+  defaultAmount: z.number(),
+  defaultUnit: z.string(),
+  unitGrams: z.number().nullable(),
+  useCount: z.number(),
+});
+
+function toResolvedFood(row: FoodRow): Omit<z.infer<typeof resolvedFoodOut>, "match"> {
+  return {
+    id: row.id,
+    name: row.name,
+    source: row.source,
+    basisLabel: row.basisLabel,
+    kcal: row.kcal,
+    proteinG: row.proteinG,
+    fatG: row.fatG,
+    carbsG: row.carbsG,
+    saltG: row.saltG,
+    defaultAmount: row.defaultAmount,
+    defaultUnit: row.defaultUnit,
+    unitGrams: row.unitGrams,
+    useCount: row.useCount,
+  };
+}
+
 function byUse(a: FoodRow, b: FoodRow): number {
   if (a.useCount !== b.useCount) return b.useCount - a.useCount;
   const at = a.lastUsedAt?.getTime() ?? -Infinity;
@@ -1540,16 +1555,57 @@ export const Actions = {
           total: rows.length,
         };
       }
+      // Matching （foodMatch.ts) ranks by how firmly a food is the name —
+      // folding katakana, dropping the table's shelf brackets and trying
+      // aliases （玉ねぎ → たまねぎ). The plain substring of the old search
+      // is kept as a fallback, so the change can only add hits.
+      const ranked = scoreFoodMatches(q, rows, coresOf(rows)).map((m) => m.food);
+      const seen = new Set(ranked.map((r) => r.id));
       const nq = normName(q);
-      const matched = rows.filter((r) => normName(r.name).includes(nq));
-      // Relevance first (name starts with the query), then the usual
-      // most-used ordering rows already carry.
-      const starts = matched.filter((r) => normName(r.name).startsWith(nq));
-      const rest = matched.filter((r) => !normName(r.name).startsWith(nq));
-      const ordered = [...starts, ...rest];
+      const substring = rows.filter(
+        (r) => !seen.has(r.id) && normName(r.name).includes(nq),
+      );
+      const ordered = [...ranked, ...substring];
       return {
         foods: ordered.slice(offset, offset + limit).map(toFoodOut),
-        total: matched.length,
+        total: ordered.length,
+      };
+    },
+  }),
+
+  resolveFoods: defineAction({
+    description:
+      "Matches several free-text food names to the master at once (one meal, up to 30 names). Each name gets its best candidates with a strength: exact (the name is the food), close (the food is the name plus state words like 生・皮つき, no cooked or processed form the name did not ask for), weak (anything looser), or none when nothing matches. Candidates carry the per-basis values and default unit needed to log them.",
+    request: z.object({
+      names: z.array(z.string().trim().min(1).max(100)).min(1).max(30),
+      limit: z.number().int().positive().max(10).optional(),
+    }),
+    response: z.object({
+      results: z.array(
+        z.object({
+          name: z.string(),
+          match: z.enum(["exact", "close", "weak", "none"]),
+          candidates: z.array(resolvedFoodOut),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = (await loadAllFoods(db)).filter((f) => f.deletedAt == null);
+      const cores = coresOf(rows);
+      const limit = args.limit ?? 5;
+      return {
+        results: args.names.map((name) => {
+          const scored = scoreFoodMatches(name, rows, cores);
+          // Equal scores: the food this user records more often first.
+          scored.sort((a, b) => a.score - b.score || byUse(a.food, b.food));
+          const candidates = scored.slice(0, limit).map((m) => ({
+            ...toResolvedFood(m.food),
+            match: m.strength,
+          }));
+          const match: MatchStrength | "none" = candidates[0]?.match ?? "none";
+          return { name, match, candidates };
+        }),
       };
     },
   }),

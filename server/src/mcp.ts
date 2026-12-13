@@ -258,7 +258,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "食品マスタの検索",
       description:
-        "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前の部分一致で探す。よく使う順。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。",
+        "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前で探す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）を吸収し、名前に近い順、同じ近さならよく使う順。記録する品目の対応づけには resolve_foods を使う。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。",
       inputSchema: z.object({
         query: z.string().max(100).optional(),
         source: z.enum(["table", "label", "manual", "ai", "blend"]).optional(),
@@ -268,6 +268,18 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
       annotations: readOnly,
     },
     (args) => read(() => call("listFoods", { ...args, limit: args.limit ?? 20 })),
+  );
+
+  server.registerTool(
+    "resolve_foods",
+    {
+      title: "品名をまとめてマスタに対応づける",
+      description:
+        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。候補には記録に使う基準値と既定の単位が付く。",
+      inputSchema: Actions.resolveFoods.request,
+      annotations: readOnly,
+    },
+    (args) => read(() => call("resolveFoods", args)),
   );
 
   server.registerTool(
