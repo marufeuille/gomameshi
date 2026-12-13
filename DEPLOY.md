@@ -11,22 +11,27 @@
 | 環境 | Worker | 設定 | URL | デプロイ |
 |---|---|---|---|---|
 | 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル（`APP_MODE=saas`） | `https://gomameshi.app` | 手動（`target: production`） |
-| dev | `gomameshi-dev` | `wrangler.jsonc` の `env.dev`（`APP_MODE=saas`） | `https://gomameshi-dev.marufeuille.workers.dev` | `main` へのマージで自動 |
+| dev | `gomameshi-dev` | `wrangler.jsonc` の `env.dev`（`APP_MODE=saas`） | `https://dev.gomameshi.app` | `main` へのマージで自動 |
 
 dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ごとに別なので、dev から本番のデータには触れない。dev のデータは使い捨てでよい。
 
 ### カスタムドメイン（`gomameshi.app`）
 
-本番は `gomameshi.app` だけで公開し、`workers_dev` を `false` にして `gomameshi.marufeuille.workers.dev` を閉じている（`workers_dev` は継承されるキーなので、`env.dev` には `true` を明示して dev の `workers.dev` URL を残している）。Cloudflare 側は手作業:
+本番は `gomameshi.app`、dev は `dev.gomameshi.app` だけで公開し、`workers_dev` を `false` にして `*.workers.dev` を両方閉じている（`workers_dev` は継承されるキーなので、`env.dev` は何も書かずにこの `false` を引き継ぐ）。Cloudflare 側は手作業:
 
 1. ダッシュボードにゾーン `gomameshi.app` を追加し、レジストラのネームサーバーを Cloudflare のものに向ける（伝播待ち）。
 2. Worker `gomameshi` の Settings → Domains & Routes で `gomameshi.app` をカスタムドメインとして割り当てる（DNS レコードと証明書は Cloudflare が作る）。`www` を使う場合も同様に割り当てるか、リダイレクトルールを作る。
 3. SSL/TLS → Edge Certificates で HSTS を有効にする（アプリも HTML 応答に `Strict-Transport-Security` を付けているが、ゾーン全体に効かせるならこちら。`preload` リストへの登録は、しばらく運用して問題が無いのを確かめてから）。
-4. Google の OAuth クライアントの承認済みリダイレクト URI を `https://gomameshi.app/auth/google/callback` に、Stripe の Webhook エンドポイントを `https://gomameshi.app/webhooks/stripe` に更新する。
+4. Worker `gomameshi-dev` にも同様に `dev.gomameshi.app` を割り当てる。**この割り当てより先に `main` へマージしない**こと: `workers_dev` が `false` なので、割り当て前にデプロイすると dev はどこからも開けなくなる（Access は `dev.gomameshi.app` に向くので、`workers.dev` が無防備に残ることは無い。塞がる側に倒してある）。
+5. Google の OAuth クライアントの承認済みリダイレクト URI を `https://gomameshi.app/auth/google/callback` に、Stripe の Webhook エンドポイントを `https://gomameshi.app/webhooks/stripe` に更新する。
 
 ### dev のシークレット
 
-`wrangler secret put <名前> --env dev` で入れる（中身は下の「saas モードで動かす」と同じ）。Google の OAuth クライアントは dev 用に作り、承認済みのリダイレクト URI を `https://gomameshi-dev.marufeuille.workers.dev/auth/google/callback` にする。
+`wrangler secret put <名前> --env dev` で入れる（中身は下の「saas モードで動かす」と同じ）。
+
+**Google の OAuth クライアントは dev 用に別に作る。** 承認済みのリダイレクト URI は `https://dev.gomameshi.app/auth/google/callback` だけにする。本番と共用しないのは、リダイレクト URI の一覧がクライアント単位だから: 共用すると本番のクライアントに dev のコールバックが登録され、本番クライアントで発行した認可コードを dev へ返せる経路が残る。あわせて dev のクライアントは OAuth 同意画面を「テスト」のままにし、テストユーザーを自分のアカウントだけにしておくと、Google 側でも第三者のサインインが止まる。
+
+要求するスコープは `openid` だけ（`server/src/google.ts`）。機微スコープではないので、本番クライアントの公開に Google の審査は要らない。
 
 - `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`
 - `SESSION_SECRET` / `TRIAL_HASH_PEPPER`（本番とは別の値）

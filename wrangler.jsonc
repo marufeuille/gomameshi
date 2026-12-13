@@ -6,10 +6,9 @@
   // global_fetch_strictly_public: the OAuth server fetches client-supplied
   // Client ID Metadata Documents, which must never reach private addresses.
   "compatibility_flags": ["global_fetch_strictly_public"],
-  // 本番はカスタムドメイン gomameshi.app だけで公開し、
-  // gomameshi.marufeuille.workers.dev は閉じる。
-  // この項目は継承されるキーなので、env.dev には明示的に true を書いてある
-  // （書かないと dev の gomameshi-dev.marufeuille.workers.dev も閉じてしまう）。
+  // 本番・dev ともカスタムドメインだけで公開し（gomameshi.app と
+  // dev.gomameshi.app）、*.workers.dev は閉じる。この項目は継承される
+  // キーなので、env.dev はこの false をそのまま引き継ぐ。
   "workers_dev": false,
   "observability": {
     "enabled": true,
@@ -111,9 +110,6 @@
     // リソースはすべて dev 専用。Durable Object も Worker ごとに別なので、上の本番のデータには触れない。
     // シークレットは `wrangler secret put <名前> --env dev` で入れる（DEPLOY.md）。
     "dev": {
-      // workers_dev は継承されるキー。トップレベルが false なので、
-      // dev の gomameshi-dev.marufeuille.workers.dev を残すために明示的に true にする。
-      "workers_dev": true,
       "durable_objects": {
         "bindings": [{ "name": "USER_DB", "class_name": "UserDb" }]
       },
@@ -138,7 +134,7 @@
       ],
       "vars": {
         "APP_MODE": "saas",
-        "MCP_RESOURCE_URL": "https://gomameshi-dev.marufeuille.workers.dev/mcp",
+        "MCP_RESOURCE_URL": "https://dev.gomameshi.app/mcp",
         // dev だけ検索エンジンに載せない（X-Robots-Tag と /robots.txt）。本番には付けない。
         "SITE_NOINDEX": "1",
         "ACCESS_TEAM_DOMAIN": "",
