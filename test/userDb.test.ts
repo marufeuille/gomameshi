@@ -68,6 +68,53 @@ async function toolIn<T = any>(name: string, tool: string, args: unknown, scopes
 describe("UserDb", () => {
   const today = todayJst();
 
+  it("returns the meal total, the day total and what is left of the target from log_meal", async () => {
+    type Pfc = { kcal: number; proteinG: number; fatG: number; carbsG: number };
+    type Logged = {
+      entries: Pfc[];
+      meal: Pfc;
+      day: Pfc & { target: Pfc | null; remaining: Pfc | null };
+    };
+    const user = "meal-report";
+    // No target yet: totals only.
+    const first = await toolIn<Logged>(user, "log_meal", {
+      date: today,
+      slot: "breakfast",
+      items: [{ type: "food", foodId: 1_012_004, quantity: 2, unit: "個" }],
+    });
+    expect(first.isError).toBe(false);
+    expect(first.data.meal.kcal).toBe(142);
+    expect(first.data.day).toMatchObject({ kcal: 142, target: null, remaining: null });
+
+    await toolIn(user, "set_target", {
+      effectiveDate: today,
+      kcal: 2000,
+      proteinG: 120,
+      fatG: 60,
+      carbsG: 250,
+    });
+    const second = await toolIn<Logged>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: 1_001_088, quantity: 200, unit: "g" },
+        { type: "food", foodId: 1_012_004, quantity: 1, unit: "個" },
+      ],
+    });
+    const { meal, day, entries } = second.data;
+    const r1 = (n: number) => Math.round(n * 10) / 10;
+    expect(meal.kcal).toBe(entries[0]!.kcal + entries[1]!.kcal);
+    expect(meal.proteinG).toBe(r1(entries[0]!.proteinG + entries[1]!.proteinG));
+    expect(day.kcal).toBe(142 + meal.kcal);
+    expect(day.target).toEqual({ kcal: 2000, proteinG: 120, fatG: 60, carbsG: 250 });
+    expect(day.remaining).toEqual({
+      kcal: 2000 - day.kcal,
+      proteinG: r1(120 - day.proteinG),
+      fatG: r1(60 - day.fatG),
+      carbsG: r1(250 - day.carbsG),
+    });
+  });
+
   it("keeps each user's data in its own object", async () => {
     const food = await toolIn<{ id: number }>("user-a", "create_food", {
       name: "Aさんの食品",

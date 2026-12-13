@@ -100,6 +100,25 @@ function sanitize(value: unknown): unknown {
 
 export type UserDatabase = DrizzleSqliteDODatabase<typeof schema>;
 
+interface Pfc {
+  kcal: number | null;
+  proteinG: number | null;
+  fatG: number | null;
+  carbsG: number | null;
+}
+
+interface LoggedEntry {
+  kcal: number;
+  proteinG: number;
+  fatG: number;
+  carbsG: number;
+}
+
+function round(n: number, digits: number): number {
+  const k = 10 ** digits;
+  return Math.round(n * k) / k;
+}
+
 export function buildServer(grant: Grant, db: UserDatabase): McpServer {
   const ctx = createCtx(db as DrizzleSqliteDODatabase<Record<string, unknown>>);
 
@@ -186,6 +205,72 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     return row;
   }
 
+  /** The target that applies to a date: the newest history entry on or
+   * before it, else the current settings when there is no history yet. */
+  async function loadTargetResolver(): Promise<(date: string) => Pfc | null> {
+    const [{ entries }, current] = await Promise.all([
+      call("listTargetHistory", {}),
+      call("getSettings", {}),
+    ]);
+    // entries are oldest first.
+    const newestFirst = [...entries].reverse();
+    return (date: string) => {
+      const h = newestFirst.find((e) => e.effectiveDate <= date);
+      if (h) return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
+      return entries.length === 0 && current.targetKcal != null
+        ? {
+            kcal: current.targetKcal,
+            proteinG: current.targetProteinG,
+            fatG: current.targetFatG,
+            carbsG: current.targetCarbsG,
+          }
+        : null;
+    };
+  }
+
+  /**
+   * What a meal report needs, computed here so no AI does the arithmetic
+   * （GitHub #21): this meal's total, the day's total, the day's target and
+   * what is left of it (negative when over). Target fields are null when
+   * unset.
+   */
+  async function mealReport(date: string, entries: LoggedEntry[]) {
+    const [{ summaries }, targetFor] = await Promise.all([
+      call("getDailySummaries", { startDate: date, endDate: date }),
+      loadTargetResolver(),
+    ]);
+    const day = summaries[0]!;
+    const target = targetFor(date);
+    const sum = (k: keyof Pfc) => entries.reduce((n, e) => n + (e[k] ?? 0), 0);
+    const left = (t: number | null | undefined, eaten: number, digits: number) =>
+      t == null ? null : round(t - eaten, digits);
+    return {
+      meal: {
+        kcal: Math.round(sum("kcal")),
+        proteinG: round(sum("proteinG"), 1),
+        fatG: round(sum("fatG"), 1),
+        carbsG: round(sum("carbsG"), 1),
+      },
+      day: {
+        date,
+        kcal: day.kcal,
+        proteinG: day.proteinG,
+        fatG: day.fatG,
+        carbsG: day.carbsG,
+        saltG: day.saltG,
+        target,
+        remaining: target
+          ? {
+              kcal: left(target.kcal, day.kcal, 0),
+              proteinG: left(target.proteinG, day.proteinG, 1),
+              fatG: left(target.fatG, day.fatG, 1),
+              carbsG: left(target.carbsG, day.carbsG, 1),
+            }
+          : null,
+      },
+    };
+  }
+
   const server = new McpServer(
     { name: "gomameshi", version: "1.0.0" },
     { instructions: INSTRUCTIONS },
@@ -213,28 +298,10 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
         if (!(days >= 0 && days <= 92)) {
           throw new Error("期間指定が不正です（最大93日）");
         }
-        const [{ summaries }, { entries }, current] = await Promise.all([
+        const [{ summaries }, targetFor] = await Promise.all([
           call("getDailySummaries", args),
-          call("listTargetHistory", {}),
-          call("getSettings", {}),
+          loadTargetResolver(),
         ]);
-        // entries are oldest first; the target for a day is the newest
-        // entry whose effectiveDate is on or before it.
-        const newestFirst = [...entries].reverse();
-        const targetFor = (date: string) => {
-          const h = newestFirst.find((e) => e.effectiveDate <= date);
-          if (h) {
-            return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
-          }
-          return entries.length === 0 && current.targetKcal != null
-            ? {
-                kcal: current.targetKcal,
-                proteinG: current.targetProteinG,
-                fatG: current.targetFatG,
-                carbsG: current.targetCarbsG,
-              }
-            : null;
-        };
         return {
           summaries: summaries.map((s) => ({ ...s, target: targetFor(s.date) })),
         };
@@ -461,6 +528,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
       description:
         [
           "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
+          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。報告はこの値をそのまま使う。",
           "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物などの複合料理は、成分表に料理単位の食品があれば food の1品で、無ければ dish で構成要素ごとのグラムと根拠を渡す（だし・水は excluded）。本人が残したと言った分は除く。",
           "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値か公式ページの URL） | ほかの候補（本当にありえた別の食品だけ） |",
         ].join("\n"),
@@ -477,7 +545,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
       return write("log_meal", args, "meal_log", async () => {
         assertRecentDate(args.date);
         const base = { date: args.date, slot: args.slot, eatingOut: args.eatingOut };
-        const entries: unknown[] = [];
+        const entries: LoggedEntry[] = [];
         const errors: Array<{ index: number; error: string }> = [];
         for (const [index, item] of args.items.entries()) {
           try {
@@ -513,7 +581,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
         if (entries.length === 0) {
           throw new Error(errors.map((e) => `#${e.index}: ${e.error}`).join(" / "));
         }
-        return { result: { entries, errors } };
+        return { result: { entries, errors, ...(await mealReport(args.date, entries)) } };
       });
     },
   );
