@@ -102,7 +102,7 @@
     "ACCESS_AUD": "",
     // 認可コードを返してよいリダイレクト URI。カンマ区切りで、末尾の * は前方一致。
     // ループバック（localhost / 127.0.0.1 の任意ポート）はローカルの MCP クライアント用に常に許可する。
-    "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*"
+    "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*"
   },
   "env": {
     // 開発用の Worker「gomameshi-dev」（saas モード）。`wrangler deploy --env dev` でデプロイする。
@@ -139,7 +139,7 @@
         "SITE_NOINDEX": "1",
         "ACCESS_TEAM_DOMAIN": "",
         "ACCESS_AUD": "",
-        "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*"
+        "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*"
       }
     }
   }
