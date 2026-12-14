@@ -12,8 +12,9 @@
 // - saas: the browser must have a session (Google sign-in); without one the
 //   consent page sends it to sign in and back. The grant belongs to the
 //   account's id (users.id).
-// Either way, codes are only ever sent to redirect URIs on
-// REDIRECT_URI_ALLOWLIST (or loopback), whatever the client registered.
+// Either way, codes are only ever sent to a redirect URI that is on
+// REDIRECT_URI_ALLOWLIST, is loopback, or is on the same origin as a client
+// id that is itself an https URL — whatever the client registered.
 
 import {
   AuthorizationError,
@@ -51,7 +52,26 @@ export interface AuthProps {
   userId: string;
 }
 
-export function isAllowedRedirect(uri: string, allowlist: string): boolean {
+/**
+ * A client whose id is an https URL vouches for itself: the client ID
+ * metadata document is fetched from that very URL and must name the same id
+ * (clientIdMetadataDocumentEnabled in createOAuthOptions), so only whoever
+ * controls that origin can register under it. A redirect back to the same
+ * origin is therefore worth exactly as much as the id, and needs no entry on
+ * the allowlist — which is what keeps a new client from needing a deploy.
+ */
+function isSelfDescribedRedirect(redirect: URL, clientId: string | undefined): boolean {
+  if (!clientId) return false;
+  let client: URL;
+  try {
+    client = new URL(clientId);
+  } catch {
+    return false;
+  }
+  return client.protocol === "https:" && client.origin === redirect.origin;
+}
+
+export function isAllowedRedirect(uri: string, allowlist: string, clientId?: string): boolean {
   let url: URL;
   try {
     url = new URL(uri);
@@ -65,6 +85,7 @@ export function isAllowedRedirect(uri: string, allowlist: string): boolean {
     return true;
   }
   if (url.protocol !== "https:") return false;
+  if (isSelfDescribedRedirect(url, clientId)) return true;
   return allowlist
     .split(",")
     .map((s) => s.trim())
@@ -207,7 +228,7 @@ async function parseRequest(
 ): Promise<AuthRequest | Response> {
   const oauth = getOAuthApi(getOptions(), c.env);
   const authRequest = await oauth.parseAuthRequest(c.req.raw);
-  if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
+  if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, authRequest.clientId)) {
     logRefusedRedirect("authorize", authRequest.redirectUri, authRequest.clientId);
     return page(
       "ごまめし",
@@ -350,7 +371,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
         .map(String)
         .filter((s) => (SCOPES as readonly string[]).includes(s));
       const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
-      if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
+      if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, approved.request.clientId)) {
         logRefusedRedirect("approve", approved.request.redirectUri, approved.request.clientId);
         return badRequest(`このリダイレクト先は許可されていません。（${REDIRECT_REFUSED_CODE}）`);
       }

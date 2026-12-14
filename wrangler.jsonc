@@ -140,6 +140,9 @@
     "ACCESS_AUD": "",
     // 認可コードを返してよいリダイレクト URI。カンマ区切りで、末尾の * は前方一致。
     // ループバック（localhost / 127.0.0.1 の任意ポート）はローカルの MCP クライアント用に常に許可する。
+    // client_id が https の URL のクライアント（クライアント ID メタデータ文書）は、
+    // その URL と同一オリジンの戻り先なら列挙なしで許可する。文書はその URL 自体から
+    // 取得され、同じ id を名乗っていなければ通らないので、オリジンの持ち主しか登録できない。
     "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*,https://agent.meta.ai/api/hatch/oauth/callback"
   },
   "env": {
