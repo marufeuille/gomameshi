@@ -123,7 +123,7 @@ export async function purgeGraceExpiredAccount(
       (s) => (s.status === "active" || s.status === "trialing" || s.status === "past_due") && !s.pause_collection,
     );
     if (liveSub) {
-      await applySubscription(db, liveSub, userId, now);
+      await applySubscription(db, liveSub, now);
       console.warn(
         JSON.stringify({ msg: "grace purge skipped: live stripe subscription", user: userId, subscription: liveSub.id }),
       );
