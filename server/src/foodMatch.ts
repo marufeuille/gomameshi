@@ -213,6 +213,19 @@ const INGREDIENT_ALIASES: Array<[string, string]> = [
 ];
 
 /**
+ * How many variants one name may produce. Rewrites compound — each alias
+ * whose source appears is applied to every variant found so far, so a
+ * name holding n of them would otherwise yield 2^n: 筍鶏豚牛卵酒塩油米胸
+ * is ten one-character sources and 1024 variants, and a 100-character
+ * name （the request limit） reaches millions. Every variant is then
+ * scored against every row of the master, 30 names to a resolve_foods
+ * call, inside one Durable Object isolate. Real names stay far below the
+ * cap: a single ingredient needing the most rewrites （鶏胸肉, which
+ * chains 鶏 → にわとり and 胸 → むね） comes to eight.
+ */
+const MAX_QUERY_VARIANTS = 16;
+
+/**
  * Query variants for matching: alias rewrites first, then the raw query.
  * A deliberate rewrite （醤油 → しょうゆ, 塩 → 食塩） should outrank the
  * raw form, whose characters can coincidentally appear inside an
@@ -220,6 +233,11 @@ const INGREDIENT_ALIASES: Array<[string, string]> = [
  * chance — an alias can only add matches, never remove them. Each
  * variant is flagged: a hit through an alias rewrite earns a bonus in
  * scoring, because the rewrite states what the recipe actually means.
+ *
+ * At most MAX_QUERY_VARIANTS are returned. Once the cap is reached the
+ * remaining aliases are dropped, keeping the raw form: variants only
+ * approximate recipe spelling against table spelling, so a name that
+ * wants more rewrites than this loses little by not getting them.
  */
 export function queryVariants(
   rawName: string,
@@ -227,9 +245,10 @@ export function queryVariants(
   const base = coreMatchKey(rawName);
   const pool = new Set<string>();
   if (base) pool.add(base);
-  for (const [from, to] of INGREDIENT_ALIASES) {
+  outer: for (const [from, to] of INGREDIENT_ALIASES) {
     for (const v of [...pool]) {
       if (v.includes(from)) pool.add(v.replaceAll(from, to));
+      if (pool.size >= MAX_QUERY_VARIANTS) break outer;
     }
   }
   const rewritten = [...pool].filter((v) => v !== base);
@@ -245,11 +264,15 @@ export function queryVariants(
     }
   }
   const seen = new Set<string>();
-  return ordered.filter((v) => {
-    if (seen.has(v.text)) return false;
-    seen.add(v.text);
-    return true;
-  });
+  // The raw form sits at the end of `ordered` before the 肉 entries, so
+  // the cap never cuts it: `pool` holds at most MAX_QUERY_VARIANTS.
+  return ordered
+    .filter((v) => {
+      if (seen.has(v.text)) return false;
+      seen.add(v.text);
+      return true;
+    })
+    .slice(0, MAX_QUERY_VARIANTS);
 }
 
 /**
