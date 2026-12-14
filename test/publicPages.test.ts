@@ -133,7 +133,7 @@ describe("public pages in saas mode", () => {
     expect(bytes[1]).toBe(0xd8);
   });
 
-  it("serves /terms with disclaimer, retention policy, comps, suspension and liability cap", async () => {
+  it("serves /terms with disclaimer, retention policy, comps, discounts, suspension and liability cap", async () => {
     const res = await call("/terms");
     expect(res.status).toBe(200);
     expectSecurityHeaders(res);
@@ -145,7 +145,11 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("90 日後");
     expect(html).toContain("事前通知を行いません");
     expect(html).toContain("要配慮個人情報");
-    expect(html).toContain("招待による無料提供");
+    // An invitation can make the account free or cheaper; only the free one
+    // ends the subscription the account already pays for.
+    expect(html).toContain("割引価格で提供することがあります");
+    expect(html).toContain("既存の有料プランは現在の請求期間終了時に自動解約されます");
+    expect(html).toContain("割引後の金額で毎月自動更新されます");
     expect(html).toContain("再登録を拒否");
     expect(html).toContain("ハッシュ値");
     expect(html).toContain("直近 1 か月間");
