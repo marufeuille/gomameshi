@@ -109,19 +109,24 @@ Google でのサインインと Stripe（テストモード）の課金を、手
    stripe login
    stripe listen --forward-to localhost:8787/webhooks/stripe
    ```
-3. `.dev.vars` を saas 用の内容にする（selfhost 用の `ACCESS_DEV_BYPASS` は saas では効かない）。
+3. Cloudflare ダッシュボードの Turnstile で手元用のウィジェットを作る（モードは **Managed**、Hostname Management に `localhost` を入れる）。サインインの手前に Turnstile があり、キーが無いあいだ `/auth/google` は 503 を返す。
+
+   **テスト用のダミーキー（`1x00000000000000000000AA` など）では通らない**。siteverify の応答に `action` が無く `hostname` も `example.com` 固定で返るため、`server/src/turnstile.ts` の `action` / `hostname` の確認に落ちる（Cloudflare も「`hostname`・`action`・`cdata` を検証するなら実際のキーで試す」としている）。本番・dev とはウィジェットを分ける。
+4. `.dev.vars` を saas 用の内容にする（selfhost 用の `ACCESS_DEV_BYPASS` は saas では効かない）。
    ```sh
    GOOGLE_CLIENT_ID=...
    GOOGLE_CLIENT_SECRET=...
    SESSION_SECRET=...            # openssl rand -hex 32
    TRIAL_HASH_PEPPER=...         # openssl rand -hex 32
+   TURNSTILE_SITE_KEY=...            # 3. で作ったウィジェットのサイトキー
+   TURNSTILE_SECRET_KEY=...          # 同じウィジェットのシークレットキー
    STRIPE_SECRET_KEY=sk_test_...
    STRIPE_WEBHOOK_SECRET=whsec_...   # 2. で表示されたもの
    STRIPE_PRICE_ID=price_...
    PLAN_MONTHLY_YEN=290
    SUPPORT_EMAIL=support@example.com # 任意（特商法・アカウント画面の問い合わせ先）
    ```
-4. `bun run dev:saas` で起動し、`http://localhost:8787/` から「Google で始める」。テスト用カード `4242 4242 4242 4242` で申し込める。
+5. `bun run dev:saas` で起動し、`http://localhost:8787/` から「Google で始める」。テスト用カード `4242 4242 4242 4242` で申し込める。
 
 ## デプロイ
 
