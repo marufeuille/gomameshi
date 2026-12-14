@@ -51,7 +51,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 
 - 栄養値は「食品マスタの値 × 量」からサーバーが計算する。AI は数値を作らない。
 - 写真の読み取りや栄養価の調べものは各 AI がやる。記録の決まりは MCP の instructions で全 AI に渡す。正本は `server/src/instructions.ts` で、[skills/meal-logging](skills/meal-logging/SKILL.md) はそこから `bun run gen:skill` で生成する。
-- 食事記録の作成・修正・削除は 6日前〜今日（日本時間）だけ。
+- 食事記録の作成・修正・削除は 6 日前〜今日（JST）だけ。
 - 削除はすべて論理削除。書き込みはすべて監査ログに残る。
 
 ## 構成

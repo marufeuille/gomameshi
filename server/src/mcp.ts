@@ -58,7 +58,7 @@ export function assertRecentDate(date: string, now = new Date()): void {
   const oldest = shiftDate(today, -RECENT_DAYS);
   if (date < oldest || date > today) {
     throw new Error(
-      `記録の作成・修正・削除は ${oldest}〜${today}（日本時間）の分だけです`,
+      `記録の作成・修正・削除は ${oldest}〜${today}（JST）の分だけです`,
     );
   }
 }
@@ -67,7 +67,7 @@ const slot = z.enum(["breakfast", "lunch", "dinner", "snack"]);
 const dateStr = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/)
-  .describe("YYYY-MM-DD（日本時間の日付）");
+  .describe("YYYY-MM-DD（JST の日付）");
 
 // ---------------------------------------------------------------------------
 
@@ -185,7 +185,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
           tool,
         }),
       );
-      return failure("書き込みが多すぎます。1分ほど待ってから再試行してください");
+      return failure("書き込みが多すぎます。1 分ほど待ってから再試行してください");
     }
     try {
       const { result, targetId } = await fn();
@@ -445,7 +445,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "利用者のプロフィール",
       description:
-        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・ポーションの既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。",
+        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・量の既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。",
       inputSchema: z.object({}),
       annotations: readOnly,
     },
@@ -464,7 +464,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "書き込みの履歴",
       description:
-        "MCP からの書き込み（どのクライアントが、どのツールで、何を渡し、どうなったか）を新しい順に返す。since（YYYY-MM-DD、日本時間）以降に絞れる。limit は既定50・最大200。",
+        "MCP からの書き込み（どのクライアントが、どのツールで、何を渡し、どうなったか）を新しい順に返す。since（YYYY-MM-DD、JST）以降に絞れる。limit は既定50・最大200。",
       inputSchema: z.object({
         since: dateStr.optional(),
         limit: z.number().int().positive().max(200).optional(),

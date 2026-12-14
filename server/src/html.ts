@@ -84,16 +84,6 @@ export function redirect(location: string, headers?: HeadersInit, status = 302):
   return new Response(null, { status, headers: h });
 }
 
-/** A date in Japan time, like 2026年12月26日. */
-export function jstDate(ms: number): string {
-  return new Intl.DateTimeFormat("ja-JP", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  }).format(new Date(ms));
-}
-
 /** A date and time in Japan time, like 2026年12月27日 06:25 JST. */
 export function jstDateTime(ms: number): string {
   const formatted = new Intl.DateTimeFormat("ja-JP", {
