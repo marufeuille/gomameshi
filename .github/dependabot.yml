@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # ci.yml の uses: は full commit SHA で固定しているので、更新は Dependabot に任せる
+  # （固定したまま腐らせないため）。
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
