@@ -237,11 +237,16 @@ export async function adminRevokeInvite(
     return { ok: false, kind: "invalid_input" };
   }
 
+  // A code being redeemed right now is already marked used, and the
+  // redemption may still fail and give it back (see redeemInviteCode).
+  // Stamping revoked_at on a used code changes nothing for a redemption
+  // that went through, and makes sure one that fails cannot revive a code
+  // the operator has revoked in the meantime.
   const updated = await db
-    .prepare("UPDATE invite_codes SET revoked_at = ?1 WHERE code_hash = ?2 AND used_at IS NULL AND revoked_at IS NULL")
+    .prepare("UPDATE invite_codes SET revoked_at = ?1 WHERE code_hash = ?2 AND revoked_at IS NULL RETURNING used_at")
     .bind(now, hash)
-    .run();
-  if ((updated.meta.changes ?? 0) === 0) {
+    .first<{ used_at: number | null }>();
+  if (!updated) {
     const existing = await db
       .prepare("SELECT used_at, revoked_at FROM invite_codes WHERE code_hash = ?")
       .bind(hash)
@@ -249,6 +254,11 @@ export async function adminRevokeInvite(
     if (!existing) return { ok: false, kind: "not_found" };
     if (existing.used_at != null) return { ok: false, kind: "already_used" };
     return { ok: false, kind: "already_revoked" };
+  }
+  if (updated.used_at != null) {
+    // Already redeemed: the comp stands, so the operator is told as much.
+    await recordAdminAction(db, "invite.revoke.used", hash, { reason: opts.reason ?? null }, now);
+    return { ok: false, kind: "already_used" };
   }
 
   await recordAdminAction(db, "invite.revoke", hash, { reason: opts.reason ?? null }, now);

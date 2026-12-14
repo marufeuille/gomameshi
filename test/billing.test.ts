@@ -765,6 +765,44 @@ describe("Webhook duplicates and order", () => {
     expect((await row(a.id))!.billing_status).toBe("deleted");
   });
 
+  it("stops a subscription that completes after the account was deleted", async () => {
+    const a = await newAccount();
+    await checkout(await signedIn(a));
+    const customer = (await readAccount(env.DB, a.id))!.stripeCustomerId!;
+    const sub = makeSubscription(a.id, customer, "active");
+    // The purge ran while the page was being paid: the account is gone, and
+    // only Stripe can still be told to stop charging.
+    await env.DB.prepare("UPDATE users SET billing_status = 'deleted', sub_hash = NULL WHERE id = ?").bind(a.id).run();
+
+    const res = await sendEvent("checkout.session.completed", {
+      id: "cs_late",
+      object: "checkout.session",
+      mode: "subscription",
+      client_reference_id: a.id,
+      customer,
+      subscription: sub.id,
+    });
+    expect(await outcomeOf(res)).toBe("stopped_closed_account");
+    expect(stripe.subscriptions.get(sub.id)!.status).toBe("canceled");
+    expect(stripe.openCheckouts.filter((c) => c.customer === customer)).toEqual([]);
+    expect((await row(a.id))!.billing_status).toBe("deleted");
+  });
+
+  it("stops a subscription that completes for a banned account", async () => {
+    const a = await newAccount();
+    await checkout(await signedIn(a));
+    const customer = (await readAccount(env.DB, a.id))!.stripeCustomerId!;
+    const sub = makeSubscription(a.id, customer, "active");
+    // A ban blocks the Google account first; the purge that follows it can
+    // fail, so a subscription may still turn up on a row that is not deleted.
+    const subHash = (await env.DB.prepare("SELECT sub_hash FROM users WHERE id = ?").bind(a.id).first<{ sub_hash: string }>())!.sub_hash;
+    await env.DB.prepare("INSERT INTO blocked_subjects (sub_hash, blocked_at) VALUES (?, ?)").bind(subHash, Date.now()).run();
+
+    expect(await outcomeOf(await sendEvent("customer.subscription.created", { ...sub }))).toBe("stopped_closed_account");
+    expect(stripe.subscriptions.get(sub.id)!.status).toBe("canceled");
+    expect((await row(a.id))!.stripe_subscription_id).toBeNull();
+  });
+
   it("does not let one account's subscription land on another", async () => {
     const a = await newAccount();
     const b = await newAccount();

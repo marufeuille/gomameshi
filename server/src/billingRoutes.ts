@@ -155,7 +155,7 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
 
     try {
       const outcome = await handleStripeEvent(cfg.config.db, stripeClient(billing.config.stripeSecretKey), event);
-      if (outcome === "customer_mismatch" || outcome === "no_account") {
+      if (outcome === "customer_mismatch" || outcome === "no_account" || outcome === "stopped_closed_account") {
         console.warn(JSON.stringify({ msg: "stripe event anomaly", id: event.id, type: event.type, outcome }));
       } else {
         console.log(JSON.stringify({ msg: "stripe event", id: event.id, type: event.type, outcome }));
