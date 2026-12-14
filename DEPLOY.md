@@ -77,7 +77,7 @@ API トークンの権限:
 
 - KV `gomameshi-saas-oauth`（OAuth のクライアント・トークン。selfhost 時代の `gomameshi-oauth` とは別にしてある）
 - D1 `gomameshi-control`（saas の管理用。アカウント・試用の記録・セッション。`migrations_dir` は `drizzle-control`）
-- R2 `gomameshi-backups`（毎日 03:00 JST に UserDb の全テーブルの JSON。90日で消える）
+- R2 `gomameshi-backups`（毎日 03:00 JST の日次バックアップ。90日で消える。中身は `APP_MODE` で違い、saas では管理用 D1 の JSON だけ、selfhost では `UserDb("selfhost")` の全テーブルの JSON。saas で利用者ごとの `UserDb` を R2 へ写さないのは下の「日次 Cron・自動削除・バックアップと復旧」のとおり）
 - Durable Object `UserDb`（`wrangler.jsonc` の `migrations` で SQLite バックエンドとして宣言。Workers Free プランでも動く）
 
 ### Cloudflare Access
