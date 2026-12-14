@@ -17,7 +17,7 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 
 ### カスタムドメイン（`gomameshi.app`）
 
-本番は `gomameshi.app`、dev は `dev.gomameshi.app` だけで公開し、`workers_dev` を `false` にして `*.workers.dev` を両方閉じている（`workers_dev` は継承されるキーなので、`env.dev` は何も書かずにこの `false` を引き継ぐ）。Cloudflare 側は手作業:
+本番は `gomameshi.app`、dev は `dev.gomameshi.app` だけで公開し、`workers_dev` と `preview_urls` を `false` にして `*.workers.dev` を両方閉じている（どちらも継承されるキーなので、`env.dev` は何も書かずにこの `false` を引き継ぐ）。`preview_urls` はバージョンごとの URL（`<version>-<worker>.<subdomain>.workers.dev`）を出す別設定で、既定は有効: dev を守る Access アプリは `dev.gomameshi.app` の 1 ホストだけを対象にするので、開いたままだとそのゲートの外に出口ができる。Cloudflare 側は手作業:
 
 1. ダッシュボードにゾーン `gomameshi.app` を追加し、レジストラのネームサーバーを Cloudflare のものに向ける（伝播待ち）。
 2. Worker `gomameshi` の Settings → Domains & Routes で `gomameshi.app` をカスタムドメインとして割り当てる（DNS レコードと証明書は Cloudflare が作る）。`www` を使う場合も同様に割り当てるか、リダイレクトルールを作る。
