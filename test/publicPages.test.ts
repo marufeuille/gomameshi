@@ -148,6 +148,10 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("招待による無料提供");
     expect(html).toContain("再登録を拒否");
     expect(html).toContain("ハッシュ値");
+    expect(html).toContain("日本時間で 6 日前から当日までの 7 日間");
+    expect(html).toContain("操作の記録（監査ログ）");
+    expect(html).toContain("運営者が Stripe 上でお支払いの徴収を一時停止した場合");
+    expect(html).toContain("保管猶予期間中のアカウント画面に表示される");
     expect(html).toContain("直近 1 か月間");
     expect(html).toContain("故意または重過失");
 
@@ -175,6 +179,9 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("Stripe");
     expect(html).toContain("Google");
     expect(html).toContain("deleteAll()");
+    expect(html).toContain("1 日 1 回の自動削除処理");
+    expect(html).toContain("アカウントと Google 識別子のハッシュ値との紐づけを消去");
+    expect(html).toContain("アカウントや記録データとは切り離された状態で");
     expect(html).toContain("最大 30 日間");
     expect(html).toContain("最大 90 日間");
     expect(html).toContain("代替措置として本サービス上での公表");
@@ -194,7 +201,8 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("第三者提供に係る記録の開示");
     expect(html).toContain('href="mailto:help@example.com"');
     expect(html).toContain("お問い合わせ用 ID");
-    expect(html).toContain("Google アカウントのメールアドレスからご送信");
+    expect(html).toContain("ご請求の送信元メールアドレスとアカウントを照合することはできません");
+    expect(html).not.toContain("Google アカウントのメールアドレスからご送信");
     expect(html).toContain("<strong>手数料</strong>: 無料です。");
     expect(html).toContain("1 か月以内を目安");
     // Cloudflare はクラウド例外（提供にも委託にも当たらない）、Stripe と Google は
