@@ -8,7 +8,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { signInWithGoogle, subjectHash, type Account } from "../server/src/accounts";
 import { readAccount } from "../server/src/billing";
 import { inviteCodeHash } from "../server/src/invite";
-import { runDailyMaintenance } from "../server/src/purge";
+import { purgeGraceExpiredAccount, runDailyMaintenance } from "../server/src/purge";
+import { stripeClient } from "../server/src/stripe";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
 import { USER_TABLES } from "../server/src/userMigrations";
@@ -52,6 +53,8 @@ let openCheckouts = new Map<string, string[]>();
 let subscriptions: FakeSub[] = [];
 let failCustomers = new Set<string>();
 let stripeDown = false;
+/** Runs when a checkout page is expired, to play out what Stripe did meanwhile. */
+let onExpireCheckout: ((id: string) => void) | null = null;
 
 // The operator alert webhook (ALERT_WEBHOOK_URL), answered in the same mock.
 const ALERT_URL = "https://alert.invalid/hook";
@@ -89,6 +92,7 @@ beforeAll(() => {
           ids.filter((x) => x !== id),
         );
       }
+      onExpireCheckout?.(id);
       return Response.json({ id, status: "expired" });
     }
 
@@ -122,6 +126,7 @@ beforeEach(() => {
   subscriptions = [];
   failCustomers = new Set();
   stripeDown = false;
+  onExpireCheckout = null;
   alertPosts = [];
   alertStatus = 204;
 });
@@ -909,6 +914,52 @@ describe("daily auto-purge Cron and dry-run", () => {
     // Live subscription was recovered to active instead of purged.
     expect((await readAccount(env.DB, raceActive.account.id))!.billingStatus).toBe("active");
     expect((await readAccount(env.DB, activeUser.account.id))!.billingStatus).toBe("active");
+  });
+
+  it("expires the open checkout pages before reading the subscriptions", async () => {
+    const now = Date.now();
+    const user = await newUser();
+    const customer = `cus_late_${user.account.id}`;
+    openCheckouts.set(customer, ["cs_late"]);
+    await env.DB.prepare(
+      "UPDATE users SET billing_status = 'canceled', stripe_customer_id = ?, grace_ends_at = ? WHERE id = ?",
+    )
+      .bind(customer, now - 1000, user.account.id)
+      .run();
+
+    // The page was paid just as the purge expired it, so the subscription
+    // appears while the purge runs. Reading the subscriptions first would
+    // miss it and leave it charging a purged account.
+    onExpireCheckout = (id) => {
+      if (id !== "cs_late") return;
+      subscriptions.push({
+        id: `sub_late_${user.account.id}`,
+        customer,
+        status: "active",
+        cancel_at_period_end: false,
+        cancel_at: null,
+        ended_at: null,
+        current_period_end: Math.floor((now + 30 * DAY) / 1000),
+        metadata: { user_id: user.account.id },
+      });
+    };
+
+    const outcome = await purgeGraceExpiredAccount(
+      {
+        db: env.DB,
+        users: env.USER_DB,
+        oauth: { listUserGrants: async () => ({ items: [], cursor: undefined }), revokeGrant: async () => {} },
+        stripe: stripeClient("sk_test_fake"),
+      },
+      user.account.id,
+      now,
+    );
+
+    expect(outcome).toBe("skipped");
+    expect(stripeWrites).toEqual(["POST /checkout/sessions/cs_late/expire"]);
+    expect(subscriptions[0]!.status).toBe("active");
+    const row = (await env.DB.prepare("SELECT billing_status, data_purged_at FROM users WHERE id = ?").bind(user.account.id).first<{ billing_status: string; data_purged_at: number | null }>())!;
+    expect(row).toMatchObject({ billing_status: "active", data_purged_at: null });
   });
 
   it("respects batch limits and isolates per-user failures while still backing up D1", async () => {

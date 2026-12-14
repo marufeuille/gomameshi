@@ -20,7 +20,9 @@
 // only used to learn which subscription changed; the subscription itself
 // is fetched from Stripe and written as it is now. An older subscription
 // never overwrites the account's current one, a canceled subscription
-// never comes back to life, and deleted or comped accounts are left alone.
+// never comes back to life, and comped accounts are left alone. A
+// subscription that turns up on a deleted or banned account can be
+// recorded nowhere, so billing for it is stopped at Stripe instead.
 
 import { sendAlert } from "./alert";
 import {
@@ -37,6 +39,7 @@ import { jstDate } from "./html";
 import {
   periodEnd,
   retireCheckouts,
+  stopBilling,
   StripeError,
   type StripeCheckoutSession,
   type StripeClient,
@@ -292,13 +295,33 @@ export type SyncOutcome =
   /** An older view of a subscription that has since ended. */
   | "stale";
 
-async function findBillingRow(db: D1Database, sub: StripeSubscription, accountId: string | null): Promise<AccountRow | null> {
+/** The account row a subscription belongs to: by the id it carries, else by its customer. */
+async function findUserRow<T>(db: D1Database, columns: string, sub: StripeSubscription, accountId: string | null): Promise<T | null> {
   const id = sub.metadata?.user_id ?? accountId;
   if (id) {
-    const byId = await db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM users WHERE id = ?`).bind(id).first<AccountRow>();
+    const byId = await db.prepare(`SELECT ${columns} FROM users WHERE id = ?`).bind(id).first<T>();
     if (byId) return byId;
   }
-  return db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM users WHERE stripe_customer_id = ?`).bind(sub.customer).first<AccountRow>();
+  return db.prepare(`SELECT ${columns} FROM users WHERE stripe_customer_id = ?`).bind(sub.customer).first<T>();
+}
+
+const findBillingRow = (db: D1Database, sub: StripeSubscription, accountId: string | null): Promise<AccountRow | null> =>
+  findUserRow<AccountRow>(db, ACCOUNT_COLUMNS, sub, accountId);
+
+/**
+ * Whether the account this subscription belongs to is closed for good:
+ * its data purged (`deleted`), or its Google account blocked by a ban.
+ * Such an account has no account page and no Webhook path left that could
+ * ever stop the subscription, so billing has to be stopped at Stripe.
+ */
+async function accountIsClosed(db: D1Database, sub: StripeSubscription, accountId: string | null): Promise<boolean> {
+  const row = await findUserRow<{ billing_status: string; blocked: number }>(
+    db,
+    `billing_status, EXISTS (SELECT 1 FROM blocked_subjects b WHERE b.sub_hash = users.sub_hash) AS blocked`,
+    sub,
+    accountId,
+  );
+  return row != null && (row.billing_status === "deleted" || row.blocked === 1);
 }
 
 /**
@@ -388,7 +411,12 @@ export async function applySubscription(
   throw new Error("account kept changing while syncing a subscription");
 }
 
-export type EventOutcome = "duplicate" | "ignored" | SyncOutcome;
+export type EventOutcome =
+  | "duplicate"
+  | "ignored"
+  /** The subscription landed on a deleted or banned account and was stopped at Stripe. */
+  | "stopped_closed_account"
+  | SyncOutcome;
 
 /**
  * Handles one verified Webhook event. An event is recorded as processed
@@ -416,7 +444,20 @@ export async function handleStripeEvent(
       // test data) will never be found; anything else is worth a retry.
       if (!(e instanceof StripeError && e.status === 404)) throw e;
     }
-    if (sub) outcome = await applySubscription(db, sub, accountId, now);
+    if (sub) {
+      // A checkout that completed while (or just after) the account was
+      // deleted or banned: there is no account left to record it on and no
+      // one who could cancel it later, so billing is stopped at Stripe now.
+      if (!ENDED.has(sub.status) && (await accountIsClosed(db, sub, accountId))) {
+        await stopBilling(stripe, sub.customer);
+        console.warn(
+          JSON.stringify({ msg: "subscription stopped: account is closed", subscription: sub.id, customer: sub.customer }),
+        );
+        outcome = "stopped_closed_account";
+      } else {
+        outcome = await applySubscription(db, sub, accountId, now);
+      }
+    }
   }
   await db
     .prepare("INSERT INTO stripe_events (event_id, type, processed_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")

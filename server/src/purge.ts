@@ -111,6 +111,10 @@ export async function purgeGraceExpiredAccount(
 
   if (row.stripe_customer_id) {
     if (!deps.stripe) throw new StripeError("Stripe is not configured, so billing cannot be stopped", 0);
+    // Expire the payable checkout pages first, then read the subscriptions:
+    // the other way round, a page that completes in between makes a
+    // subscription this run never sees, and it outlives the purged account.
+    await expireOpenCheckouts(deps.stripe, row.stripe_customer_id);
     const subs = await deps.stripe.request<{ data: StripeSubscription[] }>("GET", "/subscriptions", {
       customer: row.stripe_customer_id,
       limit: 100,
@@ -125,7 +129,6 @@ export async function purgeGraceExpiredAccount(
       );
       return "skipped";
     }
-    await expireOpenCheckouts(deps.stripe, row.stripe_customer_id);
     for (const sub of subs.data) {
       if (sub.status === "canceled" || sub.status === "incomplete_expired") continue;
       await deps.stripe.request("DELETE", `/subscriptions/${encodeURIComponent(sub.id)}`);

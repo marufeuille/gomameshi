@@ -6,9 +6,11 @@ import { createExecutionContext, createScheduledController, runInDurableObject, 
 import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { signInWithGoogle, subjectHash, type Account } from "../server/src/accounts";
-import { readAccount } from "../server/src/billing";
+import { adminRevokeInvite } from "../server/src/admin";
+import { compAccount, readAccount } from "../server/src/billing";
 import { connectedApps, GRANTS_SHOWN } from "../server/src/accountRoutes";
-import { inviteCodeHash } from "../server/src/invite";
+import { inviteCodeHash, redeemInviteCode } from "../server/src/invite";
+import { StripeError, type StripeClient } from "../server/src/stripe";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
 import worker from "../server/src/worker";
@@ -510,5 +512,56 @@ describe("invitation codes", () => {
     expect((await post(user, "/account/invite", { csrf, code })).status).toBe(502);
     expect(await count("SELECT count(*) AS n FROM invite_codes WHERE code_hash = ? AND used_at IS NULL", await inviteCodeHash(code))).toBe(1);
     expect((await readAccount(env.DB, user.account.id))!.billingStatus).toBe("active");
+  });
+
+  it("does not bring a code back that the operator revoked while it was being redeemed", async () => {
+    const user = await newUser();
+    const other = await newUser();
+    const code = await issue(null);
+    const hash = await inviteCodeHash(code);
+    await subscribe(user);
+
+    // The operator revokes the code while this redemption holds it, and the
+    // redemption then fails at Stripe.
+    let revoke: Awaited<ReturnType<typeof adminRevokeInvite>> | null = null;
+    const stripe: StripeClient = {
+      request: async () => {
+        revoke ??= await adminRevokeInvite(env.DB, { codeHash: hash, reason: "leaked" });
+        throw new StripeError("boom", 500);
+      },
+    };
+    await expect(redeemInviteCode(env.DB, stripe, user.account.id, code)).rejects.toThrow(StripeError);
+
+    // The revoke is refused (the code is claimed already) but still recorded,
+    // so the failed redemption leaves the code dead instead of usable again.
+    expect(revoke).toEqual({ ok: false, kind: "already_used" });
+    expect(await count("SELECT count(*) AS n FROM invite_codes WHERE code_hash = ? AND revoked_at IS NOT NULL", hash)).toBe(1);
+    expect(await redeemInviteCode(env.DB, null, other.account.id, code)).toEqual({ kind: "invalid" });
+    expect((await readAccount(env.DB, other.account.id))!.billingStatus).toBe("trialing");
+  });
+
+  it("keeps the code used when the comp was written before the failure", async () => {
+    const user = await newUser();
+    const other = await newUser();
+    const code = await issue(null);
+    const hash = await inviteCodeHash(code);
+    const now = Date.now();
+    await env.DB.prepare("UPDATE users SET stripe_customer_id = ? WHERE id = ?")
+      .bind(`cus_${user.account.id}`, user.account.id)
+      .run();
+
+    // The comp is written and the step after it fails: the account is free
+    // by invitation, so this one code must not hand out a second comp.
+    const stripe: StripeClient = {
+      request: async () => {
+        await compAccount(env.DB, null, user.account.id, null, now);
+        throw new StripeError("boom", 500);
+      },
+    };
+    await expect(redeemInviteCode(env.DB, stripe, user.account.id, code, now)).rejects.toThrow(StripeError);
+
+    expect((await readAccount(env.DB, user.account.id))!.billingStatus).toBe("comped");
+    expect(await count("SELECT count(*) AS n FROM invite_codes WHERE code_hash = ? AND used_by = ?", hash, user.account.id)).toBe(1);
+    expect(await redeemInviteCode(env.DB, null, other.account.id, code)).toEqual({ kind: "invalid" });
   });
 });

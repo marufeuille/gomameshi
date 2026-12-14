@@ -55,9 +55,17 @@ export async function redeemInviteCode(
     if (account.stripeCustomerId && stripe) await expireOpenCheckouts(stripe, account.stripeCustomerId);
     await compAccount(db, stripe, accountId, claimed.comp_days == null ? null : now + claimed.comp_days * DAY_MS, now);
   } catch (e) {
+    // Give the code back so a Stripe outage does not burn it, but only
+    // when that is safe: a code the operator revoked while we held it stays
+    // revoked, and a code whose comp was written (the failure came after)
+    // stays used, so the same code can never hand out a second comp.
     await db
-      .prepare("UPDATE invite_codes SET used_at = NULL, used_by = NULL WHERE code_hash = ? AND used_by = ?")
-      .bind(hash, accountId)
+      .prepare(
+        `UPDATE invite_codes SET used_at = NULL, used_by = NULL
+         WHERE code_hash = ?1 AND used_by = ?2 AND revoked_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM users WHERE id = ?2 AND billing_status = 'comped' AND updated_at = ?3)`,
+      )
+      .bind(hash, accountId, now)
       .run();
     throw e;
   }
