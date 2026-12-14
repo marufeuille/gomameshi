@@ -203,6 +203,13 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("流入元の集計");
     expect(html).toContain("個人と結び付けて利用することもありません");
     expect(html).toContain("Workers Analytics Engine");
+    // Active rate and cohort retention: last_active_on (JST date only) and unlinked counts.
+    expect(html).toContain("2026年12月15日");
+    expect(html).toContain("最終利用日");
+    expect(html).toContain("日本時間の日付のみ");
+    expect(html).toContain("利用状況の集計");
+    expect(html).toContain("個人を識別しない集計による利用状況の把握および本サービスの改善");
+    expect(html).toContain("最終利用日も消去");
     expectFooterLinks(html);
   });
 

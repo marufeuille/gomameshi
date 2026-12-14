@@ -17,6 +17,7 @@ Commands:
   purge [--dry-run | --execute --yes] [--limit <N>]
   alert-test
   audit [--limit <N>]
+  stats [--days <N>] [--weeks <N>]
 
 Environment:
   GOMAMESHI_ADMIN_URL     Worker origin (or pass --url)
@@ -32,7 +33,7 @@ interface ParsedArgs {
   flags: Map<string, string | true>;
 }
 
-const VALUE_FLAGS = new Set(["--url", "--days", "--reason", "--status", "--limit", "--code", "--hash"]);
+const VALUE_FLAGS = new Set(["--url", "--days", "--weeks", "--reason", "--status", "--limit", "--code", "--hash"]);
 const BOOL_FLAGS = new Set(["--yes", "--dry-run", "--execute", "--help", "-h"]);
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -218,6 +219,17 @@ switch (cmd) {
     if (positional.length !== 1 || extra !== undefined) fail("usage: bun scripts/admin.ts audit [--limit <N>]");
     const limit = positiveIntFlag(flags, "--limit");
     await request("GET", `/admin/audit-logs${limit !== undefined ? `?limit=${limit}` : ""}`);
+    break;
+  }
+  case "stats": {
+    if (positional.length !== 1 || extra !== undefined) fail("usage: bun scripts/admin.ts stats [--days <N>] [--weeks <N>]");
+    const days = positiveIntFlag(flags, "--days");
+    const weeks = positiveIntFlag(flags, "--weeks");
+    const q = new URLSearchParams();
+    if (days !== undefined) q.set("days", String(days));
+    if (weeks !== undefined) q.set("weeks", String(weeks));
+    const suffix = q.toString() ? `?${q.toString()}` : "";
+    await request("GET", `/admin/stats${suffix}`);
     break;
   }
   default:

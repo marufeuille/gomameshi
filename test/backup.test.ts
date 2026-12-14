@@ -136,6 +136,10 @@ describe("control D1 backup and restore", () => {
       .bind("evt_1", "checkout.session.completed", 200)
       .run();
     const invite = await adminIssueInvite(env.DB, { days: 30, reason: "it's a test\nline 2" });
+    await env.DB.prepare("INSERT INTO activity_daily (day, active) VALUES (?, ?)").bind("2026-12-12", 7).run();
+    await env.DB.prepare("INSERT INTO activity_cohort (cohort_week, active_week, active) VALUES (?, ?, ?)")
+      .bind("2026-12-07", "2026-12-07", 5)
+      .run();
 
     const now = new Date("2026-12-12T18:00:00Z");
     const result = await backupControlDb(env.DB, env.BACKUPS, now);
@@ -145,6 +149,8 @@ describe("control D1 backup and restore", () => {
     expect(result.tables.users).toBeGreaterThanOrEqual(1);
     expect(result.tables.invite_codes).toBeGreaterThanOrEqual(1);
     expect(result.tables.admin_audit_logs).toBeGreaterThanOrEqual(1);
+    expect(result.tables.activity_daily).toBeGreaterThanOrEqual(1);
+    expect(result.tables.activity_cohort).toBeGreaterThanOrEqual(1);
 
     const obj = await env.BACKUPS.get(result.key);
     const snapshot = (await obj!.json()) as ControlSnapshot;
@@ -153,6 +159,8 @@ describe("control D1 backup and restore", () => {
     // Mutate DB (wipe rows) and restore from rendered SQL.
     const sql = renderControlRestoreSql(snapshot);
     expect(sql).not.toMatch(/^\s*(BEGIN|COMMIT)\b/im);
+    await env.DB.prepare("DELETE FROM activity_cohort").run();
+    await env.DB.prepare("DELETE FROM activity_daily").run();
     await env.DB.prepare("DELETE FROM sessions").run();
     await env.DB.prepare("DELETE FROM users").run();
     await env.DB.prepare("DELETE FROM invite_codes").run();

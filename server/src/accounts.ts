@@ -34,6 +34,8 @@ export interface Account {
   currentPeriodEnd: number | null;
   cancelAtPeriodEnd: boolean;
   compUntil: number | null;
+  createdAt: number;
+  lastActiveOn: string | null;
 }
 
 export interface AccountRow {
@@ -47,6 +49,8 @@ export interface AccountRow {
   current_period_end: number | null;
   cancel_at_period_end: number;
   comp_until: number | null;
+  created_at: number;
+  last_active_on: string | null;
 }
 
 export const toAccount = (r: AccountRow): Account => ({
@@ -60,10 +64,12 @@ export const toAccount = (r: AccountRow): Account => ({
   currentPeriodEnd: r.current_period_end,
   cancelAtPeriodEnd: r.cancel_at_period_end === 1,
   compUntil: r.comp_until,
+  createdAt: r.created_at,
+  lastActiveOn: r.last_active_on,
 });
 
 export const ACCOUNT_COLUMNS =
-  "id, billing_status, trial_ends_at, grace_ends_at, stripe_customer_id, stripe_subscription_id, stripe_subscription_status, current_period_end, cancel_at_period_end, comp_until";
+  "id, billing_status, trial_ends_at, grace_ends_at, stripe_customer_id, stripe_subscription_id, stripe_subscription_status, current_period_end, cancel_at_period_end, comp_until, created_at, last_active_on";
 
 export function subjectHash(pepper: string, sub: string): Promise<string> {
   return hmacHex(pepper, `google:${sub}`);

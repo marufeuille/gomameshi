@@ -53,3 +53,22 @@ export async function refuseToolCalls(request: Request, message: string, account
   }
   return forbidden();
 }
+
+/**
+ * Whether a /mcp request carries at least one JSON-RPC `tools/call`.
+ * Reads a clone of the request so the caller can still forward the original
+ * request to the MCP server. Never throws.
+ */
+export async function hasToolCall(request: Request): Promise<boolean> {
+  if (request.method !== "POST") return false;
+  let body: unknown;
+  try {
+    body = JSON.parse(await request.clone().text());
+  } catch {
+    return false;
+  }
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.some(
+    (m) => m != null && typeof m === "object" && (m as JsonRpcMessage).method === "tools/call",
+  );
+}

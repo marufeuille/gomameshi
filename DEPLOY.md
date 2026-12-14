@@ -338,6 +338,7 @@ bun scripts/admin.ts purge --dry-run [--limit 50]
 bun scripts/admin.ts purge --execute --yes [--limit 50]
 bun scripts/admin.ts alert-test
 bun scripts/admin.ts audit [--limit 50]
+bun scripts/admin.ts stats [--days 30] [--weeks 26]
 ```
 
 - **BAN（`ban`）**: `blocked_subjects` に `sub_hash` を登録して即時に新規登録・サインイン・`/mcp` を遮断したうえで、Stripe サブスクを即時解約し、`UserDb`・セッション・OAuth グラントを削除する。
@@ -354,7 +355,7 @@ bun scripts/admin.ts audit [--limit 50]
   1. 期限切れトライアル・招待を `expired` に確定し、`grace_ends_at`（終了から 30 日後）を補完する。
   2. `grace_ends_at <= now` となった `expired`（30 日後）／`canceled`（90 日後）アカウントを自動削除する（1 回あたり最大 50 件、削除直前に Stripe 側で有効サブスクリプションの有無を再確認）。
   3. 途中中断した退会削除を仕上げ、期限切れブラウザセッションを掃除する。
-  4. 管理用 D1 の永続テーブル（`users`・`trial_fingerprints`・`blocked_subjects`・`stripe_events`・`invite_codes`・`admin_audit_logs`）を R2 `control/YYYY-MM-DD.json` へ保存する（90 日自動失効、揮発する `sessions` は除外）。利用者の `UserDb` は R2 へコピーせず、Durable Object 標準 30 日 PITR と本人による `/account/export` で扱う。
+  4. 管理用 D1 の永続テーブル（`users`・`trial_fingerprints`・`blocked_subjects`・`stripe_events`・`invite_codes`・`admin_audit_logs`・`activity_daily`・`activity_cohort`）を R2 `control/YYYY-MM-DD.json` へ保存する（90 日自動失効、揮発する `sessions` は除外）。利用者の `UserDb` は R2 へコピーせず、Durable Object 標準 30 日 PITR と本人による `/account/export` で扱う。
   5. R2 バックアップ失敗や個別パージの失敗時は構造化エラーログを出したうえで例外を送出し、Workers Observability 上で失敗として検知できるようにする。
 
 管理用 D1 の復旧はまず Cloudflare D1 Time Travel を優先する。R2 の `control/YYYY-MM-DD.json` から戻す場合は、次で SQL を生成して適用する。
@@ -471,6 +472,7 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 - 戻り先の拒否: `redirect refused`（`stage`・`scheme`・`host`・`client`。戻り先のパスとクライアント id は含めない）
 - レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write" | "auth" | "register" | "authorize" | "token" | "account" | "billing"`）, `admin unauthorized`, `admin action`, `unhandled error`
 - 流入元の集計: `traffic event not recorded`（Analytics Engine への書き込みに失敗した。ページ表示・サインインは止めない）
+- 利用状況の集計: `activity not recorded`（アクティブ記録の D1 書き込みに失敗した。MCP の応答は止めない）
 
 ### 流入元の集計（Workers Analytics Engine）
 
@@ -531,6 +533,30 @@ FORMAT JSON"
 **データの保持期間**: Analytics Engine は 3 か月で消える。長期の推移が要るなら、上のクエリの結果を定期的に別途控えておく。
 
 **対象外**: 有料プランへの転換（Checkout 完了）のチャネル別集計はしていない。
+
+### アクティブ率と継続率（管理用 D1）
+
+登録数・課金状態だけでは分からない「使われ続けているか」を見るため、アクティブ率と登録週ごとの継続率を管理用 D1 に集計する（`server/src/activity.ts`）。食事記録を置いている利用者ごとの Durable Object（`UserDb`）は読まない。
+
+- **アクティブの条件**: 課金ゲート（`billingGate`）で利用を許可されたアカウントからの `tools/call` を含むリクエストのみを数える。`initialize`・`ping`・`tools/list`・通知、期限切れ等で断った呼び出し、`selfhost` モードは数えない。
+- **日付と週の区切り**: 日付は日本時間（`Asia/Tokyo`、UTC+9）。週は**月曜始まり**（`cohort_week` と `active_week` はその週の月曜日の `YYYY-MM-DD`）。登録週は `users.created_at` から決める。
+- **保持するデータとプライバシー**:
+  - `users.last_active_on`（日本時間の日付 `YYYY-MM-DD` のみ。時刻なし）: 1 人 1 日 1 回だけ更新し、同じ日の 2 回目以降は D1 へ書かない。退会・自動削除時に `sub_hash` と同時に `NULL` に戻す。
+  - `activity_daily(day, active)`・`activity_cohort(cohort_week, active_week, active)`: 個人と結び付かない人数カウンタ。`ctx.waitUntil` で非同期に更新し、失敗しても MCP の応答は止めない。退会後も集計値として残す。
+- **継続率を伏せる閾値**: 登録数が `5` 人未満（`MIN_COHORT_SIZE`）の登録週は、個人が推測できなくなるよう継続率を伏せる（`suppressed: true`, `weeks: null`）。
+
+**集計の取得**:
+
+```sh
+bun scripts/admin.ts stats [--days 30] [--weeks 26]
+# または GET /admin/stats?days=30&weeks=26（days: 既定 30 / 最大 365、weeks: 既定 26 / 最大 104）
+```
+
+- `activeRate.last7Days` / `last30Days`: 集計日時点（今日を含む直近 7 日・30 日）のアクティブ数。分母 `eligible` はその時点で `/mcp` を利用できる状態にあるアカウント数（ブロック済みを除く `active` / `past_due` / 有効期間中の `trialing`・`comped`）。`eligible === 0` のとき `rate` は `null`。
+- `daily`: 直近 `days` 日の日別アクティブ数（利用のない日は `0` 埋め、古い日付から昇順）。
+- `cohorts`: 登録週ごとの継続率（新しい週から降順）。`signups` には退会済みアカウントも含める（カウンタ側にも残っているため分母と分子を揃える）。`weekOffset` は登録週を `0` とした経過週数、`rate` は `active / signups`。
+
+**既知の制約**: 記録開始前の期間の継続率は算出できない（定義を変更して過去分を再集計することもできない）。
 
 ## AI からつなぐ
 
