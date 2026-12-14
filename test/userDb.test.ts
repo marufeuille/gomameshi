@@ -222,6 +222,47 @@ describe("UserDb", () => {
     expect(kept.data.notes).toHaveLength(1);
   });
 
+  it("refuses reads without the read scope and writes without the write scope", async () => {
+    const user = "scope-guard";
+    // The grant the user actually approved: both scopes.
+    await toolIn(user, "set_note", { key: "k", category: "other", content: "x" });
+
+    // A client that only asked for `write` never got read consent: no read tool answers.
+    const reads: Array<[string, unknown]> = [
+      ["get_profile", {}],
+      ["list_audit_logs", {}],
+      ["get_targets", {}],
+      ["list_meal_logs", { startDate: today, endDate: today }],
+      ["list_recipes", {}],
+      ["list_frequent_foods", {}],
+      ["list_consumption_groups", {}],
+      ["search_foods", { query: "米" }],
+      ["resolve_foods", { names: ["米"] }],
+      ["get_foods", { ids: [1] }],
+      ["get_consumption", { foodIds: [1], days: 30 }],
+      ["get_daily_summaries", { startDate: today, endDate: today }],
+    ];
+    for (const [tool, args] of reads) {
+      const denied = await toolIn(user, tool, args, ["write"]);
+      expect([tool, denied.isError, denied.text]).toEqual([
+        tool,
+        true,
+        "この接続には読み取り権限（read スコープ）がありません",
+      ]);
+      // And the grant that has `read` still answers.
+      expect((await toolIn(user, tool, args, ["read"])).isError).toBe(false);
+    }
+
+    // The mirror image: `read` alone cannot write, and writes nothing.
+    const refused = await toolIn(user, "set_note", { key: "k2", category: "other", content: "y" }, [
+      "read",
+    ]);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toBe("この接続には書き込み権限（write スコープ）がありません");
+    const profile = await toolIn<{ notes: unknown[] }>(user, "get_profile", {});
+    expect(profile.data.notes).toHaveLength(1);
+  });
+
   it("applies schema migrations once", async () => {
     await runInDurableObject(stubOf("migrate-twice"), async (_i, state) => {
       expect(applyUserMigrations(state.storage)).toEqual([]);
