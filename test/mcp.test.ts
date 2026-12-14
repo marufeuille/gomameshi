@@ -395,6 +395,26 @@ describe("OAuth + MCP", () => {
     expect(logged.data.entries[0]!.kcal).toBe(Math.round((624 + 60) / 2));
   });
 
+  it("only stores http(s) recipe source URLs", async () => {
+    const line = [{ name: "ご飯", foodId: RICE_ID, grams: 100 }];
+    for (const sourceUrl of ["javascript:alert(1)", "data:text/html,<script>1</script>"]) {
+      const bad = await tool(token, "create_recipe", { title: "出典テスト", servings: 1, ingredients: line, sourceUrl });
+      expect(bad.isError).toBe(true);
+    }
+    const ok = await tool<{ id: number }>(token, "create_recipe", {
+      title: "出典テスト",
+      servings: 1,
+      ingredients: line,
+      sourceUrl: "https://ok.example/x",
+    });
+    expect(ok.isError).toBe(false);
+    const [row] = await userSql<{ source_url: string | null }>(
+      "SELECT source_url FROM recipes WHERE id = ?",
+      ok.data.id,
+    );
+    expect(row?.source_url).toBe("https://ok.example/x");
+  });
+
   it("serves the shared catalog read-only, with per-user use counts", async () => {
     const egg = await tool<{ foods: Array<{ id: number; defaultUnit: string; unitGrams: number }> }>(
       token,

@@ -275,6 +275,38 @@ describe("UserDb", () => {
     });
   });
 
+  it("clears source URLs that are not http(s) when migrating", async () => {
+    await runInDurableObject(stubOf("source-url-sweep"), async (_i, state) => {
+      const sql = state.storage.sql;
+      const insert = (id: number, url: string | null) =>
+        sql.exec(
+          "INSERT INTO recipes (id, title, source_type, source_url, ingredients_json, created_at, updated_at) VALUES (?, 'r', 'url', ?, '[]', 0, 0)",
+          id,
+          url,
+        );
+      insert(1, "javascript:alert(1)");
+      insert(2, "data:text/html,<script>1</script>");
+      insert(3, "https://ok.example/x");
+      insert(4, "HTTP://ok.example/y");
+      insert(5, null);
+      // Re-run the sweep: the ledger already records it from this DO's start.
+      sql.exec("DELETE FROM _user_migrations WHERE tag = '0002_clear_non_http_source_urls'");
+      expect(applyUserMigrations(state.storage)).toEqual(["0002_clear_non_http_source_urls"]);
+      const rows = sql
+        .exec<{ id: number; source_url: string | null }>(
+          "SELECT id, source_url FROM recipes ORDER BY id",
+        )
+        .toArray();
+      expect(rows.map((r) => r.source_url)).toEqual([
+        null,
+        null,
+        "https://ok.example/x",
+        "HTTP://ok.example/y",
+        null,
+      ]);
+    });
+  });
+
   it("refuses user foods outside the reserved id range", async () => {
     await runInDurableObject(stubOf("id-range"), async (_i, state) => {
       expect(() =>

@@ -73,9 +73,10 @@ jobs:
           bun-version-file: package.json
       - if: steps.ready.outputs.ok == 'true'
         run: bun install --frozen-lockfile
+      # dev は saas モードで Worker 自身が Access JWT を見ない（ensure-access.mjs / worker.ts）。
+      # Access アプリが前に立っていることが唯一のゲートなので、ここが失敗したらデプロイしない。
       - name: Ensure Cloudflare Access protects dev
         if: steps.ready.outputs.ok == 'true'
-        continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -87,6 +88,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: bunx wrangler d1 migrations apply DB --remote --env dev
       - name: Ensure dev backups expire after 90 days
+        id: lifecycle
         if: steps.ready.outputs.ok == 'true'
         continue-on-error: true
         env:
@@ -104,6 +106,12 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: bunx wrangler deploy --env dev
+      # ライフサイクル設定はデプロイを止めるほどではないが、失敗したまま緑にはしない。
+      - name: Fail if dev backups have no expiry rule
+        if: steps.ready.outputs.ok == 'true' && steps.lifecycle.outcome == 'failure'
+        run: |
+          echo "::error::gomameshi-dev-backups に expire-90d ルールを設定できませんでした。管理用 D1 のスナップショットが無期限に残ります。"
+          exit 1
 
   # 本番（Worker gomameshi）は手動でだけ出す: Actions → CI → Run workflow で target に production を選ぶ。
   deploy:
@@ -150,6 +158,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: bunx wrangler d1 migrations apply DB --remote
       - name: Ensure backups expire after 90 days
+        id: lifecycle
         if: steps.ready.outputs.ok == 'true'
         continue-on-error: true
         env:
@@ -179,3 +188,9 @@ jobs:
             echo "::warning::Access is not configured; the consent page will refuse everyone until it is."
           fi
           bunx wrangler deploy "$@"
+      # ライフサイクル設定はデプロイを止めるほどではないが、失敗したまま緑にはしない。
+      - name: Fail if backups have no expiry rule
+        if: steps.ready.outputs.ok == 'true' && steps.lifecycle.outcome == 'failure'
+        run: |
+          echo "::error::gomameshi-backups に expire-90d ルールを設定できませんでした。管理用 D1 のスナップショットが無期限に残ります。"
+          exit 1

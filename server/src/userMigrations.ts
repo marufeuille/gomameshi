@@ -180,6 +180,24 @@ export const USER_MIGRATIONS: UserMigration[] = [
       )`,
     ],
   },
+  {
+    // GOMA-245: saveRecipe used to accept any scheme z.string().url() parses,
+    // so a recipe could carry a javascript: / data: source_url that a client
+    // might render as <a href>. The schema now rejects those; clear the rows
+    // written before it did. foods.source_url gets the same sweep: the column
+    // is rendered the same way and legacy rows came in from the old D1 import.
+    tag: "0002_clear_non_http_source_urls",
+    statements: [
+      `UPDATE recipes SET source_url = NULL
+       WHERE source_url IS NOT NULL
+         AND LOWER(SUBSTR(source_url, 1, 7)) <> 'http://'
+         AND LOWER(SUBSTR(source_url, 1, 8)) <> 'https://'`,
+      `UPDATE foods SET source_url = NULL
+       WHERE source_url IS NOT NULL
+         AND LOWER(SUBSTR(source_url, 1, 7)) <> 'http://'
+         AND LOWER(SUBSTR(source_url, 1, 8)) <> 'https://'`,
+    ],
+  },
 ];
 
 /** The tables a user owns, in an order that imports cleanly. */
