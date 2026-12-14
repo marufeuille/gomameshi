@@ -159,16 +159,18 @@ export function accountDetails(a: Account, now = Date.now(), monthlyYen: number 
         lines.push(`${jstDateTime(a.currentPeriodEnd)} まで無料でご利用いただけます。以降、${price}の課金が始まります。`);
       }
     }
-  } else if ((a.billingStatus === "active" || a.billingStatus === "past_due") && a.currentPeriodEnd != null) {
+  } else if (a.billingStatus === "active" && a.currentPeriodEnd != null) {
     lines.push(
       a.cancelAtPeriodEnd
         ? `${jstDateTime(a.currentPeriodEnd)} までご利用いただけます。以降の請求はありません。`
         : `次回のお支払い日時: ${jstDateTime(a.currentPeriodEnd)}`,
     );
   }
+  // past_due の時点で Stripe の current_period_end は次の請求期間の末日へ進んでいる。
+  // それを「次回のお支払い日時」として出すと、その日まで猶予があると読まれてしまう。
   if (a.billingStatus === "past_due") {
     lines.push(
-      '<span class="warn">現在もご利用いただけますが、決済が確認できないまま期限を過ぎると解約となります。「お支払い・契約の管理」からお支払い方法をご確認ください。</span>',
+      '<span class="warn">今回の更新分のお支払いが確認できていません。決済は自動で数回再試行されます。現在もご利用いただけますが、再試行の間にお支払いを確認できないまま終わると解約となります。「お支払い・契約の管理」からお支払い方法をご確認ください。</span>',
     );
   }
   if (a.billingStatus === "comped" && a.cancelAtPeriodEnd && a.currentPeriodEnd != null && a.currentPeriodEnd > now) {
