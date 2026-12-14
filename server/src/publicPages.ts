@@ -203,7 +203,7 @@ export function saasLanding(env: AppEnv): Response {
         <line x1="12" y1="15" x2="12" y2="3"/>
       </svg>
       <h3 class="feature-title">データ分離と持ち出し</h3>
-      <p class="feature-body">利用者ごとに独立したデータベース（Cloudflare Durable Objects）で保管します。いつでも全データを JSON で書き出し、即時退会できます。</p>
+      <p class="feature-body">利用者ごとに独立したデータベース（Cloudflare Durable Objects）で保管します。全データはいつでも JSON で書き出せます。退会はその場で反映されます。</p>
     </article>
     <article class="feature-card">
       <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -281,14 +281,14 @@ export function saasLanding(env: AppEnv): Response {
   <div class="pricing-grid">
     <div class="price-card">
       <div class="price-row">
-        <span class="price-plan">クラウド版</span>
+        <span class="price-plan">ホスティング版</span>
         <span class="price-amount">${escapeHtml(price)}</span>
       </div>
       <p class="price-desc"><strong>無料トライアル</strong>: 初回登録から 14 日間無料（クレジットカード登録不要・自動課金なし）。</p>
       <p class="price-desc"><strong>有料プラン</strong>: ${escapeHtml(price)}／毎月自動更新。最低利用期間はなく、アカウント画面からいつでも解約できます。</p>
     </div>
     <div class="pricing-terms">
-      <p><strong>トライアル中の申し込み</strong>: 残り期間が 48 時間以上あれば残りの無料期間を引き継ぎます（終了後に課金開始）。</p>
+      <p><strong>トライアル中の申し込み</strong>: 残り期間が 48 時間以上あれば残りの無料期間を引き継ぎ、トライアル終了時に初回課金が始まります。48 時間未満のときは、お申し込み時に初回課金が始まり、残りの無料期間は終了します。</p>
       <p><strong>終了後のデータ保管</strong>: トライアル終了後は 30 日間、有料プラン解約後は 90 日間保管します。退会時は即時に削除します。</p>
       <p><strong>いつでも書き出し</strong>: アカウント画面から全データを JSON 形式でダウンロードできます。</p>
     </div>
