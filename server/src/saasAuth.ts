@@ -1,10 +1,16 @@
 // Sign-in with Google and browser sessions (saas mode only).
 //
-// GET  /auth/google            start sign-in (PKCE + state + nonce, bound
-//                              to this browser by a sealed cookie)
+// GET  /auth/google            the Turnstile challenge that guards sign-in
+// POST /auth/google            start sign-in once the challenge is solved
+//                              (PKCE + state + nonce, bound to this browser
+//                              by a sealed cookie)
 // GET  /auth/google/callback   finish sign-in: register on first visit,
 //                              start a session, go back to return_to
 // POST /auth/logout            end the session
+//
+// The challenge is what keeps free trials from being farmed: the trial is
+// keyed by HMAC(Google sub) alone, so without it a script can take one per
+// Google account it makes (server/src/turnstile.ts).
 //
 // The account page is in accountRoutes.ts.
 //
@@ -27,6 +33,14 @@ import {
   safeReturnTo,
 } from "./session";
 import { randomToken, readCookie, seal, sha256B64url, timingSafeEqual, unseal } from "./tokens";
+import {
+  TURNSTILE_CSP,
+  TURNSTILE_FIELD,
+  turnstileConfig,
+  turnstileWidget,
+  verifyTurnstile,
+  type TurnstileConfig,
+} from "./turnstile";
 
 export type HonoEnv = { Bindings: AppEnv };
 type C = Context<HonoEnv>;
@@ -58,6 +72,42 @@ export function requireSaas(c: C): SaasConfig | Response {
     return misconfigured();
   }
   return cfg.config;
+}
+
+/** The Turnstile settings, or the 503 page when either secret is missing. */
+function requireTurnstile(c: C): TurnstileConfig | Response {
+  const ts = turnstileConfig(c.env);
+  if (!ts.ok) {
+    console.error(JSON.stringify({ msg: "sign-in is missing Turnstile settings", missing: ts.missing }));
+    return misconfigured();
+  }
+  return ts.config;
+}
+
+/**
+ * The page that stands between a visitor and Google: the widget, and the
+ * form that posts its token back to /auth/google. `returnTo` rides along in
+ * a hidden field and is validated again when it comes back.
+ */
+function challengePage(siteKey: string, returnTo: string, retry = false): Response {
+  const notice = retry
+    ? '<div class="warn-box"><p class="warn">確認できませんでした。もう一度お試しください。</p></div>'
+    : "";
+  return saasPage(
+    "サインイン — ごまめし",
+    `${notice}<div class="box">
+<p>Google アカウントでサインインします。自動化された登録を防ぐため、先に簡単な確認があります。</p>
+<form method="post" action="/auth/google">
+<input type="hidden" name="return_to" value="${escapeHtml(returnTo)}">
+${turnstileWidget(siteKey)}
+<div class="actions"><button class="btn btn-primary" type="submit">Google でサインインする</button></div>
+</form>
+<noscript><p class="warn">確認には JavaScript が必要です。ブラウザの設定をご確認ください。</p></noscript>
+</div>`,
+    retry ? 403 : 200,
+    undefined,
+    { csp: TURNSTILE_CSP },
+  );
 }
 
 export function signInPath(returnTo: string): string {
@@ -181,12 +231,8 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
   };
   app.use("/auth/*", saasOnly);
 
-  app.get("/auth/google", async (c) => {
-    const cfg = requireSaas(c);
-    if (cfg instanceof Response) return cfg;
-    const returnTo = safeReturnTo(c.req.query("return_to"), cfg.origin) ?? DEFAULT_RETURN;
-    if (await readSession(cfg.db, c.req.raw)) return redirect(returnTo);
-
+  /** Off to Google, with this browser's PKCE and nonce sealed into a cookie. */
+  const toGoogle = async (cfg: SaasConfig, returnTo: string, status = 302): Promise<Response> => {
     const st: SignInState = {
       state: randomToken(32),
       nonce: randomToken(32),
@@ -204,7 +250,50 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
         codeChallenge: await sha256B64url(st.verifier),
       }),
       { "set-cookie": stateCookie(sealed, STATE_TTL_SEC) },
+      status,
     );
+  };
+
+  app.get("/auth/google", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const ts = requireTurnstile(c);
+    if (ts instanceof Response) return ts;
+    const returnTo = safeReturnTo(c.req.query("return_to"), cfg.origin) ?? DEFAULT_RETURN;
+    // Already signed in: no challenge, and no second trip through Google.
+    if (await readSession(cfg.db, c.req.raw)) return redirect(returnTo);
+    return challengePage(ts.siteKey, returnTo);
+  });
+
+  app.post("/auth/google", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const ts = requireTurnstile(c);
+    if (ts instanceof Response) return ts;
+    if (!isSameOriginRequest(c.req.raw, cfg.origin)) {
+      return saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
+    }
+    const form = await c.req.raw.formData();
+    const sent = form.get("return_to");
+    const returnTo = safeReturnTo(typeof sent === "string" ? sent : null, cfg.origin) ?? DEFAULT_RETURN;
+    if (await readSession(cfg.db, c.req.raw)) return redirect(returnTo, undefined, 303);
+
+    const verdict = await verifyTurnstile({
+      secretKey: ts.secretKey,
+      token: form.get(TURNSTILE_FIELD),
+      remoteIp: c.req.header("cf-connecting-ip") ?? null,
+      expectedHostname: new URL(cfg.origin).hostname,
+    });
+    if (!verdict.ok) {
+      // Why it was refused, never who was refused: the address is personal
+      // data and this repository is public.
+      console.warn(
+        JSON.stringify({ msg: "turnstile rejected", reason: verdict.reason, codes: verdict.codes ?? [] }),
+      );
+      return challengePage(ts.siteKey, returnTo, true);
+    }
+    // 303 so the browser follows with a GET rather than re-posting.
+    return toGoogle(cfg, returnTo, 303);
   });
 
   app.get("/auth/google/callback", async (c) => {

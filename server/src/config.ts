@@ -35,6 +35,14 @@ export interface OptionalBindings {
    * without losing them.
    */
   TRIAL_HASH_PEPPER?: string;
+  /**
+   * Cloudflare Turnstile, in front of Google sign-in (saas only). The
+   * sitekey is public but still injected rather than written down: this
+   * repository is public, and production and dev have their own widgets.
+   * While either is unset, sign-in answers 503 — see server/src/turnstile.ts.
+   */
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
   /** Stripe secret key (sk_test_... / sk_live_...), saas only. */
   STRIPE_SECRET_KEY?: string;
   /** Signing secret of the Stripe Webhook endpoint (whsec_...). */

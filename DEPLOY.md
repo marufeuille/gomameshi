@@ -35,6 +35,7 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 
 - `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`
 - `SESSION_SECRET` / `TRIAL_HASH_PEPPER`（本番とは別の値）
+- `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY`（本番とは別のウィジェット。下の「サインイン前の Turnstile」）
 - `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID` / `PLAN_MONTHLY_YEN`（`290`）
 - `ADMIN_API_TOKEN`（任意。32文字以上のランダム値。`/admin/*` と `scripts/admin.ts` を使う場合）
 - `SUPPORT_EMAIL`（任意。`/terms`・`/privacy`・`/tokushoho`・`/account` の連絡先表示用）
@@ -148,13 +149,32 @@ Google でサインインした誰でも使えるようにする。メールア�
    | `GOOGLE_CLIENT_SECRET` | 1. のクライアントシークレット |
    | `SESSION_SECRET` | 32文字以上のランダム値（`openssl rand -hex 32`）。サインイン途中の状態 Cookie の暗号化とフォームの CSRF トークンに使う |
    | `TRIAL_HASH_PEPPER` | 32文字以上のランダム値。Google の `sub` のハッシュ鍵。**後から変えない**（変えると全アカウント・トライアル履歴・締め出しが引けなくなる） |
+   | `TURNSTILE_SITE_KEY` | Turnstile ウィジェットのサイトキー（公開値だが、このリポジトリは公開なので直書きせずシークレットで入れる） |
+   | `TURNSTILE_SECRET_KEY` | 同じウィジェットのシークレットキー |
    | `ADMIN_API_TOKEN` | 任意。32文字以上のランダム値（`openssl rand -hex 32`）。`/admin/*` と `scripts/admin.ts` で使う（未設定時は `/admin/*` が 503） |
    | `ALERT_WEBHOOK_URL` | 任意。運用者向け通知の送り先（下の「気づく仕組み」） |
 
-   上の必須4つ（`GOOGLE_CLIENT_ID`〜`TRIAL_HASH_PEPPER`）のどれかが欠けているあいだ、サインイン・同意画面・`/mcp` は 503 を返す。`ACCESS_DEV_BYPASS` は saas モードでは効かない。
+   上の必須4つ（`GOOGLE_CLIENT_ID`〜`TRIAL_HASH_PEPPER`）のどれかが欠けているあいだ、サインイン・同意画面・`/mcp` は 503 を返す。`TURNSTILE_*` が欠けているあいだは**サインインだけ**が 503 になり、`/mcp`・アカウント画面・課金はそのまま動く（検証を飛ばして通すことはしない）。`ACCESS_DEV_BYPASS` は saas モードでは効かない。
 4. `/authorize` に Cloudflare Access を被せない（`scripts/ensure-access.mjs` は `APP_MODE=saas` なら何もしない）。
 
-流れ: AI が `/authorize` を開く → セッションが無ければ `/auth/google` から Google でサインイン → 同意画面に戻る → 許可するとトークンが発行される。初めてのサインインでアカウントができ、14日間の無料トライアルが始まる（カード登録なし）。トライアルを使ったことがある Google アカウントは、作り直してもトライアルは付かない。
+流れ: AI が `/authorize` を開く → セッションが無ければ `/auth/google` の確認画面（Turnstile）→ Google でサインイン → 同意画面に戻る → 許可するとトークンが発行される。初めてのサインインでアカウントができ、14日間の無料トライアルが始まる（カード登録なし）。トライアルを使ったことがある Google アカウントは、作り直してもトライアルは付かない。
+
+### サインイン前の Turnstile
+
+トライアルの判定は `HMAC(Google sub)` だけなので、Google アカウントを作れるぶんだけ14日無料を取れる。レート制限では届かない（下の「レート制限」）ので、Google へ行く手前に Turnstile を置いてある。
+
+1. Cloudflare ダッシュボードの Turnstile でウィジェットを作る。モードは **Managed**、ドメインは本番なら `gomameshi.app`、dev なら `dev.gomameshi.app`。**本番と dev でウィジェットを分ける**（サイトキーもシークレットも別になる）。
+2. サイトキーとシークレットキーを `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` として入れる。
+   ```sh
+   bunx wrangler secret put TURNSTILE_SITE_KEY --env dev
+   bunx wrangler secret put TURNSTILE_SECRET_KEY --env dev
+   ```
+
+動き: `GET /auth/google` がウィジェットを載せた確認画面を返し、`POST /auth/google` がそのトークンを siteverify で検証してから Google へ送る。検証は `success` だけでなく **`action`（`signin`）と `hostname`** も見る。`hostname` は `MCP_RESOURCE_URL` のホストと突き合わせるので、1つのウィジェットを両方のドメインに登録しても、片方のトークンをもう片方で使い回すことはできない。siteverify に届かない・JSON でない・タイムアウトした場合は通さない（fail closed）。
+
+既にセッションがあるブラウザには確認画面を出さない。セッションは30日なので、ふつうの利用者が確認画面を見るのはおおむね月に1回。確認には JavaScript が要る（インラインスクリプトは使わず、確認が済んでからボタンを押す形にしてあるので、CSP は `challenges.cloudflare.com` の `script-src` / `frame-src` / `connect-src` を足すだけで済んでいる）。
+
+**これで止まらないもの**: 人が1つずつ手で解けば、依然としてアカウントは作れる。止めたいのは「自動で量産する」ことで、1人が手作業で数個作ることではない。それも止めるならトライアルにもカード登録を求めることになり、LP と規約の文言に波及する（GOMA-233 に経緯）。
 
 ### Stripe（月額課金）
 
@@ -328,7 +348,7 @@ bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 
 `GET /account` は接続中のクライアントを一覧するが、1件ごとに `lookupClient` が要り、クライアント id が https URL ならメタデータ文書への外向き fetch になる。そのため表示は 20 件までに切り、同じクライアント id の引き当ては1回にまとめてある（`server/src/accountRoutes.ts`）。
 
-**これで止まらないもの**: Cloudflare の数え方は**ロケーション単位**で全体ではないので、実際の上限は「限度 × 攻撃者が到達するロケーション数」になる。また `period` は 10 秒か 60 秒しか選べないので、1 分より長い窓は表現できない。したがって**時間をかけて多数の IP から無料トライアルを取り続ける行為は止まらない**。トライアルの判定は `HMAC(Google sub)` だけなので、そこを塞ぐにはレート制限ではなく Turnstile か別のフィンガープリントが要る。
+**これで止まらないもの**: Cloudflare の数え方は**ロケーション単位**で全体ではないので、実際の上限は「限度 × 攻撃者が到達するロケーション数」になる。また `period` は 10 秒か 60 秒しか選べないので、1 分より長い窓は表現できない。したがって**時間をかけて多数の IP から無料トライアルを取り続ける行為は、レート制限では止まらない**。そこは上の「サインイン前の Turnstile」が受け持つ。
 
 ### 気づく仕組み（運用者向け通知）
 

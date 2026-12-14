@@ -33,6 +33,13 @@ export interface PageOptions {
   header?: string;
   footer?: string;
   description?: string;
+  /**
+   * Replaces the default Content-Security-Policy. Only the sign-in
+   * challenge page uses it, to let Turnstile's own origin load
+   * (server/src/turnstile.ts); every other page keeps the default, which
+   * allows no script at all.
+   */
+  csp?: string;
 }
 
 export function page(
@@ -48,7 +55,7 @@ export function page(
     "content-security-policy",
     // No form-action: the consent form's response redirects to the AI
     // client's site, and browsers apply form-action to that redirect too.
-    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    options.csp ?? "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'",
   );
   h.set("x-frame-options", "DENY");
   h.set("x-content-type-options", "nosniff");
