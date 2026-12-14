@@ -2788,7 +2788,7 @@ export const Actions = {
           )
           .returning();
         row = updated[0];
-        if (!row) throw new Error("指定されたまとめが見つかりません");
+        if (!row) throw new Error("指定された摂取グループが見つかりません");
       } else {
         const inserted = await db
           .insert(schema.consumptionGroups)
@@ -2829,7 +2829,7 @@ export const Actions = {
 
   listUserNotes: defineAction({
     description:
-      "Lists the user's standing notes （常用品・ポーションの既定・記録の癖）, by category then key. Removed notes are not listed.",
+      "Lists the user's standing notes （常用品・量の既定・記録の癖）, by category then key. Removed notes are not listed.",
     request: z.object({}),
     response: z.object({ notes: z.array(userNoteOut) }),
     async handler(ctx) {

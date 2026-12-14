@@ -17,7 +17,7 @@ import type { Account } from "./accounts";
 import { mcpAccess, settleAccount } from "./billing";
 import { formSession } from "./billingRoutes";
 import { appMode, billingConfig, publicSiteConfig } from "./config";
-import { escapeHtml, jstDate, jstDateTime, redirect } from "./html";
+import { escapeHtml, jstDateTime, redirect } from "./html";
 import { redeemInviteCode } from "./invite";
 import { MCP_URL_LABEL, connectSteps, saasPage } from "./publicPages";
 import { purgeAccount } from "./purge";
@@ -117,7 +117,10 @@ export async function connectedApps(
   const note = more
     ? `<p class="muted">接続が多いため、${GRANTS_SHOWN} 件までを表示しています。</p>`
     : "";
-  return items.join("") + note;
+  // 解除するのはごまめし側のアクセス権だけで、AI アプリ側の設定は残る。
+  const whatRevokeMeans =
+    '<p class="muted">「接続を解除する」で取り消すのは、そのアプリからごまめしを使う権限です。AI アプリ側に追加したコネクタの設定は残ることがあるので、使わなくなった場合はそちらでも削除してください。</p>';
+  return items.join("") + note + whatRevokeMeans;
 }
 
 function connectGuide(mcpUrl: string): string {
@@ -141,17 +144,19 @@ function inviteForm(account: Account, csrf: string, now: number): string {
   const paying = account.billingStatus === "active" || account.billingStatus === "past_due";
   return `<details class="disclosure"><summary>招待コードをお持ちの方</summary>
 <form method="post" action="/account/invite">${tokenField(csrf)}
-${paying ? "<p>コードを使うと招待による無料利用に切り替わり、有料プランは期間終了時に解約されます。</p>" : ""}
+${paying ? "<p>コードを使うと招待による無料利用に切り替わり、有料プランの自動更新を停止します（支払い済みの期間が終わった時点で解約となり、以降の請求はありません）。</p>" : ""}
 <div class="field-row">
 <label class="field-label" for="invite-code">招待コード</label>
 <input id="invite-code" name="code" required maxlength="64" autocomplete="off" autocapitalize="characters">
 <button class="btn btn-accent approve">コードを使う</button>
 </div>
+<p class="muted">期間の決まっている招待コードは、使った時点から日数を数えます。</p>
 </form></details>`;
 }
 
 const notices: Record<string, string> = {
-  revoked: "接続を解除しました。反映まで1分ほどかかる場合があります。",
+  revoked:
+    "接続を解除しました。反映まで 1 分ほどかかる場合があります。AI アプリ側のコネクタ設定は残ることがあるので、使わなくなった場合はそちらでも削除してください。",
   invited: "招待コードを適用しました。",
 };
 
@@ -226,7 +231,7 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
   ${contact}
 </section>
 <div class="danger-zone">
-  <form method="post" action="/auth/logout">${tokenField(csrf)}<button class="btn btn-soft deny">ログアウト</button></form>
+  <form method="post" action="/auth/logout">${tokenField(csrf)}<button class="btn btn-soft deny">サインアウト</button></form>
   <a class="danger-link" href="/account/delete">退会してすべてのデータを削除する</a>
 </div>`,
       200,
@@ -291,6 +296,8 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
     if (!current) return redirect(signInPath("/account"));
     const a = current.session.account;
     const paid = a.stripeSubscriptionId != null && a.currentPeriodEnd != null && a.currentPeriodEnd > Date.now();
+    // 課金履歴があると、退会後は Stripe のカスタマーポータルを開けなくなる。
+    const billed = a.stripeCustomerId != null && a.stripeSubscriptionId != null;
     const csrf = await csrfToken(cfg.sessionSecret, current.session);
     return saasPage(
       "退会 | ごまめし",
@@ -299,10 +306,12 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
   <div class="eyebrow"><span class="eyebrow-sq" aria-hidden="true"></span><span>DELETE ACCOUNT</span></div>
   <h1>退会とデータの削除</h1>
 </div>
+<div class="notice-box"><p>データを残して有料プランの自動更新だけ止めたい場合は、退会ではなく、アカウント画面の「お支払い・契約の管理」から解約してください。</p></div>
 <div class="warn-box"><ul>
 <li>食事の記録・食品・レシピ・目標・メモなど、すべてのデータがすぐに削除されます。元に戻せません。</li>
 <li>接続している AI アプリからは使えなくなります。</li>
-<li>有料プランはすぐに解約されます。${paid ? `支払い済みの期間（${jstDate(a.currentPeriodEnd!)} まで）が残っていても使えなくなり、返金はありません。` : ""}</li>
+<li>有料プランはすぐに解約されます。${paid ? `支払い済みの期間（${jstDateTime(a.currentPeriodEnd!)} まで）が残っていても使えなくなり、返金はありません。` : ""}</li>
+${billed ? "<li>退会後は、アカウント画面から領収書・お支払い履歴を開けなくなります。必要な場合は、先に「お支払い・契約の管理」から保存してください。</li>" : ""}
 <li>同じ Google アカウントで登録し直しても、無料トライアルはご利用いただけません。</li>
 </ul></div>
 <p>記録を残したい場合は、先に <a href="/account/export" download>JSON をダウンロード</a> してください。</p>

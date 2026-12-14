@@ -17,11 +17,11 @@
 // In selfhost mode these paths answer 404.
 
 import type { Context, Hono } from "hono";
-import { signInWithGoogle, type Account } from "./accounts";
+import { signInWithGoogle, TRIAL_DAYS, type Account } from "./accounts";
 import { checkoutPlan } from "./billing";
 import { appMode, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
-import { escapeHtml, jstDate, jstDateTime, page, redirect } from "./html";
+import { escapeHtml, jstDateTime, page, redirect } from "./html";
 import { saasPage } from "./publicPages";
 import {
   checkCsrfToken,
@@ -97,9 +97,11 @@ function challengePage(siteKey: string, returnTo: string, retry = false): Respon
     "サインイン — ごまめし",
     `${notice}<div class="box">
 <p>Google アカウントでサインインします。自動化された登録を防ぐため、先に簡単な確認があります。</p>
+<p>はじめてのサインインでごまめしのアカウントが作成され、${TRIAL_DAYS} 日間の無料トライアルが始まります（クレジットカードの登録は不要です）。</p>
 <form method="post" action="/auth/google">
 <input type="hidden" name="return_to" value="${escapeHtml(returnTo)}">
 ${turnstileWidget(siteKey)}
+<p class="muted">サインインすることで、<a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>の内容に同意いただいたものとして取り扱います。</p>
 <div class="actions"><button class="btn btn-primary" type="submit">Google でサインインする</button></div>
 </form>
 <noscript><p class="warn">確認には JavaScript が必要です。ブラウザの設定をご確認ください。</p></noscript>
@@ -159,29 +161,33 @@ export function accountDetails(a: Account, now = Date.now(), monthlyYen: number 
         lines.push(`${jstDateTime(a.currentPeriodEnd)} まで無料でご利用いただけます。以降、${price}の課金が始まります。`);
       }
     }
-  } else if ((a.billingStatus === "active" || a.billingStatus === "past_due") && a.currentPeriodEnd != null) {
+  } else if (a.billingStatus === "active" && a.currentPeriodEnd != null) {
     lines.push(
       a.cancelAtPeriodEnd
         ? `${jstDateTime(a.currentPeriodEnd)} までご利用いただけます。以降の請求はありません。`
         : `次回のお支払い日時: ${jstDateTime(a.currentPeriodEnd)}`,
     );
   }
+  // past_due の時点で Stripe の current_period_end は次の請求期間の末日へ進んでいる。
+  // それを「次回のお支払い日時」として出すと、その日まで猶予があると読まれてしまう。
   if (a.billingStatus === "past_due") {
     lines.push(
-      '<span class="warn">現在もご利用いただけますが、決済が確認できないまま期限を過ぎると解約となります。「お支払い・契約の管理」からお支払い方法をご確認ください。</span>',
+      '<span class="warn">今回の更新分のお支払いが確認できていません。決済は自動で数回再試行されます。現在もご利用いただけますが、再試行の間にお支払いを確認できないまま終わると解約となります。「お支払い・契約の管理」からお支払い方法をご確認ください。</span>',
     );
   }
   if (a.billingStatus === "comped" && a.cancelAtPeriodEnd && a.currentPeriodEnd != null && a.currentPeriodEnd > now) {
-    lines.push("以前の有料プランは解約済みです（以降の請求はありません）。");
+    lines.push("以前の有料プランは自動更新を停止しました（支払い済みの期間が終わった時点で解約となり、以降の請求はありません）。");
   }
   if (a.billingStatus === "trialing" && a.trialEndsAt != null && now < a.trialEndsAt && a.graceEndsAt != null) {
-    lines.push(`ご契約がないまま無料トライアルが終わった場合、これまでの記録は ${jstDate(a.graceEndsAt)} に削除予定です。`);
+    lines.push(
+      `ご契約がないまま無料トライアルが終わった場合、これまでの記録は ${jstDateTime(a.graceEndsAt)} まで保管されます。この日時を過ぎると順次削除されます。`,
+    );
   }
   if (isReSignupWithoutTrial(a, now)) {
     lines.push("ご利用いただくには有料プランのご契約が必要です（無料トライアルは初回のみ）。");
   } else if ((a.billingStatus === "expired" || a.billingStatus === "canceled") && a.graceEndsAt != null) {
     lines.push(
-      `これまでの記録は ${jstDate(a.graceEndsAt)} まで保管されます。期限を過ぎると削除されますが、それまでにご契約いただければそのまま引き継げます。`,
+      `これまでの記録は ${jstDateTime(a.graceEndsAt)} まで保管されます。この日時を過ぎると順次削除されますが、それまでにご契約いただければそのまま引き継げます。`,
     );
   }
   return lines.map((l) => `<p>${l}</p>`).join("");
@@ -203,22 +209,25 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
           : "初回のお支払い: お申し込み時";
     parts.push(`<form method="post" action="/billing/checkout" class="card-surface">${token}
 <p><strong>有料プランを申し込む（${price}）</strong></p>
-<ul class="terms-list"><li>契約内容: ごまめし 有料プラン（期間の定めなし・1か月ごとの自動更新。最低利用期間はありません）</li>
-<li>料金: ${price}（1か月あたり／自動更新）</li>
+<ul class="terms-list"><li>契約内容: ごまめし 有料プラン（期間の定めなし・1 か月ごとの自動更新。最低利用期間はありません）</li>
+<li>料金: ${price}（1 か月あたり／自動更新）</li>
 <li>お支払い方法: クレジットカードなど（次の Stripe 決済画面で選択できます）</li>
 <li>${escapeHtml(firstCharge)}</li>
-<li>2回目以降のお支払い: 初回お支払い日から1か月ごとに自動課金</li>
+<li>2 回目以降のお支払い: 初回お支払い日から 1 か月ごとに自動課金</li>
 <li>利用開始: 手続き完了後すぐにご利用いただけます</li>
-<li>解約・返金: 次回更新日時までにアカウント画面からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、お申し込み後のキャンセル・日割り・返金はありません</li></ul>
+<li>解約・返金: 次回更新日時までに、アカウント画面の「お支払い・契約の管理」からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、お申し込み後のキャンセル・日割り・返金はありません</li></ul>
 <label class="check-label"><input type="checkbox" name="agree" value="1" required> <span><a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>・<a href="/tokushoho">特定商取引法に基づく表記</a>および上記の内容を確認しました</span></label>
 <button class="btn btn-accent approve">お支払い手続きへ進む</button></form>`);
   }
   if (a.stripeCustomerId && a.stripeSubscriptionId) {
-    const portalLabel =
-      a.billingStatus === "active" || a.billingStatus === "past_due"
-        ? "お支払い・契約の管理"
-        : "お支払い履歴・領収書";
-    parts.push(`<form method="post" action="/billing/portal" class="actions">${token}
+    const live = a.billingStatus === "active" || a.billingStatus === "past_due";
+    const portalLabel = live ? "お支払い・契約の管理" : "お支払い履歴・領収書";
+    // 「解約」と書かれたボタンがないため、ここで解約もできることを明記する
+    // （下部の「退会」に進んでしまうのを防ぐ）。
+    const note = live
+      ? '<p class="muted">クレジットカードの変更、お支払い履歴・領収書の確認、有料プランの解約は、ここから行えます。解約しても記録は残ります（退会とは別の手続きです）。</p>'
+      : "";
+    parts.push(`${note}<form method="post" action="/billing/portal" class="actions">${token}
 <button class="btn btn-soft deny">${portalLabel}</button></form>`);
   }
   return parts.join("\n");

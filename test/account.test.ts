@@ -230,7 +230,7 @@ describe("account page", () => {
     await connect(user, "<b>My AI</b>");
     const html = await (await get(user, "/account")).text();
     expect(html).toContain("無料トライアル中");
-    expect(html).toContain("に削除予定です");
+    expect(html).toContain("まで保管されます");
     expect(html).toContain(env.MCP_RESOURCE_URL);
     expect(html).toContain(user.account.id);
     expect(html).toContain("&lt;b&gt;My AI&lt;/b&gt;");

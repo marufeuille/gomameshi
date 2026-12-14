@@ -39,7 +39,7 @@ import {
   type AccountRow,
   type BillingStatus,
 } from "./accounts";
-import { jstDate } from "./html";
+import { jstDateTime } from "./html";
 import {
   periodEnd,
   retireCheckouts,
@@ -107,7 +107,7 @@ export function deniedMessage(reason: DenyReason, a: Account, accountUrl: string
   }[reason];
   const kept =
     a.graceEndsAt != null
-      ? `\nこれまでの記録は ${jstDate(a.graceEndsAt)} まで保管されます（期限を過ぎると削除されます）。`
+      ? `\nこれまでの記録は ${jstDateTime(a.graceEndsAt)} まで保管されます（この日時を過ぎると順次削除されます）。`
       : "";
   const cta =
     reason === "canceled"
