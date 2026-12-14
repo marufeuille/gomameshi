@@ -131,6 +131,22 @@ CI では `deploy-dev` ジョブの `Ensure Cloudflare Access protects dev` が�
 
 補助として dev だけ `X-Robots-Tag: noindex, nofollow` を返す（`env.dev.vars` の `SITE_NOINDEX`）。本番の vars には置かないので本番には付かない。
 
+### ボット対策の例外（機械が叩くパス）
+
+MCP クライアントはブラウザではない。Cookie も JavaScript も持たず、TLS の指紋はランタイム任せなので、Browser Integrity Check は `Error 1010`（`browser_signature_banned`）で、Super Bot Fight Mode はそのまま 403 で返す。どちらもエッジで決まるため、リクエストは Worker に届かず、ログにも残らず、クライアントには理由の分からない 403 だけが渡る。
+
+```bash
+CLOUDFLARE_API_TOKEN=... node scripts/ensure-bot-exceptions.mjs            # 本番
+CLOUDFLARE_API_TOKEN=... node scripts/ensure-bot-exceptions.mjs --env dev  # dev
+CLOUDFLARE_API_TOKEN=... node scripts/ensure-bot-exceptions.mjs --dry-run  # 書き込まずに内容だけ見る
+```
+
+- 対象は `/mcp`・`/token`・`/register`・`/.well-known/*`・`/webhooks/stripe`。いずれもベアラートークン・PKCE・署名・レート制限で守られていて、ブラウザ判定が守っているものは無い
+- `/authorize`・`/auth/*`・`/account`・`/billing/*` は**入れない**。ブラウザで開くページで、サインイン前の Turnstile とブラウザ判定が実際に効いている
+- 外すのはブラウザ向けの判定（Browser Integrity Check・UA ブロック・セキュリティレベルの challenge・ホットリンク保護）と Super Bot Fight Mode だけ。マネージド WAF はこれらのパスでも有効なまま
+- 書き込むルールは logging 有効なので、一致は Security Events に残る
+- 冪等。トークンには Zone → WAF（Edit）と Zone → Zone（Read）が要る。デプロイの CI には載せていない（CI のトークンに WAF 権限が無いと毎回のデプロイが止まるため）
+
 ## saas モードで動かす
 
 Google でサインインした誰でも使えるようにする。メールアドレスは受け取らない（Google には `openid` だけを求め、アカウントの不変 ID `sub` だけを受け取る）。`sub` も平文では保存せず、`HMAC-SHA256(sub, TRIAL_HASH_PEPPER)` だけを持つ。
@@ -453,7 +469,7 @@ MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI の
 どの層が断ったかで見る場所が違う。
 
 - 同意画面に「リダイレクト先は許可されていません」と参照コード `E-REDIRECT` が出た → Worker のログに `redirect refused` が出ているので、戻り先のホストを見て上の3通りのどれかに当てはめる
-- Cloudflare のエラーページ（`Error 1010` など）が出た → ゾーン側の遮断で、リクエストは Worker に届いていない。Worker のログには何も残らないので、Security Events を Ray ID で引く。呼び出し元の指紋による遮断なので、パスを例外にしても直らないことが多い
+- Cloudflare のエラーページ（`Error 1010` / `browser_signature_banned` など）が出た → ゾーン側の遮断で、リクエストは Worker に届いていない。Worker のログには何も残らないので、Security Events を Ray ID で引く。MCP クライアントはブラウザではないので、ブラウザ向けの判定に当たる。下の「ボット対策の例外」を当てる
 - `/mcp` が 401 を返す → 正常（トークン未提示）。`WWW-Authenticate` の `resource_metadata` から始まる通常の OAuth の流れ
 
 ## 初期データ
