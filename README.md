@@ -24,7 +24,7 @@ Google アカウントでサインインするだけで使えるホスティン�
 
 ご自身の Cloudflare アカウントへデプロイし、1 人用の MCP サーバーとして動かせます（Cloudflare Workers の無料プランでも動作します）。
 
-- 同意画面（`/authorize`）は Cloudflare Access で保護され、個人データは単一の Durable Object（`selfhost`）へ保存されます
+- 同意画面（`/authorize`）は Cloudflare Access で保護され、Worker 側でも持ち主本人かどうかを確かめます（`ACCESS_ALLOWED_EMAILS` / `ACCESS_ALLOWED_SUBS`。未設定のあいだは誰も通しません）。個人データは単一の Durable Object（`selfhost`）へ保存されます
 - 毎日の R2 日次バックアップ（90 日で自動失効）と 30 日間の Durable Object PITR に対応しています
 - 構築とデプロイの手順は [DEPLOY.md](DEPLOY.md) を参照してください
 
@@ -55,7 +55,7 @@ Google アカウントでサインインするだけで使えるホスティン�
 | `server/src/config.ts` | 動作モード `APP_MODE`（`selfhost` / `saas`）と、saas に要る設定の確認 |
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
 | `server/src/publicPages.ts` | 公開ページ: LP（`/`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）（saas） |
-| `server/src/access.ts` | Cloudflare Access の JWT 検証（selfhost の同意画面の本人確認） |
+| `server/src/access.ts` | Cloudflare Access の JWT 検証と owner allowlist（selfhost の同意画面の本人確認） |
 | `server/src/saasAuth.ts` | Google でサインイン・ログアウト・課金申し込み確認（saas） |
 | `server/src/accountRoutes.ts` | アカウント画面: 接続案内・接続中のアプリ・JSON ダウンロード・招待コード・退会（saas） |
 | `server/src/admin.ts` | 管理者操作のロジック: 無料化・BAN・招待コード・監査ログ（saas） |

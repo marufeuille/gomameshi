@@ -12,7 +12,9 @@
 //
 //   production + selfhost  one application for <host>/authorize. The consent
 //                          page is the only thing Access guards; the Worker
-//                          verifies the Access JWT itself (server/src/access.ts).
+//                          verifies the Access JWT itself and checks the
+//                          identity against its own owner allowlist
+//                          (server/src/access.ts).
 //   production + saas      nothing. People sign in with Google, and Access in
 //                          front of /authorize would lock every one of them out.
 //   dev                    the whole host, minus the endpoints machines call.
@@ -231,6 +233,12 @@ if (target === "dev") {
   // must stay outside Access or OAuth cannot work.
   app = await upsertApp(CONSENT_APP_NAME, [`${host}/authorize`], [{ id: policy.id, precedence: 1 }]);
   console.log(`Access protects https://${host}/authorize (team ${teamDomain}).`);
+  // This policy is a snapshot: someone removed from the account keeps passing
+  // it until the next deploy. The Worker's own allowlist is what decides who
+  // the owner is, and it is a secret this script cannot read or set.
+  console.log(
+    "::notice::この Access ポリシーはデプロイ時点のスナップショットです。Worker 側の owner allowlist（ACCESS_ALLOWED_EMAILS か ACCESS_ALLOWED_SUBS）も設定してください。未設定のあいだ同意画面は全員を拒否します（DEPLOY.md）。",
+  );
 }
 
 // Only self-host mode needs these: the Worker verifies the Access JWT itself

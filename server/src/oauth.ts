@@ -4,8 +4,11 @@
 //
 // Who may approve a client depends on APP_MODE (see config.ts):
 // - selfhost: /authorize is protected by Cloudflare Access at the edge, and
-//   the Worker verifies the Access JWT again here, so only the owner can
-//   approve a client. Every grant belongs to the one user, "selfhost".
+//   the Worker verifies the Access JWT again here and checks the identity in
+//   it against the owner allowlist (ACCESS_ALLOWED_SUBS /
+//   ACCESS_ALLOWED_EMAILS), so only the owner can approve a client — not
+//   whoever an Access policy from an earlier deploy still lets in. Every
+//   grant belongs to the one user, "selfhost".
 // - saas: the browser must have a session (Google sign-in); without one the
 //   consent page sends it to sign in and back. The grant belongs to the
 //   account's id (users.id).
@@ -19,7 +22,7 @@ import {
   type OAuthProviderOptions,
 } from "@cloudflare/workers-oauth-provider";
 import { Hono, type Context } from "hono";
-import { verifyAccessJwt } from "./access";
+import { accessAllowlist, verifyAccessJwt } from "./access";
 import { registerAccountRoutes } from "./accountRoutes";
 import { registerAdminRoutes } from "./adminRoutes";
 import { registerBillingRoutes } from "./billingRoutes";
@@ -84,12 +87,19 @@ interface Approver {
   setCookie?: string;
 }
 
-/** The owner behind Cloudflare Access, or null (selfhost). */
+/**
+ * The owner behind Cloudflare Access, or null — including when the identity in
+ * a perfectly valid Access token is not on the owner allowlist (selfhost).
+ */
 async function selfhostApprover(req: Request, env: AppEnv): Promise<Approver | null> {
   if (env.ACCESS_DEV_BYPASS === "1") return { userId: SELFHOST_USER, label: "dev@localhost" };
   const identity = await verifyAccessJwt(req.headers.get("Cf-Access-Jwt-Assertion"), {
     teamDomain: env.ACCESS_TEAM_DOMAIN,
     aud: env.ACCESS_AUD,
+    // Passing Access is not enough: the identity must be on the owner
+    // allowlist, so a policy left over from an earlier deploy cannot approve
+    // clients on its own.
+    allowed: accessAllowlist(env),
   });
   if (!identity) return null;
   return { userId: SELFHOST_USER, label: identity.email ?? identity.sub };

@@ -13,6 +13,16 @@
 export interface OptionalBindings {
   /** Local development and tests only (.dev.vars / test bindings). Ignored in saas mode. */
   ACCESS_DEV_BYPASS?: string;
+  /**
+   * Who may approve OAuth clients in selfhost mode: the Access `sub` values
+   * and/or email addresses of the owner, comma separated. A valid Access token
+   * is not enough on its own — see server/src/access.ts. With both unset the
+   * consent page refuses everyone (fail closed), so a selfhost deployment must
+   * set at least one (`wrangler secret put ACCESS_ALLOWED_EMAILS`). Unused in
+   * saas mode.
+   */
+  ACCESS_ALLOWED_SUBS?: string;
+  ACCESS_ALLOWED_EMAILS?: string;
   /** Control D1 (saas only): users, trial_fingerprints, blocked_subjects, sessions. */
   DB?: D1Database;
   GOOGLE_CLIENT_ID?: string;
