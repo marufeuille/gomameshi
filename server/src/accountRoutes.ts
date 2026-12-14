@@ -278,11 +278,15 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
     const current = await readSession(cfg.db, c.req.raw);
     if (!current) return redirect(signInPath("/account"));
     const { id } = current.session.account;
-    const snapshot = await c.env.USER_DB.get(c.env.USER_DB.idFromName(id)).exportAll();
-    return new Response(JSON.stringify(snapshot), {
+    const createdAt = new Date().toISOString();
+    const stream = await c.env.USER_DB.get(c.env.USER_DB.idFromName(id)).exportJsonStream({
+      createdAt,
+      includeAuditLogs: false,
+    });
+    return new Response(stream, {
       headers: {
         "content-type": "application/json; charset=utf-8",
-        "content-disposition": `attachment; filename="gomameshi-${snapshot.createdAt.slice(0, 10)}.json"`,
+        "content-disposition": `attachment; filename="gomameshi-${createdAt.slice(0, 10)}.json"`,
         "cache-control": "no-store",
         "x-content-type-options": "nosniff",
       },

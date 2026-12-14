@@ -9,6 +9,7 @@ import {
   CONTROL_BACKUP_FORMAT,
   CONTROL_BACKUP_TABLES,
   exportControlDb,
+  putStreamToR2,
   renderControlRestoreSql,
   type ControlSnapshot,
 } from "../server/src/backup";
@@ -45,6 +46,72 @@ describe("backupUserDb", () => {
     const body = (await obj!.json()) as { format: string; tables: Record<string, unknown[]> };
     expect(body.format).toBe("gomameshi-user-data");
     expect(body.tables.settings).toEqual([{ key: "target_kcal", value: "2000" }]);
+  });
+
+  it("switches to R2 multipart upload when the stream exceeds partSize and aborts on failure", async () => {
+    const uploadedParts: Array<{ partNumber: number; bytes: Uint8Array }> = [];
+    let completed: R2UploadedPart[] | null = null;
+    let aborted = false;
+
+    const fakeBucket = {
+      async put() {
+        throw new Error("put() should not be called for multipart payloads");
+      },
+      async createMultipartUpload(key: string) {
+        return {
+          key,
+          uploadId: "upload-1",
+          async uploadPart(partNumber: number, value: Uint8Array) {
+            uploadedParts.push({ partNumber, bytes: new Uint8Array(value) });
+            return { partNumber, etag: `etag-${partNumber}` };
+          },
+          async complete(parts: R2UploadedPart[]) {
+            completed = parts;
+            return {} as R2Object;
+          },
+          async abort() {
+            aborted = true;
+          },
+        };
+      },
+    } as unknown as R2Bucket;
+
+    const payload = new TextEncoder().encode("0123456789abcdefghijk"); // 21 bytes
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(payload.subarray(0, 7));
+        c.enqueue(payload.subarray(7, 15));
+        c.enqueue(payload.subarray(15));
+        c.close();
+      },
+    });
+    const bytes = await putStreamToR2(fakeBucket, "do/test/2026-12-14.json", stream, {}, 8);
+    expect(bytes).toBe(21);
+    expect(uploadedParts.map((p) => [p.partNumber, p.bytes.byteLength])).toEqual([
+      [1, 8],
+      [2, 8],
+      [3, 5],
+    ]);
+    expect(completed).toEqual([
+      { partNumber: 1, etag: "etag-1" },
+      { partNumber: 2, etag: "etag-2" },
+      { partNumber: 3, etag: "etag-3" },
+    ]);
+    expect(aborted).toBe(false);
+
+    // Aborts the multipart upload if the stream fails mid-way after part 1 was uploaded.
+    let pulled = 0;
+    const failingStream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (pulled++ === 0) {
+          c.enqueue(payload.subarray(0, 10));
+        } else {
+          c.error(new Error("boom"));
+        }
+      },
+    });
+    await expect(putStreamToR2(fakeBucket, "do/test/fail.json", failingStream, {}, 8)).rejects.toThrow("boom");
+    expect(aborted).toBe(true);
   });
 });
 

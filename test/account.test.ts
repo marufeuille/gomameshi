@@ -275,11 +275,24 @@ describe("account page", () => {
     expect(res.headers.get("content-disposition")).toMatch(/attachment; filename="gomameshi-\d{4}-\d{2}-\d{2}\.json"/);
     const body = await res.text();
     expect(body).not.toContain("他人のメモ");
-    const data = JSON.parse(body) as { tables: Record<string, Array<Record<string, unknown>>> };
+    const data = JSON.parse(body) as {
+      format: string;
+      version: number;
+      createdAt: string;
+      tables: Record<string, Array<Record<string, unknown>>>;
+      sequences: Record<string, number>;
+    };
     expect(data.tables.user_notes).toMatchObject([{ content: NOTE.content }]);
     for (const t of ["meal_logs", "foods", "recipes", "target_history", "settings", "consumption_groups"]) {
       expect(data.tables).toHaveProperty(t);
     }
+    // User-facing export omits audit_logs rows and sequence, keeping snapshot compatibility.
+    expect(data.tables.audit_logs).toEqual([]);
+    expect(data.sequences.audit_logs).toBeUndefined();
+    const importTarget = env.USER_DB.get(env.USER_DB.idFromName(crypto.randomUUID()));
+    const imported = await importTarget.importSnapshot(data as Parameters<typeof importTarget.importSnapshot>[0]);
+    expect(imported.rows.user_notes).toBe(1);
+    expect(imported.rows.audit_logs).toBe(0);
   });
 
   it("needs a session, this site and the form token", async () => {

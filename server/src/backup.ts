@@ -12,23 +12,94 @@ export interface BackupResult {
   bytes: number;
 }
 
+/** R2 multipart minimum part size (5 MiB); all non-final parts share this exact size. */
+const R2_PART_SIZE = 5 * 1024 * 1024;
+
+function concatBytes(chunks: Uint8Array[], totalLength: number): Uint8Array {
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Streams an unknown-length byte stream to R2. Uses a single `put()` when the
+ * payload fits within `partSize`, otherwise switches to multipart upload so
+ * Worker memory stays bounded.
+ */
+export async function putStreamToR2(
+  bucket: R2Bucket,
+  key: string,
+  stream: ReadableStream<Uint8Array>,
+  options: { httpMetadata?: R2HTTPMetadata; customMetadata?: Record<string, string> },
+  partSize = R2_PART_SIZE,
+): Promise<number> {
+  const reader = stream.getReader();
+  let buffered: Uint8Array[] = [];
+  let bufferedBytes = 0;
+  let totalBytes = 0;
+  let multipart: R2MultipartUpload | null = null;
+  const parts: R2UploadedPart[] = [];
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      buffered.push(value);
+      bufferedBytes += value.byteLength;
+      totalBytes += value.byteLength;
+
+      while (bufferedBytes >= partSize) {
+        const combined = concatBytes(buffered, bufferedBytes);
+        const partData = combined.subarray(0, partSize);
+        const remainder = combined.subarray(partSize);
+        buffered = remainder.byteLength > 0 ? [remainder] : [];
+        bufferedBytes = remainder.byteLength;
+
+        multipart ??= await bucket.createMultipartUpload(key, options);
+        parts.push(await multipart.uploadPart(parts.length + 1, partData));
+      }
+    }
+
+    if (!multipart) {
+      await bucket.put(key, concatBytes(buffered, bufferedBytes), options);
+    } else {
+      if (bufferedBytes > 0) {
+        parts.push(await multipart.uploadPart(parts.length + 1, concatBytes(buffered, bufferedBytes)));
+      }
+      await multipart.complete(parts);
+    }
+    return totalBytes;
+  } catch (e) {
+    if (multipart) await multipart.abort().catch(() => {});
+    throw e;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function backupUserDb(
   ns: DurableObjectNamespace<UserDb>,
   name: string,
   bucket: R2Bucket,
   now = new Date(),
 ): Promise<BackupResult> {
-  const snapshot = await ns.get(ns.idFromName(name)).exportAll();
-  const counts = Object.fromEntries(
-    Object.entries(snapshot.tables).map(([t, rows]) => [t, rows.length]),
-  );
-  const body = JSON.stringify(snapshot);
-  const key = `do/${name}/${now.toISOString().slice(0, 10)}.json`;
-  await bucket.put(key, body, {
+  const stub = ns.get(ns.idFromName(name));
+  const createdAt = now.toISOString();
+  const [counts, stream] = await Promise.all([
+    stub.tableCounts(),
+    stub.exportJsonStream({ createdAt }),
+  ]);
+  const key = `do/${name}/${createdAt.slice(0, 10)}.json`;
+  const bytes = await putStreamToR2(bucket, key, stream, {
     httpMetadata: { contentType: "application/json" },
-    customMetadata: { createdAt: now.toISOString() },
+    customMetadata: { createdAt },
   });
-  return { key, tables: counts, bytes: body.length };
+  return { key, tables: { ...counts }, bytes };
 }
 
 // ------------------------------------------------------------ control D1 (saas)

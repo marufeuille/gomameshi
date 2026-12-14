@@ -14,7 +14,7 @@
 
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import type { AuthInfo } from "@modelcontextprotocol/server";
-import { and, desc, eq, gte, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt } from "drizzle-orm";
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
@@ -35,6 +35,22 @@ export interface Grant {
 export const SCOPES = ["read", "write"] as const;
 
 const RECENT_DAYS = 6;
+
+/** How long MCP write audit_logs rows are kept before automatic pruning. */
+export const AUDIT_LOG_RETENTION_DAYS = 90;
+
+/** Max UTF-8 byte length for each audit_logs input_json / result_json payload. */
+export const AUDIT_LOG_MAX_JSON_BYTES = 16 * 1024;
+
+const auditEncoder = new TextEncoder();
+
+/** Serializes an audit payload, replacing oversized payloads with valid JSON metadata. */
+export function serializeAuditJson(value: unknown, maxBytes = AUDIT_LOG_MAX_JSON_BYTES): string {
+  const raw = JSON.stringify(value) ?? "null";
+  const bytes = auditEncoder.encode(raw).byteLength;
+  if (bytes <= maxBytes) return raw;
+  return JSON.stringify({ _truncated: true, bytes });
+}
 
 function todayJst(now = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", {
@@ -139,17 +155,20 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     result: unknown,
     target?: { type: string; id?: number | null },
   ) {
+    const now = new Date();
     await db.insert(schema.auditLogs).values({
-      at: new Date(),
+      at: now,
       userId: grant.userId,
       clientId: grant.clientId,
       tool,
       targetType: target?.type ?? null,
       targetId: target?.id ?? null,
-      inputJson: JSON.stringify(input),
-      resultJson: JSON.stringify(result),
+      inputJson: serializeAuditJson(input),
+      resultJson: serializeAuditJson(result),
       ok: ok ? 1 : 0,
     });
+    const cutoff = new Date(now.getTime() - AUDIT_LOG_RETENTION_DAYS * 86_400_000);
+    await db.delete(schema.auditLogs).where(lt(schema.auditLogs.at, cutoff));
   }
 
   async function read<T>(fn: () => Promise<T>) {
@@ -464,7 +483,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "書き込みの履歴",
       description:
-        "MCP からの書き込み（どのクライアントが、どのツールで、何を渡し、どうなったか）を新しい順に返す。since（YYYY-MM-DD、JST）以降に絞れる。limit は既定50・最大200。",
+        "MCP からの書き込み（どのクライアントが、どのツールで、何を渡し、どうなったか）を新しい順に返す（直近90日分を保持）。since（YYYY-MM-DD、JST）以降に絞れる。limit は既定50・最大200。",
       inputSchema: z.object({
         since: dateStr.optional(),
         limit: z.number().int().positive().max(200).optional(),

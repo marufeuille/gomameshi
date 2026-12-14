@@ -444,28 +444,22 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 - **再試行の期間**: 1週間・2週間・3週間・1か月・2か月から選ぶ（既定の推奨は2週間で8回）。長くするほど未払いで使える期間が伸びる
 - **Subscription status resolution**: `All invoices` を勧める。既定の `Most recent invoice` だと、古い請求を未払いのまま新しい請求を払えば `active` に戻る
 
-### 書き出し（`exportAll`）の上限
+### 書き出し（エクスポート・バックアップ・移行）と `audit_logs` の上限
 
-`exportAll()` は1人分の全テーブルを1つの値にして返す。頭打ちになるのは **Worker のメモリ（128 MiB）ではなく、Durable Object の RPC が1つの戻り値に課す 32 MiB の上限**。メモリに余裕があってもここで先に止まる。
+書き出し経路はすべて `UserDb.exportJsonStream()` を使い、テーブルごとに `rowid` ページング（500 行単位）しながら `ReadableStream` で直接流す。Durable Object RPC の1戻り値上限（32 MiB）を跨がないため、大きなデータベースでも止まらない。
 
-実測（`test/exportSize.test.ts` が同じ値を見張っている）。
-
-| 指標 | 実測値 |
+| 経路 | 実装 |
 | --- | --- |
-| `meal_logs` 1行あたりの JSON | 約 505 バイト |
-| `meal_logs` 1行あたりの RPC シリアライズ後 | 約 444 バイト |
-| 通ることを確認した行数 | 70,000 行（RPC で約 31 MiB） |
-| 落ちることを確認した行数 | 150,000 行（`Serialized RPC arguments or return values are limited to 32MiB`） |
+| `/account/export`（saas・利用者1人分） | `exportJsonStream({ includeAuditLogs: false })` をそのまま HTTP レスポンスへストリーミング。`audit_logs` は対象外（`tables.audit_logs: []`・`sequences.audit_logs` 省略で `UserSnapshot` 互換を維持） |
+| `backupUserDb()`（selfhost の日次バックアップ） | `exportJsonStream()` を R2 へストリーミング（5 MiB 未満は単発 `put`、5 MiB 以上はマルチパートアップロード） |
+| `POST /admin/accounts/:id/import` の `source: selfhost` | `exportJsonStream()` → `importSnapshotStream()` でストリーム受け渡しし、書き出し・読み込みともに 32 MiB の RPC 上限を回避 |
 
-つまり限界は **`meal_logs` 約 75,000 行**。1日10品を記録し続けて 20 年以上にあたるので、当面は届かない。
+また、MCP 書き込み履歴（`audit_logs`）の無制限な肥大化を防ぐため、次の制約を入れている。
 
-この境界を通る経路は3つ。どれも同じ上限を共有する。
+- **保持期間**: 書き込み時に 90 日より古い `audit_logs` 行を自動削除する（`audit_logs_at_idx` による範囲削除）
+- **1件あたりのサイズ上限**: `input_json` / `result_json` が 16 KiB を超える場合は `{"_truncated":true,"bytes":...}` として記録する
 
-1. `/account/export`（saas・利用者1人分）
-2. `backupUserDb()`（selfhost の日次バックアップ）
-3. `POST /admin/accounts/:id/import` の `source: selfhost`（**書き出しと読み込みで2回跨ぐ**）
-
-**直すときに間違えやすい点**: Worker からのレスポンスをストリーミングにしても効かない。詰まるのは DO → Worker の境界なので、効くのは `exportAll()` をテーブルごと・オフセットごとに分けるか、DO から `ReadableStream` を返す形にするかのどちらか。
+`test/exportSize.test.ts` は `meal_logs` 1行あたりのサイズ（目安約 505 バイト）と、複数ページにまたがるストリーミング書き出しの整合を見張っている。
 
 ### 監視用ログメッセージ（Observability）
 

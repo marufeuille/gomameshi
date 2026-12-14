@@ -1,7 +1,12 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
-import { assertRecentDate } from "../server/src/mcp";
+import {
+  assertRecentDate,
+  AUDIT_LOG_MAX_JSON_BYTES,
+  AUDIT_LOG_RETENTION_DAYS,
+  serializeAuditJson,
+} from "../server/src/mcp";
 import { createAuthApp, isAllowedRedirect } from "../server/src/oauth";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -583,6 +588,41 @@ describe("OAuth + MCP", () => {
     // The old substring search is kept as a fallback: a shelf bracket still finds its foods.
     const shelf = await tool<{ total: number }>(token, "search_foods", { query: "若どり" });
     expect(shelf.data.total).toBeGreaterThan(0);
+  });
+
+  it("prunes audit_logs older than the retention window on write and caps oversized payloads", async () => {
+    const now = Date.now();
+    const expiredAt = now - (AUDIT_LOG_RETENTION_DAYS + 1) * 86_400_000;
+    const recentAt = now - (AUDIT_LOG_RETENTION_DAYS - 1) * 86_400_000;
+
+    const stub = env.USER_DB.get(env.USER_DB.idFromName("selfhost"));
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO audit_logs (at, user_id, client_id, tool, input_json, result_json, ok)
+         VALUES (?, 'selfhost', 'test', 'expired_tool', '{}', '{}', 1),
+                (?, 'selfhost', 'test', 'recent_tool', '{}', '{}', 1)`,
+        expiredAt,
+        recentAt,
+      );
+    });
+
+    const res = await tool(token, "set_note", { key: "habit.audit", category: "habit", content: "監査テスト" });
+    expect(res.isError).toBe(false);
+
+    const remaining = await userSql<{ tool: string }>(
+      "SELECT tool FROM audit_logs WHERE tool IN ('expired_tool', 'recent_tool')",
+    );
+    expect(remaining.map((r) => r.tool)).toEqual(["recent_tool"]);
+
+    // serializeAuditJson keeps normal payloads intact and replaces oversized ones with valid JSON.
+    const small = serializeAuditJson({ ok: true });
+    expect(JSON.parse(small)).toEqual({ ok: true });
+
+    const huge = { text: "あ".repeat(AUDIT_LOG_MAX_JSON_BYTES) };
+    const truncated = serializeAuditJson(huge);
+    const parsed = JSON.parse(truncated) as { _truncated: boolean; bytes: number };
+    expect(parsed._truncated).toBe(true);
+    expect(parsed.bytes).toBeGreaterThan(AUDIT_LOG_MAX_JSON_BYTES);
   });
 
   it("refuses writes to a read-only grant", async () => {
