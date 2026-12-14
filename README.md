@@ -28,6 +28,18 @@ Google アカウントでサインインするだけで使えるホスティン�
 - 毎日の R2 日次バックアップ（90 日で自動失効）と 30 日間の Durable Object PITR に対応しています
 - 構築とデプロイの手順は [DEPLOY.md](DEPLOY.md) を参照してください
 
+### 自分で MCP クライアントをつなぐ場合
+
+`mcp-remote`・自作スクリプト・ワークフローツールなど、自分で動かすクライアントから接続するときは、HTTP の `User-Agent` にアプリ名を入れてください。
+
+```text
+User-Agent: my-meal-logger/1.0 (+https://example.com)
+```
+
+Python の `urllib` をはじめ、既定の UA をそのまま送るライブラリがあります。Cloudflare の Browser Integrity Check はそうした UA をブラウザではないとみなして `403`（Error 1010）を返すことがあり、そのときリクエストはごまめしに届かないので、サーバー側には何も記録が残りません。接続は OAuth のトークンで守られているため、UA は素性を名乗るためだけのものです。
+
+Claude・ChatGPT などの既製のクライアントを使う場合は、何もしなくて構いません。
+
 ## できること（MCP ツール）
 
 | 種類 | ツール |
