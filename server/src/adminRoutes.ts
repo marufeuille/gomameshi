@@ -9,7 +9,6 @@
 // POST /admin/accounts/:id/uncomp   revoke free (comped) access
 // POST /admin/accounts/:id/ban      block Google subject + purge all data
 // POST /admin/accounts/:id/import   load a snapshot into an empty account UserDb
-// POST /admin/legacy/selfhost/purge backup UserDb("selfhost") to R2 and purge it
 // GET  /admin/invites               list invitation code metadata (hashes only)
 // POST /admin/invites               issue one-time invitation code
 // POST /admin/invites/revoke        revoke unused invitation code
@@ -26,7 +25,6 @@ import {
   adminImportAccountData,
   adminIssueInvite,
   adminListInvites,
-  adminPurgeLegacySelfhost,
   adminRevokeInvite,
   adminUncompAccount,
   inspectAccount,
@@ -305,29 +303,6 @@ export function registerAdminRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthP
       return adminJson({ error: "invalid_snapshot", message: res.message }, 400);
     }
     return adminJson(res.summary);
-  });
-
-  // Backs up the retired UserDb("selfhost") object to R2, verifies it with
-  // head(), and purges it. The target is hardcoded to SELFHOST_USER (never a
-  // path parameter) so live saas accounts can never be touched here.
-  app.post("/admin/legacy/selfhost/purge", async (c) => {
-    const cfg = saasConfig(c.env);
-    if (!cfg.ok) return adminJson({ error: "saas_not_configured" }, 503);
-    if (!c.env.BACKUPS) return adminJson({ error: "backups_not_configured" }, 503);
-
-    const body = await readJsonBody(c);
-    if (!body.ok) return body.res;
-    const reason = parseReason(body.data.reason);
-    if (!reason.ok || reason.reason === null) return adminJson({ error: "invalid_reason" }, 400);
-
-    const res = await adminPurgeLegacySelfhost(cfg.config.db, c.env.USER_DB, c.env.BACKUPS, {
-      reason: reason.reason,
-    });
-    if (!res.ok) {
-      if (res.kind === "source_empty") return adminJson({ error: "source_empty" }, 409);
-      return adminJson({ error: "backup_failed", message: res.message }, 502);
-    }
-    return adminJson({ ok: true, key: res.key, bytes: res.bytes, rows: res.rows });
   });
 
   app.get("/admin/invites", async (c) => {
