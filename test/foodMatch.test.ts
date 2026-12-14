@@ -71,6 +71,30 @@ describe("normalization", () => {
     expect(v.map((x) => x.text)).toContain("こいくちしょうゆ");
     expect(queryVariants("鶏もも肉").map((x) => x.text)).toContain("にわとりもも");
   });
+
+  it("chains rewrites a real name needs", () => {
+    // 鶏 → にわとり and 胸 → むね both have to fire to reach the table's
+    // にわとり ... むね, so the cap must sit above a name like this.
+    expect(queryVariants("鶏胸肉").map((x) => x.text)).toContain("にわとりむね");
+    expect(queryVariants("鶏胸肉").length).toBe(8);
+  });
+
+  it("caps the variants one name can produce", () => {
+    // Alias rewrites compound: ten one-character sources would be 2^10
+    // variants, each scored against every master food (GOMA-241).
+    const attack = queryVariants("筍鶏豚牛卵酒塩油米胸");
+    expect(attack.length).toBe(16);
+    // The cap drops later aliases, never the raw form.
+    expect(attack.at(-1)).toEqual({ text: "筍鶏豚牛卵酒塩油米胸", alias: false });
+
+    // Same at the 100-character limit resolve_foods allows per name.
+    const long = queryVariants("筍鶏豚牛卵酒塩油米胸".repeat(10));
+    expect(long.length).toBe(16);
+    expect(long.at(-1)).toEqual({
+      text: "筍鶏豚牛卵酒塩油米胸".repeat(10),
+      alias: false,
+    });
+  });
 });
 
 describe("evaluation set (PR #12)", () => {
