@@ -7,7 +7,6 @@ import { describe, expect, it } from "vitest";
 import { signInWithGoogle } from "../server/src/accounts";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
-import { MCP_URL_LABEL, connectSteps } from "../server/src/publicPages";
 import worker from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -101,7 +100,7 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("セルフホスト");
     expect(html).toContain("/assets/hero.jpg");
     expect(html).toContain("/favicon.svg");
-    expect(html).toContain(env.MCP_RESOURCE_URL);
+    expect(html).not.toContain(env.MCP_RESOURCE_URL);
     expect(html).not.toContain("images.tryjuice.ai");
     expect(html).not.toContain("maru.sh");
     expect(html).not.toContain("病名");
@@ -116,14 +115,12 @@ describe("public pages in saas mode", () => {
     expect(noPriceHtml).not.toContain("月額290円");
   });
 
-  it("says on the landing page that a plan may be needed and that losing the Google account is final", async () => {
+  it("keeps the landing page concise on client plans and leaves the account-loss warning to /terms", async () => {
     const html = await (await call("/")).text();
-    expect(html).toContain(connectSteps(env.MCP_RESOURCE_URL));
-    expect(html).toContain(MCP_URL_LABEL);
-    expect(html).toContain("お使いの AI サービスのプランによります");
-    expect(html).toContain("Google アカウントにサインインできなくなると記録に到達できなくなります");
+    expect(html).toContain("お使いの AI サービスのプランや仕様によります");
+    expect(html).not.toContain("記録に到達できなくなります");
 
-    // And the same warning stands as a term of service.
+    // The account-loss warning remains in the terms of service.
     const terms = await (await call("/terms")).text();
     expect(terms).toContain("Google アカウントを失った場合");
   });

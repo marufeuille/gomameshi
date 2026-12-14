@@ -63,16 +63,10 @@ function contactHtml(email: string | null): string {
   return email ? `<a href="mailto:${escapeHtml(email)}">${escapeHtml(email)}</a>` : "準備中";
 }
 
-/**
- * The label for the MCP endpoint field, shared by the landing page and the
- * account page so both call it the same thing.
- */
+/** The label for the MCP endpoint field on the account page. */
 export const MCP_URL_LABEL = "MCP サーバー URL";
 
-/**
- * The steps for connecting an AI client, shared by the landing page and the
- * account page. Keeping one copy is what stops the two from drifting apart.
- */
+/** The steps for connecting an AI client, shown on the account page. */
 export function connectSteps(mcpUrl: string): string {
   const url = escapeHtml(mcpUrl);
   return `<ol class="step-list">
@@ -80,7 +74,7 @@ export function connectSteps(mcpUrl: string): string {
   <li class="step-item"><span class="step-idx">2</span><span>画面の案内に沿ってサインインし、ごまめしへのアクセスを許可します。</span></li>
 </ol>
 <p class="step-note">追加する場所の呼び名や画面の作りは、AI サービス側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
-<p class="step-note"><strong>カスタムコネクタを追加できるかどうかは、お使いの AI サービスのプランによります。</strong>Claude は無料プランでも 1 件まで追加できます。ChatGPT（Web 版）は、公式の案内では Business・Enterprise／Edu での提供とされており、個人向けプランでは追加できないことがあります。ごまめしのお申し込み前に、お使いの AI サービス側の最新の条件をご確認ください。</p>
+<p class="step-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>
 <p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${url}</code></p>`;
 }
 
@@ -88,7 +82,6 @@ export function connectSteps(mcpUrl: string): string {
 export function saasLanding(env: AppEnv): Response {
   const cfg = publicSiteConfig(env);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
-  const mcpUrl = escapeHtml(env.MCP_RESOURCE_URL);
   return saasPage(
     "ごまめし — AI から使う PFC 食事ログ MCP サーバー",
     `<section class="hero">
@@ -232,7 +225,7 @@ export function saasLanding(env: AppEnv): Response {
         <polyline points="9 12 11 14 15 10"/>
       </svg>
       <h3 class="feature-title">最小限の情報だけを持つ設計</h3>
-      <p class="feature-body">Google サインインでは識別情報のみを受け取り、メールアドレスや氏名は保存しません。記録に必要な情報だけで動きます。そのぶん、<strong>Google アカウントにサインインできなくなると記録に到達できなくなります</strong>。連絡先を預かっていないため、本人確認による復旧も、別のアカウントへの引き継ぎもできません。</p>
+      <p class="feature-body">Google サインインでは識別情報のみを受け取り、メールアドレスや氏名は保存しません。記録に必要な情報だけで動きます。</p>
     </article>
   </div>
 </section>
@@ -247,33 +240,11 @@ export function saasLanding(env: AppEnv): Response {
     </span>
     <div class="eyebrow">
       <span class="eyebrow-sq" aria-hidden="true"></span>
-      <span>SETUP</span>
+      <span>CLIENTS</span>
     </div>
     <h2 class="section-heading">対応クライアント</h2>
-    <p class="section-intro">Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。接続先の URL は全利用者で共通で、サインイン後のアカウント画面でも確認できます。</p>
-  </div>
-  <div class="setup-box">
-    ${connectSteps(env.MCP_RESOURCE_URL)}
-    <div class="connector-sheet">
-      <div class="connector-head">
-        <span class="connector-tile" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z"/>
-          </svg>
-        </span>
-        <div class="connector-title">ごまめし MCP</div>
-      </div>
-      <div class="connector-field">
-        <div class="connector-field-label">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M10 13a5 5 0 0 0 7.5 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/>
-            <path d="M14 11a5 5 0 0 0-7.5 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/>
-          </svg>
-          <span>${MCP_URL_LABEL}</span>
-        </div>
-        <div class="connector-field-val">${mcpUrl}</div>
-      </div>
-    </div>
+    <p class="section-intro">Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。接続用の URL と設定手順は、サインイン後のアカウント画面に表示されます。</p>
+    <p class="step-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>
   </div>
 </section>
 

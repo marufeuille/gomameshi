@@ -237,7 +237,7 @@ describe("account page", () => {
     expect(html).not.toContain("<b>My AI</b>");
   });
 
-  it("gives the same connecting steps as the landing page", async () => {
+  it("shows the connecting steps and MCP server URL", async () => {
     const user = await newUser();
     const html = await (await get(user, "/account")).text();
     expect(html).toContain(connectSteps(env.MCP_RESOURCE_URL));
