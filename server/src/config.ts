@@ -67,9 +67,9 @@ export interface OptionalBindings {
    */
   ALERT_WEBHOOK_URL?: string;
   /**
-   * Set (to anything non-blank) only on the dev deployment: every browser
-   * response carries `X-Robots-Tag: noindex, nofollow`. Never set in
-   * production — see env.dev.vars in wrangler.jsonc.
+   * When non-blank, every browser response carries `X-Robots-Tag: noindex, nofollow`.
+   * Always set on dev (`env.dev.vars` in wrangler.jsonc); omitted from production
+   * `vars`, though it may be set temporarily as a production secret before launch.
    */
   SITE_NOINDEX?: string;
 }

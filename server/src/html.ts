@@ -5,8 +5,9 @@ import type { AppEnv } from "./config";
 import { SITE_CSS } from "./styles";
 
 /**
- * dev だけ検索エンジンに載せない。wrangler.jsonc の env.dev.vars にだけ
- * SITE_NOINDEX があり、本番（トップレベル）には置かない。
+ * SITE_NOINDEX が非空のあいだは検索エンジンに載せない。
+ * wrangler.jsonc では env.dev.vars にだけ置き、本番（トップレベル）には置かない
+ * （公開前など一時的に隠したい場合だけ本番にもシークレットで入れる）。
  */
 const siteNoindex = (): boolean => ((env as AppEnv).SITE_NOINDEX ?? "").trim() !== "";
 

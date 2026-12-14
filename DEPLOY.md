@@ -129,7 +129,7 @@ Worker 単位の Access（`destinations` の `type: "worker"`）は使わない�
 
 CI では `deploy-dev` ジョブの `Ensure Cloudflare Access protects dev` が実行する。dev は saas モードで Worker 自身は Access の JWT を見ないので、**この Access アプリケーションだけが唯一のゲート**。だからこのステップが失敗したらデプロイもしない（`continue-on-error` は付けていない）。API トークンに Zero Trust（Access）の権限が要る。
 
-補助として dev だけ `X-Robots-Tag: noindex, nofollow` を返す（`env.dev.vars` の `SITE_NOINDEX`）。本番の vars には置かないので本番には付かない。
+補助として、`SITE_NOINDEX` に非空の値が入っているあいだはブラウザ向け応答に `X-Robots-Tag: noindex, nofollow` を返す。dev では `env.dev.vars` に常時入れてある。本番の `vars` には置かないので通常は付かないが、一般公開前など一時的に検索エンジンへ載せたくないときは、本番にもシークレットで `SITE_NOINDEX=1` を入れておき、公開時に `bunx wrangler secret delete SITE_NOINDEX --env=""` で外せる。
 
 ### ボット対策の例外（機械が叩くパス）
 
