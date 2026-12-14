@@ -21,7 +21,7 @@ import { signInWithGoogle, type Account } from "./accounts";
 import { checkoutPlan } from "./billing";
 import { appMode, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
-import { escapeHtml, jstDate, jstDateTime, page, redirect } from "./html";
+import { escapeHtml, jstDateTime, page, redirect } from "./html";
 import { saasPage } from "./publicPages";
 import {
   checkCsrfToken,
@@ -175,13 +175,15 @@ export function accountDetails(a: Account, now = Date.now(), monthlyYen: number 
     lines.push("以前の有料プランは解約済みです（以降の請求はありません）。");
   }
   if (a.billingStatus === "trialing" && a.trialEndsAt != null && now < a.trialEndsAt && a.graceEndsAt != null) {
-    lines.push(`ご契約がないまま無料トライアルが終わった場合、これまでの記録は ${jstDate(a.graceEndsAt)} に削除予定です。`);
+    lines.push(
+      `ご契約がないまま無料トライアルが終わった場合、これまでの記録は ${jstDateTime(a.graceEndsAt)} まで保管されます。この日時を過ぎると順次削除されます。`,
+    );
   }
   if (isReSignupWithoutTrial(a, now)) {
     lines.push("ご利用いただくには有料プランのご契約が必要です（無料トライアルは初回のみ）。");
   } else if ((a.billingStatus === "expired" || a.billingStatus === "canceled") && a.graceEndsAt != null) {
     lines.push(
-      `これまでの記録は ${jstDate(a.graceEndsAt)} まで保管されます。期限を過ぎると削除されますが、それまでにご契約いただければそのまま引き継げます。`,
+      `これまでの記録は ${jstDateTime(a.graceEndsAt)} まで保管されます。この日時を過ぎると順次削除されますが、それまでにご契約いただければそのまま引き継げます。`,
     );
   }
   return lines.map((l) => `<p>${l}</p>`).join("");
