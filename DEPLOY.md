@@ -435,13 +435,26 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 
 - Cron・バックアップ: `daily maintenance`, `control backup done`, `control backup failed`, `grace purge failed`, `purge failed`, `grace purge skipped: live stripe subscription`, `backup done`
 - Stripe Webhook: `stripe event`, `stripe event anomaly`（`customer_mismatch` / `no_account`）, `stripe event failed`, `stripe webhook invalid signature`
+- 戻り先の拒否: `redirect refused`（`stage`・`scheme`・`host`・`client`。戻り先のパスとクライアント id は含めない）
 - レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write" | "auth" | "register" | "authorize" | "token" | "account" | "billing"`）, `admin unauthorized`, `admin action`, `unhandled error`
 
 ## AI からつなぐ
 
 MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI のコネクタ設定にこの URL を入れると、同意画面（Access でサインイン）を経て接続される。
 
-認可コードを返せるのは `REDIRECT_URI_ALLOWLIST` に載っている戻り先（Claude・ChatGPT・Gemini）とループバック（ローカルの MCP クライアント）だけ。ほかの AI を使うときは、その AI のコールバック URL を足す。
+認可コードを返せる戻り先は次の3通り。
+
+- `REDIRECT_URI_ALLOWLIST` に載っているもの（Claude・ChatGPT・Gemini・Meta）。末尾の `*` は前方一致。デスクトップのクライアントが使う独自スキーム（`cursor://` など）もここへ書けば通る
+- ループバック（`localhost` / `127.0.0.1` の任意ポート。ローカルの MCP クライアント用）
+- `client_id` が https の URL のクライアント（クライアント ID メタデータ文書）の、その URL と同一オリジンの戻り先。文書はその URL 自体から取得され、同じ id を名乗らなければ登録が通らないので、オリジンの持ち主しか名乗れない。この経路なら新しいクライアントを足すのにデプロイは要らない
+
+### つながらないときの切り分け
+
+どの層が断ったかで見る場所が違う。
+
+- 同意画面に「リダイレクト先は許可されていません」と参照コード `E-REDIRECT` が出た → Worker のログに `redirect refused` が出ているので、戻り先のホストを見て上の3通りのどれかに当てはめる
+- Cloudflare のエラーページ（`Error 1010` など）が出た → ゾーン側の遮断で、リクエストは Worker に届いていない。Worker のログには何も残らないので、Security Events を Ray ID で引く。呼び出し元の指紋による遮断なので、パスを例外にしても直らないことが多い
+- `/mcp` が 401 を返す → 正常（トークン未提示）。`WWW-Authenticate` の `resource_metadata` から始まる通常の OAuth の流れ
 
 ## 初期データ
 
