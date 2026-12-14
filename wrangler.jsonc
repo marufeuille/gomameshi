@@ -10,6 +10,12 @@
   // dev.gomameshi.app）、*.workers.dev は閉じる。この項目は継承される
   // キーなので、env.dev はこの false をそのまま引き継ぐ。
   "workers_dev": false,
+  // Preview URL（<version>-<worker>.<subdomain>.workers.dev）は workers_dev
+  // とは別の設定で、既定は有効。dev を守っているのは dev.gomameshi.app
+  // 1ホストだけを対象にした Access アプリ（scripts/ensure-access.mjs）なので、
+  // Preview URL が開いているとそのゲートの外に出口ができる。これも継承される
+  // キーなので、env.dev はこの false をそのまま引き継ぐ。
+  "preview_urls": false,
   "observability": {
     "enabled": true,
     "traces": { "enabled": true }
