@@ -18,7 +18,7 @@ import { and, desc, eq, gte, isNull } from "drizzle-orm";
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
-import { Actions } from "./actions";
+import { Actions, httpUrl } from "./actions";
 import { INSTRUCTIONS } from "./instructions";
 import { createCtx, runAction } from "./runtime";
 import * as schema from "./schema";
@@ -734,7 +734,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     title: z.string().min(1).max(100),
     servings: z.number().positive().max(1000).nullable(),
     servingsLabel: z.string().max(60).optional(),
-    sourceUrl: z.string().url().max(1000).nullable().optional(),
+    sourceUrl: httpUrl(1000).nullable().optional(),
     ingredients: z.array(recipeIngredient).min(1).max(100),
   });
 
