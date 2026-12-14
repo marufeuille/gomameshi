@@ -195,10 +195,14 @@ export class UserDb extends DurableObject<Env> {
    * bound as LEGACY_DB, it copies the data in (composition-table foods
    * become catalog references) and records the outcome, so it never runs
    * twice. The old database is only read, never changed.
+   *
+   * wrangler.jsonc no longer declares the binding: whoever still has that
+   * database adds the block back for one deploy (DEPLOY.md), so the type
+   * is written here rather than taken from the generated bindings.
    */
   private async importLegacyOnce(): Promise<void> {
     if (this.meta("legacy_import") != null) return;
-    const legacy = (this.env as Partial<Env>).LEGACY_DB;
+    const legacy = (this.env as { LEGACY_DB?: D1Database }).LEGACY_DB;
     if (!legacy) return;
     if (!this.isEmpty()) {
       this.setMeta("legacy_import", JSON.stringify({ skipped: "not empty" }));
