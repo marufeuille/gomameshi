@@ -78,6 +78,15 @@ export class UserDb extends DurableObject<Env> {
   async exportAll(options?: ExportOptions): Promise<UserSnapshot> {
     const includeAuditLogs = options?.includeAuditLogs ?? true;
     const createdAt = options?.createdAt ?? new Date().toISOString();
+    if (this.purged) {
+      return {
+        format: SNAPSHOT_FORMAT,
+        version: 1,
+        createdAt,
+        tables: emptyTables(),
+        sequences: {},
+      };
+    }
     const tables = emptyTables();
     for (const t of USER_TABLES) {
       if (t === "audit_logs" && !includeAuditLogs) continue;
@@ -115,6 +124,10 @@ export class UserDb extends DurableObject<Env> {
   async tableCounts(options?: { includeAuditLogs?: boolean }): Promise<Record<UserTable, number>> {
     const includeAuditLogs = options?.includeAuditLogs ?? true;
     const counts = {} as Record<UserTable, number>;
+    if (this.purged) {
+      for (const t of USER_TABLES) counts[t] = 0;
+      return counts;
+    }
     for (const t of USER_TABLES) {
       counts[t] =
         t === "audit_logs" && !includeAuditLogs
@@ -168,6 +181,19 @@ export class UserDb extends DurableObject<Env> {
     const includeAuditLogs = options?.includeAuditLogs ?? true;
     const createdAt = options?.createdAt ?? new Date().toISOString();
     const encoder = new TextEncoder();
+
+    if (this.purged) {
+      yield encoder.encode(
+        JSON.stringify({
+          format: SNAPSHOT_FORMAT,
+          version: 1,
+          createdAt,
+          tables: emptyTables(),
+          sequences: {},
+        }),
+      );
+      return;
+    }
 
     yield encoder.encode(
       `{"format":${JSON.stringify(SNAPSHOT_FORMAT)},"version":1,"createdAt":${JSON.stringify(createdAt)},"tables":{`,
