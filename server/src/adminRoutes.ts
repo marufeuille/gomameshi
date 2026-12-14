@@ -15,10 +15,18 @@
 // POST /admin/cron/purge            preview (dryRun: true default) or execute maintenance
 // POST /admin/alert/test            post a test alert, to see the channel works
 // GET  /admin/audit-logs            list admin_audit_logs
+// GET  /admin/stats                 active users and weekly cohort retention
 
 import { getOAuthApi, type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
 import type { Context, Hono } from "hono";
 import { isAccountId } from "./accounts";
+import {
+  DEFAULT_STATS_DAYS,
+  DEFAULT_STATS_WEEKS,
+  MAX_STATS_DAYS,
+  MAX_STATS_WEEKS,
+  getAdminStats,
+} from "./activity";
 import {
   adminBanAccount,
   adminCompAccount,
@@ -419,5 +427,16 @@ export function registerAdminRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthP
     if (limit === null) return adminJson({ error: "invalid_limit" }, 400);
     const logs = await listAdminAuditLogs(cfg.config.db, limit);
     return adminJson({ logs });
+  });
+
+  app.get("/admin/stats", async (c) => {
+    const cfg = saasConfig(c.env);
+    if (!cfg.ok) return adminJson({ error: "saas_not_configured" }, 503);
+    const days = parseLimitQuery(c.req.query("days"), DEFAULT_STATS_DAYS, MAX_STATS_DAYS);
+    if (days === null) return adminJson({ error: "invalid_days" }, 400);
+    const weeks = parseLimitQuery(c.req.query("weeks"), DEFAULT_STATS_WEEKS, MAX_STATS_WEEKS);
+    if (weeks === null) return adminJson({ error: "invalid_weeks" }, 400);
+    const stats = await getAdminStats(cfg.config.db, { days, weeks });
+    return adminJson(stats);
   });
 }

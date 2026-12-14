@@ -87,7 +87,6 @@ export interface AccountInspection {
 }
 
 interface InspectAccountRow extends AccountRow {
-  created_at: number;
   updated_at: number;
   deleted_at: number | null;
   data_purged_at: number | null;
@@ -102,7 +101,7 @@ export async function inspectAccount(
 ): Promise<AccountInspection | null> {
   const row = await db
     .prepare(
-      `SELECT ${ACCOUNT_COLUMNS}, created_at, updated_at, deleted_at, data_purged_at,
+      `SELECT ${ACCOUNT_COLUMNS}, updated_at, deleted_at, data_purged_at,
          EXISTS (SELECT 1 FROM blocked_subjects b WHERE b.sub_hash = users.sub_hash) AS blocked
        FROM users WHERE id = ?`,
     )

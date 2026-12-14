@@ -18,10 +18,11 @@ import OAuthProvider, {
 } from "@cloudflare/workers-oauth-provider";
 import { env as globalEnv } from "cloudflare:workers";
 import { getAccount, isAccountId, type Account } from "./accounts";
+import { jstDay, recordActivity } from "./activity";
 import { backupControlDb, backupUserDb } from "./backup";
 import { deniedMessage, mcpAccess, settleAccount } from "./billing";
 import { appMode, billingConfig, saasConfig, type AppEnv } from "./config";
-import { refuseToolCalls } from "./mcpGate";
+import { hasToolCall, refuseToolCalls } from "./mcpGate";
 import { runDailyMaintenance } from "./purge";
 import { sendAlert } from "./alert";
 import { rateLimitPublic } from "./rateLimit";
@@ -70,19 +71,26 @@ async function resolveUser(
  * person what to do. It is never a 401: that would only send the AI
  * client round the OAuth sign-in again and again.
  */
+type BillingGateResult =
+  | { allowed: true; account: Account; now: number }
+  | { allowed: false; response: Response | null };
+
 async function billingGate(
   request: Request,
   saas: { db: D1Database; origin: string; account: Account },
   env: AppEnv,
-): Promise<Response | null> {
+): Promise<BillingGateResult> {
   const now = Date.now();
   const account = await settleAccount(saas.db, saas.account, now);
   const access = mcpAccess(account, now);
-  if (access.allowed) return null;
+  if (access.allowed) return { allowed: true, account, now };
   const accountUrl = `${saas.origin}/account`;
   const billing = billingConfig(env);
   const yen = billing.ok ? billing.config.monthlyYen : null;
-  return refuseToolCalls(request, deniedMessage(access.reason, account, accountUrl, yen), accountUrl);
+  return {
+    allowed: false,
+    response: await refuseToolCalls(request, deniedMessage(access.reason, account, accountUrl, yen), accountUrl),
+  };
 }
 
 const mcpApi = {
@@ -99,8 +107,18 @@ const mcpApi = {
       return Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
     }
     if (user.saas) {
-      const refused = await billingGate(request, user.saas, env as AppEnv);
-      if (refused) return refused;
+      const gate = await billingGate(request, user.saas, env as AppEnv);
+      if (!gate.allowed) {
+        if (gate.response) return gate.response;
+      } else {
+        const today = jstDay(gate.now);
+        if (
+          (gate.account.lastActiveOn === null || gate.account.lastActiveOn < today) &&
+          (await hasToolCall(request))
+        ) {
+          ctx.waitUntil(recordActivity(user.saas.db, gate.account, gate.now));
+        }
+      }
     }
     const stub = env.USER_DB.get(env.USER_DB.idFromName(userId));
     return stub.handleMcp(request, {

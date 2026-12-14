@@ -71,7 +71,8 @@ export async function purgeAccount(deps: PurgeDeps, userId: string, now = Date.n
     .prepare(
       `UPDATE users SET billing_status = 'deleted', sub_hash = NULL, grace_ends_at = NULL,
          stripe_subscription_id = NULL, stripe_subscription_status = NULL, current_period_end = NULL,
-         cancel_at_period_end = 0, comp_until = NULL, deleted_at = coalesce(deleted_at, ?1), updated_at = ?1
+         cancel_at_period_end = 0, comp_until = NULL, last_active_on = NULL,
+         deleted_at = coalesce(deleted_at, ?1), updated_at = ?1
        WHERE id = ?2`,
     )
     .bind(now, userId)
@@ -140,7 +141,8 @@ export async function purgeGraceExpiredAccount(
     .prepare(
       `UPDATE users SET billing_status = 'deleted', sub_hash = NULL, grace_ends_at = NULL,
          stripe_subscription_id = NULL, stripe_subscription_status = NULL, current_period_end = NULL,
-         cancel_at_period_end = 0, comp_until = NULL, deleted_at = coalesce(deleted_at, ?1), updated_at = ?1
+         cancel_at_period_end = 0, comp_until = NULL, last_active_on = NULL,
+         deleted_at = coalesce(deleted_at, ?1), updated_at = ?1
        WHERE id = ?2
          AND billing_status IN ('expired', 'canceled')
          AND grace_ends_at IS NOT NULL
