@@ -1,8 +1,23 @@
-// Operator CLI for /admin/* endpoints (saas mode).
+// Operator CLI for /admin/* endpoints (saas mode) and combined traffic/retention reports.
 //
 // Env:
 //   GOMAMESHI_ADMIN_URL    Worker origin (https://..., or http://localhost:... for local dev)
 //   GOMAMESHI_ADMIN_TOKEN  Bearer token matching ADMIN_API_TOKEN on the Worker
+//   CLOUDFLARE_ACCOUNT_ID  Optional for `report`: Cloudflare account ID for Analytics Engine
+//   ANALYTICS_READ_TOKEN   Optional for `report`: Account Analytics Read API token
+
+import type { AdminStats } from "../server/src/activity";
+import {
+  DEFAULT_AE_DATASET,
+  DEFAULT_REPORT_WEEKS,
+  buildAdminReport,
+  buildTrafficQuery,
+  formatAdminReport,
+  parseAeTrafficResponse,
+  validateAccountId,
+  validateDatasetName,
+  type AeHourlyRow,
+} from "./adminReport";
 
 const USAGE = `usage: bun scripts/admin.ts [--url <origin>] <command>
 
@@ -18,10 +33,13 @@ Commands:
   alert-test
   audit [--limit <N>]
   stats [--days <N>] [--weeks <N>]
+  report [--weeks <N>] [--days <N>] [--dataset <name>] [--json]
 
 Environment:
   GOMAMESHI_ADMIN_URL     Worker origin (or pass --url)
-  GOMAMESHI_ADMIN_TOKEN   Operator Bearer token (ADMIN_API_TOKEN)`;
+  GOMAMESHI_ADMIN_TOKEN   Operator Bearer token (ADMIN_API_TOKEN)
+  CLOUDFLARE_ACCOUNT_ID   Optional (for report): Cloudflare account ID
+  ANALYTICS_READ_TOKEN    Optional (for report): Account Analytics Read token`;
 
 function fail(message: string): never {
   console.error(message);
@@ -33,8 +51,18 @@ interface ParsedArgs {
   flags: Map<string, string | true>;
 }
 
-const VALUE_FLAGS = new Set(["--url", "--days", "--weeks", "--reason", "--status", "--limit", "--code", "--hash"]);
-const BOOL_FLAGS = new Set(["--yes", "--dry-run", "--execute", "--help", "-h"]);
+const VALUE_FLAGS = new Set([
+  "--url",
+  "--days",
+  "--weeks",
+  "--reason",
+  "--status",
+  "--limit",
+  "--code",
+  "--hash",
+  "--dataset",
+]);
+const BOOL_FLAGS = new Set(["--yes", "--dry-run", "--execute", "--json", "--help", "-h"]);
 
 function parseArgs(argv: string[]): ParsedArgs {
   const positional: string[] = [];
@@ -102,7 +130,7 @@ if (!token) fail("GOMAMESHI_ADMIN_TOKEN is required");
 
 const origin = validateBaseUrl(rawUrl);
 
-async function request(method: "GET" | "POST", path: string, body?: unknown): Promise<void> {
+async function requestRaw(method: "GET" | "POST", path: string, body?: unknown): Promise<string> {
   const res = await fetch(`${origin}${path}`, {
     method,
     headers: {
@@ -112,17 +140,60 @@ async function request(method: "GET" | "POST", path: string, body?: unknown): Pr
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
+  if (!res.ok) {
+    let formatted = text;
+    try {
+      formatted = JSON.stringify(JSON.parse(text), null, 2);
+    } catch {
+      // Keep raw text when response is not JSON.
+    }
+    console.error(`HTTP ${res.status} ${method} ${path}\n${formatted}`);
+    process.exit(1);
+  }
+  return text;
+}
+
+async function request(method: "GET" | "POST", path: string, body?: unknown): Promise<void> {
+  const text = await requestRaw(method, path, body);
   let formatted = text;
   try {
     formatted = JSON.stringify(JSON.parse(text), null, 2);
   } catch {
     // Keep raw text when response is not JSON.
   }
+  console.log(formatted);
+}
+
+async function requestJson<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  const text = await requestRaw(method, path, body);
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    fail(`invalid JSON response from ${method} ${path}`);
+  }
+}
+
+async function fetchAeTraffic(accountId: string, aeToken: string, sql: string): Promise<AeHourlyRow[]> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/analytics_engine/sql`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${aeToken}`,
+    },
+    body: sql,
+  });
+  const text = await res.text();
   if (!res.ok) {
-    console.error(`HTTP ${res.status} ${method} ${path}\n${formatted}`);
+    console.error(`HTTP ${res.status} POST analytics_engine/sql\n${text}`);
     process.exit(1);
   }
-  console.log(formatted);
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    fail("invalid JSON response from Analytics Engine SQL API");
+  }
+  return parseAeTrafficResponse(payload);
 }
 
 const [cmd, sub, extra] = positional;
@@ -230,6 +301,47 @@ switch (cmd) {
     if (weeks !== undefined) q.set("weeks", String(weeks));
     const suffix = q.toString() ? `?${q.toString()}` : "";
     await request("GET", `/admin/stats${suffix}`);
+    break;
+  }
+  case "report": {
+    if (positional.length !== 1 || extra !== undefined) {
+      fail("usage: bun scripts/admin.ts report [--weeks <N>] [--days <N>] [--dataset <name>] [--json]");
+    }
+    const weeks = positiveIntFlag(flags, "--weeks") ?? DEFAULT_REPORT_WEEKS;
+    const days = positiveIntFlag(flags, "--days");
+    const rawDataset = stringFlag(flags, "--dataset") ?? DEFAULT_AE_DATASET;
+    const dataset = validateDatasetName(rawDataset);
+    if (!dataset) fail(`invalid --dataset name: ${rawDataset}`);
+    const asJson = flags.has("--json");
+
+    const q = new URLSearchParams();
+    q.set("weeks", String(weeks));
+    if (days !== undefined) q.set("days", String(days));
+    const statsPromise = requestJson<AdminStats>("GET", `/admin/stats?${q.toString()}`);
+
+    const rawAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+    const aeToken = process.env.ANALYTICS_READ_TOKEN?.trim();
+    const missingAeEnv: string[] = [];
+    if (!rawAccountId) missingAeEnv.push("CLOUDFLARE_ACCOUNT_ID");
+    if (!aeToken) missingAeEnv.push("ANALYTICS_READ_TOKEN");
+
+    let trafficPromise: Promise<AeHourlyRow[] | undefined> = Promise.resolve(undefined);
+    if (missingAeEnv.length === 0) {
+      const accountId = validateAccountId(rawAccountId!);
+      if (!accountId) fail("invalid CLOUDFLARE_ACCOUNT_ID");
+      const query = buildTrafficQuery(dataset, weeks);
+      trafficPromise = fetchAeTraffic(accountId, aeToken!, query.sql);
+    }
+
+    const [stats, trafficRows] = await Promise.all([statsPromise, trafficPromise]);
+    const report = buildAdminReport({
+      stats,
+      requestedWeeks: weeks,
+      dataset,
+      trafficRows,
+      missingAeEnv,
+    });
+    console.log(asJson ? JSON.stringify(report, null, 2) : formatAdminReport(report));
     break;
   }
   default:

@@ -341,6 +341,7 @@ bun scripts/admin.ts purge --execute --yes [--limit 50]
 bun scripts/admin.ts alert-test
 bun scripts/admin.ts audit [--limit 50]
 bun scripts/admin.ts stats [--days 30] [--weeks 26]
+bun scripts/admin.ts report [--weeks 12] [--days 30] [--dataset gomameshi_traffic] [--json]
 ```
 
 - **BAN（`ban`）**: `blocked_subjects` に `sub_hash` を登録して即時に新規登録・サインイン・`/mcp` を遮断したうえで、Stripe サブスクを即時解約し、`UserDb`・セッション・OAuth グラントを削除する。
@@ -559,6 +560,26 @@ bun scripts/admin.ts stats [--days 30] [--weeks 26]
 - `cohorts`: 登録週ごとの継続率（新しい週から降順）。`signups` には退会済みアカウントも含める（カウンタ側にも残っているため分母と分子を揃える）。`weekOffset` は登録週を `0` とした経過週数、`rate` は `active / signups`。
 
 **既知の制約**: 記録開始前の期間の継続率は算出できない（定義を変更して過去分を再集計することもできない）。
+
+#### 流入元とまとめて確認する（`admin.ts report`）
+
+Workers Analytics Engine（流入元・新規登録数）と `/admin/stats`（アクティブ率・日別アクティブ・継続率）を 1 コマンドで突き合わせて表示する（Worker 側に新しいエンドポイントやシークレットは増やさない）。
+
+```sh
+# 本番（環境変数を設定したうえで実行）
+export GOMAMESHI_ADMIN_URL="https://gomameshi.app"
+export GOMAMESHI_ADMIN_TOKEN="..."
+export CLOUDFLARE_ACCOUNT_ID="..."
+export ANALYTICS_READ_TOKEN="..."
+
+bun scripts/admin.ts report                         # テキスト表（直近 12 週）
+bun scripts/admin.ts report --dataset gomameshi_dev_traffic  # dev 環境のデータセット
+bun scripts/admin.ts report --weeks 26 --json       # 機械可読 JSON（リポジトリ外へ保存）
+```
+
+- **環境変数**: D1 側は既存の `GOMAMESHI_ADMIN_URL` / `GOMAMESHI_ADMIN_TOKEN`、AE 側は `CLOUDFLARE_ACCOUNT_ID` と Account Analytics Read 権限の `ANALYTICS_READ_TOKEN` を使う。AE 側の環境変数が未設定のときは「流入元: 未設定のため省略」と表示し、D1 側だけでも動く。
+- **週の区切りと保持期間**: 流入元・日別アクティブ・継続率はすべて日本時間（`Asia/Tokyo`）・月曜始まりでそろえている。`--weeks` に 12 週を超える値を指定しても、Analytics Engine の保持期間（3 か月 / 90 日）に合わせて流入元側は直近 12 週に丸められる。
+- **数値の扱い**: このリポジトリは公開リポジトリのため、実際の集計値や `--json` のスナップショットはコミットせず、長期の推移を控えたい場合はリポジトリ外に保存する。
 
 ## AI からつなぐ
 
