@@ -18,7 +18,7 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 Google アカウントでサインインするだけで使えるホスティング版を準備しています（公開準備中。本番 URL は公開切り替え時にここへ案内します）。
 
 - 初回 14 日間無料トライアル（クレジットカード登録不要）、以降は月額制（いつでも解約・JSON 書き出し・退会が可能）
-- サインイン後、アカウント画面に表示される MCP URL を Claude・ChatGPT などの AI クライアントへ登録して使います
+- MCP サーバーの URL は全利用者で共通の 1 つです（アカウント画面にも表示されます）。Claude・ChatGPT などの AI クライアントにこの URL を登録し、画面の案内に沿ってサインインして許可すると使えます
 
 ### 自分で動かす（セルフホスト）
 
@@ -44,7 +44,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 
 | 種類 | ツール |
 |---|---|
-| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標と利用者のメモ）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
+| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標と利用者のメモ）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
 | 記録 | `log_meal`（食品×量／レシピ×人前／複合料理の構成要素）、`update_meal_log`、`delete_meal_log` |
 | マスタ | `create_food`、`update_food`、`delete_food`、`create_blend_food`、`create_recipe`、`update_recipe`、`delete_recipe` |
 | 目標など | `set_target`、`delete_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |
@@ -109,23 +109,28 @@ Google でのサインインと Stripe（テストモード）の課金を、手
    stripe login
    stripe listen --forward-to localhost:8787/webhooks/stripe
    ```
-3. `.dev.vars` を saas 用の内容にする（selfhost 用の `ACCESS_DEV_BYPASS` は saas では効かない）。
+3. Cloudflare ダッシュボードの Turnstile で手元用のウィジェットを作る（モードは **Managed**、Hostname Management に `localhost` を入れる）。サインインの手前に Turnstile があり、キーが無いあいだ `/auth/google` は 503 を返す。
+
+   **テスト用のダミーキー（`1x00000000000000000000AA` など）では通らない**。siteverify の応答に `action` が無く `hostname` も `example.com` 固定で返るため、`server/src/turnstile.ts` の `action` / `hostname` の確認に落ちる（Cloudflare も「`hostname`・`action`・`cdata` を検証するなら実際のキーで試す」としている）。本番・dev とはウィジェットを分ける。
+4. `.dev.vars` を saas 用の内容にする（selfhost 用の `ACCESS_DEV_BYPASS` は saas では効かない）。
    ```sh
    GOOGLE_CLIENT_ID=...
    GOOGLE_CLIENT_SECRET=...
    SESSION_SECRET=...            # openssl rand -hex 32
    TRIAL_HASH_PEPPER=...         # openssl rand -hex 32
+   TURNSTILE_SITE_KEY=...            # 3. で作ったウィジェットのサイトキー
+   TURNSTILE_SECRET_KEY=...          # 同じウィジェットのシークレットキー
    STRIPE_SECRET_KEY=sk_test_...
    STRIPE_WEBHOOK_SECRET=whsec_...   # 2. で表示されたもの
    STRIPE_PRICE_ID=price_...
    PLAN_MONTHLY_YEN=290
    SUPPORT_EMAIL=support@example.com # 任意（特商法・アカウント画面の問い合わせ先）
    ```
-4. `bun run dev:saas` で起動し、`http://localhost:8787/` から「Google で始める」。テスト用カード `4242 4242 4242 4242` で申し込める。
+5. `bun run dev:saas` で起動し、`http://localhost:8787/` から「Google で始める」。テスト用カード `4242 4242 4242 4242` で申し込める。
 
 ## デプロイ
 
-`main` に入ると GitHub Actions が `wrangler deploy` する（UserDb のスキーマは起動時に自動で当たる）。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
+`main` にマージすると GitHub Actions が dev（Worker `gomameshi-dev`）へ自動でデプロイする。本番（Worker `gomameshi`）へは Actions の手動実行（`target: production`）でだけ出す。UserDb のスキーマは起動時に自動で当たる。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
 
 ## データについて
 

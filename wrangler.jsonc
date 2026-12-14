@@ -41,11 +41,15 @@
     }
   ],
   "r2_buckets": [
-    // 毎日の UserDb 全テーブル JSON（ライフサイクルで90日後に消える）
+    // 日次バックアップの置き場（ライフサイクルで90日後に消える）。中身は APP_MODE で違う。
+    //   selfhost: UserDb（"selfhost"）の全テーブルの JSON
+    //   saas    : 管理用 D1（DB）だけ。利用者ごとの UserDb は R2 へ写さない
+    //             （Durable Object の30日 PITR と本人の /account/export で賄う。
+    //              プライバシーポリシー 5.2「食事記録の外部ダンプ不実施」）
     { "binding": "BACKUPS", "bucket_name": "gomameshi-backups" }
   ],
   "triggers": {
-    // 毎日 03:00 JST にバックアップ
+    // 毎日 03:00 JST に日次ジョブ（saas は課金の締め・自動削除・管理用 D1 のバックアップ）
     "crons": ["0 18 * * *"]
   },
   "kv_namespaces": [
@@ -154,6 +158,7 @@
           "migrations_dir": "drizzle-control"
         }
       ],
+      // dev は saas なので、R2 に入るのは管理用 D1 だけ（トップレベルの r2_buckets の注を参照）
       "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "gomameshi-dev-backups" }],
       "triggers": { "crons": ["0 18 * * *"] },
       "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "fc8e4b0488334c4983650ad8f926692a" }],
@@ -171,7 +176,7 @@
       "vars": {
         "APP_MODE": "saas",
         "MCP_RESOURCE_URL": "https://dev.gomameshi.app/mcp",
-        // dev だけ検索エンジンに載せない（X-Robots-Tag と /robots.txt）。本番には付けない。
+        // dev だけ検索エンジンに載せない（HTML 応答の X-Robots-Tag）。本番には付けない。
         "SITE_NOINDEX": "1",
         "ACCESS_TEAM_DOMAIN": "",
         "ACCESS_AUD": "",
