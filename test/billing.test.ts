@@ -814,6 +814,50 @@ describe("Webhook duplicates and order", () => {
     expect(await outcomeOf(await sendEvent("customer.subscription.created", { ...sub }))).toBe("customer_mismatch");
     expect((await row(a.id))!.billing_status).toBe("trialing");
   });
+
+  it("never binds a subscription by client_reference_id, which whoever pays can set", async () => {
+    // A subscription made outside our Checkout (a Payment Link, or the
+    // dashboard) carries no metadata.user_id, while client_reference_id is
+    // the payer's to choose: it must not reach an account (GOMA-247).
+    const victim = await newAccount();
+    const sub = makeSubscription(victim.id, "cus_outsider", "active");
+    sub.metadata = {};
+
+    for (const event of [
+      () =>
+        sendEvent("checkout.session.completed", {
+          id: "cs_outsider",
+          object: "checkout.session",
+          mode: "subscription",
+          client_reference_id: victim.id,
+          customer: sub.customer,
+          subscription: sub.id,
+        }),
+      () => sendEvent("customer.subscription.created", { ...sub }),
+    ]) {
+      expect(await outcomeOf(await event())).toBe("no_account");
+      const r = (await row(victim.id))!;
+      expect(r.billing_status).toBe("trialing");
+      expect(r.stripe_customer_id).toBeNull();
+      expect(r.stripe_subscription_id).toBeNull();
+    }
+    // Nothing was canceled at Stripe either: the subscription is left as it is.
+    expect(stripe.subscriptions.get(sub.id)!.status).toBe("active");
+  });
+
+  it("still records a subscription without metadata when its customer is the account's", async () => {
+    // The customer id is saved on the account by us, so it is as good a
+    // link as metadata.user_id; only the payer's own input is refused.
+    const a = await newAccount();
+    await checkout(await signedIn(a));
+    const customer = (await readAccount(env.DB, a.id))!.stripeCustomerId!;
+    const sub = makeSubscription(a.id, customer, "active");
+    sub.metadata = {};
+    expect(await outcomeOf(await sendEvent("customer.subscription.created", { ...sub }))).toBe("updated");
+    const r = (await row(a.id))!;
+    expect(r.billing_status).toBe("active");
+    expect(r.stripe_subscription_id).toBe(sub.id);
+  });
 });
 
 describe("the /mcp billing gate", () => {

@@ -23,6 +23,10 @@
 // never comes back to life, and comped accounts are left alone. A
 // subscription that turns up on a deleted or banned account can be
 // recorded nowhere, so billing for it is stopped at Stripe instead.
+// Which account a subscription belongs to is read only from Stripe data we
+// set ourselves — its metadata.user_id, or the customer saved on the
+// account. The Checkout session's client_reference_id, which whoever pays
+// can set to any account id, is never used for it (GOMA-247).
 
 import { sendAlert } from "./alert";
 import {
@@ -257,26 +261,33 @@ function billingStatusOf(s: StripeSubscriptionStatus): BillingStatus {
 const idOf = (v: unknown): string | null =>
   typeof v === "string" ? v : v && typeof v === "object" && typeof (v as { id?: unknown }).id === "string" ? (v as { id: string }).id : null;
 
-/** The subscription an event is about, and the account it names, if any. */
-export function subscriptionOfEvent(event: StripeEvent): { subscriptionId: string | null; accountId: string | null } {
+/**
+ * The subscription an event is about, and the account the event claims, if
+ * any. `claimedAccountId` comes from the Checkout session's
+ * `client_reference_id`, which whoever pays can set to anything: it is only
+ * ever logged, never used to pick the account a subscription is written to
+ * (GOMA-247). The trustworthy link is the subscription's own
+ * `metadata.user_id`, set by {@link createCheckoutSession}.
+ */
+export function subscriptionOfEvent(event: StripeEvent): { subscriptionId: string | null; claimedAccountId: string | null } {
   const o = event.data.object;
   switch (event.type) {
     case "checkout.session.completed":
       return {
         subscriptionId: o.mode === "subscription" ? idOf(o.subscription) : null,
-        accountId: typeof o.client_reference_id === "string" ? o.client_reference_id : null,
+        claimedAccountId: typeof o.client_reference_id === "string" ? o.client_reference_id : null,
       };
     case "customer.subscription.created":
     case "customer.subscription.updated":
     case "customer.subscription.deleted":
-      return { subscriptionId: idOf(o.id), accountId: null };
+      return { subscriptionId: idOf(o.id), claimedAccountId: null };
     case "invoice.payment_failed": {
       // Before API version 2025-03-31 the invoice named its subscription directly.
       const parent = o.parent as { subscription_details?: { subscription?: unknown } } | undefined;
-      return { subscriptionId: idOf(o.subscription) ?? idOf(parent?.subscription_details?.subscription), accountId: null };
+      return { subscriptionId: idOf(o.subscription) ?? idOf(parent?.subscription_details?.subscription), claimedAccountId: null };
     }
     default:
-      return { subscriptionId: null, accountId: null };
+      return { subscriptionId: null, claimedAccountId: null };
   }
 }
 
@@ -295,9 +306,16 @@ export type SyncOutcome =
   /** An older view of a subscription that has since ended. */
   | "stale";
 
-/** The account row a subscription belongs to: by the id it carries, else by its customer. */
-async function findUserRow<T>(db: D1Database, columns: string, sub: StripeSubscription, accountId: string | null): Promise<T | null> {
-  const id = sub.metadata?.user_id ?? accountId;
+/**
+ * The account row a subscription belongs to: by the id it carries, else by
+ * its customer. Both come from Stripe data we set ourselves — the
+ * subscription's `metadata.user_id` and the customer saved on the account —
+ * so neither can be aimed at another account by whoever pays. Anything the
+ * payer supplies (a Checkout session's `client_reference_id`) is deliberately
+ * not consulted here; see {@link subscriptionOfEvent}.
+ */
+async function findUserRow<T>(db: D1Database, columns: string, sub: StripeSubscription): Promise<T | null> {
+  const id = sub.metadata?.user_id;
   if (id) {
     const byId = await db.prepare(`SELECT ${columns} FROM users WHERE id = ?`).bind(id).first<T>();
     if (byId) return byId;
@@ -305,8 +323,8 @@ async function findUserRow<T>(db: D1Database, columns: string, sub: StripeSubscr
   return db.prepare(`SELECT ${columns} FROM users WHERE stripe_customer_id = ?`).bind(sub.customer).first<T>();
 }
 
-const findBillingRow = (db: D1Database, sub: StripeSubscription, accountId: string | null): Promise<AccountRow | null> =>
-  findUserRow<AccountRow>(db, ACCOUNT_COLUMNS, sub, accountId);
+const findBillingRow = (db: D1Database, sub: StripeSubscription): Promise<AccountRow | null> =>
+  findUserRow<AccountRow>(db, ACCOUNT_COLUMNS, sub);
 
 /**
  * Whether the account this subscription belongs to is closed for good:
@@ -314,12 +332,11 @@ const findBillingRow = (db: D1Database, sub: StripeSubscription, accountId: stri
  * Such an account has no account page and no Webhook path left that could
  * ever stop the subscription, so billing has to be stopped at Stripe.
  */
-async function accountIsClosed(db: D1Database, sub: StripeSubscription, accountId: string | null): Promise<boolean> {
+async function accountIsClosed(db: D1Database, sub: StripeSubscription): Promise<boolean> {
   const row = await findUserRow<{ billing_status: string; blocked: number }>(
     db,
     `billing_status, EXISTS (SELECT 1 FROM blocked_subjects b WHERE b.sub_hash = users.sub_hash) AS blocked`,
     sub,
-    accountId,
   );
   return row != null && (row.billing_status === "deleted" || row.blocked === 1);
 }
@@ -333,11 +350,10 @@ async function accountIsClosed(db: D1Database, sub: StripeSubscription, accountI
 export async function applySubscription(
   db: D1Database,
   sub: StripeSubscription,
-  accountId: string | null = null,
   now = Date.now(),
 ): Promise<SyncOutcome> {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const row = await findBillingRow(db, sub, accountId);
+    const row = await findBillingRow(db, sub);
     if (!row) return "no_account";
     if (row.stripe_customer_id != null && row.stripe_customer_id !== sub.customer) return "customer_mismatch";
     if (row.billing_status === "deleted" || row.billing_status === "comped") return "account_frozen";
@@ -434,7 +450,7 @@ export async function handleStripeEvent(
   if (seen) return "duplicate";
 
   let outcome: EventOutcome = "ignored";
-  const { subscriptionId, accountId } = subscriptionOfEvent(event);
+  const { subscriptionId, claimedAccountId } = subscriptionOfEvent(event);
   if (subscriptionId) {
     let sub: StripeSubscription | null = null;
     try {
@@ -448,14 +464,32 @@ export async function handleStripeEvent(
       // A checkout that completed while (or just after) the account was
       // deleted or banned: there is no account left to record it on and no
       // one who could cancel it later, so billing is stopped at Stripe now.
-      if (!ENDED.has(sub.status) && (await accountIsClosed(db, sub, accountId))) {
+      if (!ENDED.has(sub.status) && (await accountIsClosed(db, sub))) {
         await stopBilling(stripe, sub.customer);
         console.warn(
           JSON.stringify({ msg: "subscription stopped: account is closed", subscription: sub.id, customer: sub.customer }),
         );
         outcome = "stopped_closed_account";
       } else {
-        outcome = await applySubscription(db, sub, accountId, now);
+        outcome = await applySubscription(db, sub, now);
+        if (outcome === "no_account" && !ENDED.has(sub.status)) {
+          // Someone is paying and no account gets the access: a subscription
+          // made outside our Checkout (a Payment Link, or the Stripe
+          // dashboard) carries no metadata.user_id, and client_reference_id
+          // is not taken as a substitute. Only a person can sort this out,
+          // so the log alone is not enough.
+          console.warn(
+            JSON.stringify({
+              msg: "subscription belongs to no account",
+              subscription: sub.id,
+              customer: sub.customer,
+              claimed: claimedAccountId,
+            }),
+          );
+          if (event.type === "checkout.session.completed" || event.type === "customer.subscription.created") {
+            await sendAlert("unlinked_subscription", { subscription: sub.id, customer: sub.customer });
+          }
+        }
       }
     }
   }
@@ -529,7 +563,7 @@ export async function uncompAccount(
     );
     // A subscription that ended while the account was comped is history.
     if (LIVE.has(sub.status)) {
-      await applySubscription(db, sub, accountId, now);
+      await applySubscription(db, sub, now);
       return getAccount(db, accountId);
     }
   }

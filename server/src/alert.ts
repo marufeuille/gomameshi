@@ -28,6 +28,7 @@ export type AlertEvent =
   | "purge_failed"
   | "purge_backlog"
   | "second_live_subscription"
+  | "unlinked_subscription"
   // Sent by hand from POST /admin/alert/test, to see that the channel works
   // before a real failure needs it.
   | "test";
@@ -43,6 +44,8 @@ function summarize(event: AlertEvent, detail: Record<string, unknown>): string {
       return `ごまめし: 1回の上限 ${detail.limit} 件いっぱいまで削除しました。滞留している可能性があるので ${"`POST /admin/cron/purge`"}（dryRun）で残りを確認してください。`;
     case "second_live_subscription":
       return `ごまめし: 同じアカウントに有効なサブスクリプションが2つあります。Stripe で手動解約が要ります（アカウント ${detail.user}）。`;
+    case "unlinked_subscription":
+      return `ごまめし: どのアカウントにも紐づかないサブスクリプションがあります。Stripe での返金か手動の対応が要ります（サブスクリプション ${detail.subscription}、顧客 ${detail.customer}）。`;
     case "test":
       return "ごまめし: 通知の確認です。これが見えていれば、日次 Cron の失敗や二重サブスクリプションも同じ場所に届きます。";
   }
