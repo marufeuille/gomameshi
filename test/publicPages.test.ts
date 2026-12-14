@@ -1,10 +1,28 @@
 // Public pages (saas mode): LP (/), /terms, /privacy, /tokushoho,
 // checkout final confirmation display, cross-links, and selfhost gating.
 
+import OAuthProvider, { type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { signInWithGoogle } from "../server/src/accounts";
+import {
+  LEGAL_DOCUMENTS,
+  LEGAL_NOTICE_POST_EFFECTIVE_DAYS,
+  LEGAL_REVISION_NOTICE,
+  activeLegalNotice,
+  formatJapaneseDate,
+  isValidIsoDay,
+  type LegalRevisionNotice,
+} from "../server/src/legalNotice";
+import { createAuthApp, createOAuthOptions } from "../server/src/oauth";
+import {
+  LEGAL_EFFECTIVE_DATE,
+  PRIVACY_REVISED_DATE,
+  PRIVACY_REVISIONS,
+  TERMS_REVISED_DATE,
+  TERMS_REVISIONS,
+} from "../server/src/publicPages";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
 import worker from "../server/src/worker";
@@ -149,6 +167,13 @@ describe("public pages in saas mode", () => {
     expectSecurityHeaders(res);
     const html = await res.text();
     expect(html).toContain("利用規約");
+    expect(html).toContain(`制定日: ${LEGAL_EFFECTIVE_DATE} / 最終改定日: ${TERMS_REVISED_DATE}`);
+    expect(html).toContain("改定履歴");
+    expect(TERMS_REVISIONS[0]!.date).toBe(TERMS_REVISED_DATE);
+    expect(TERMS_REVISIONS.at(-1)?.date).toBe(LEGAL_EFFECTIVE_DATE);
+    for (const rev of TERMS_REVISIONS) {
+      expect(html).toContain(`<strong>${rev.date}</strong>: ${rev.summary}`);
+    }
     expect(html).toContain("医療行為");
     expect(html).toContain("栄養指導");
     expect(html).toContain("30 日後");
@@ -186,6 +211,13 @@ describe("public pages in saas mode", () => {
     expectSecurityHeaders(res);
     const html = await res.text();
     expect(html).toContain("プライバシーポリシー");
+    expect(html).toContain(`制定日: ${LEGAL_EFFECTIVE_DATE} / 最終改定日: ${PRIVACY_REVISED_DATE}`);
+    expect(html).toContain("改定履歴");
+    expect(PRIVACY_REVISIONS[0]!.date).toBe(PRIVACY_REVISED_DATE);
+    expect(PRIVACY_REVISIONS.at(-1)?.date).toBe(LEGAL_EFFECTIVE_DATE);
+    for (const rev of PRIVACY_REVISIONS) {
+      expect(html).toContain(`<strong>${rev.date}</strong>: ${rev.summary}`);
+    }
     expect(html).toContain("メールアドレス・氏名は取得・保存しません");
     expect(html).toContain("HMAC-SHA256");
     expect(html).toContain("要配慮個人情報は取得・保存しません");
@@ -350,5 +382,188 @@ describe("checkout confirmation, cross-links and mode gating", () => {
     for (const path of ["/", "/terms", "/privacy", "/tokushoho"]) {
       expect((await call(path, {}, badMode)).status, path).toBe(503);
     }
+  });
+});
+
+function createProviderWithNotice(notice: LegalRevisionNotice | null, nowMs: () => number): OAuthProvider<Env> {
+  let options!: OAuthProviderOptions<Env>;
+  const authApp = createAuthApp(() => options, { legalNotice: notice, now: nowMs });
+  options = createOAuthOptions(
+    authApp,
+    { fetch: async () => new Response("unused", { status: 500 }) },
+    env.MCP_RESOURCE_URL,
+  );
+  return new OAuthProvider(options);
+}
+
+async function callProvider(
+  provider: OAuthProvider<Env>,
+  path: string,
+  init: RequestInit = {},
+  withEnv: Env = saasEnv,
+): Promise<Response> {
+  const ctx = createExecutionContext();
+  const res = await provider.fetch(
+    new Request(`${ORIGIN}${path}`, { redirect: "manual", ...init }) as Request<unknown, IncomingRequestCfProperties>,
+    withEnv,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+describe("legal revision notice", () => {
+  it("validates ISO calendar dates and formats Japanese dates", () => {
+    expect(isValidIsoDay("2027-02-01")).toBe(true);
+    expect(isValidIsoDay("2028-02-29")).toBe(true);
+    expect(isValidIsoDay("2027-02-29")).toBe(false);
+    expect(isValidIsoDay("2027-02-30")).toBe(false);
+    expect(isValidIsoDay("2027/02/01")).toBe(false);
+    expect(isValidIsoDay("")).toBe(false);
+
+    expect(formatJapaneseDate("2027-02-01")).toBe("2027年2月1日");
+    expect(formatJapaneseDate("2027-12-15")).toBe("2027年12月15日");
+    expect(formatJapaneseDate("invalid")).toBe("invalid");
+  });
+
+  it("evaluates activeLegalNotice across JST boundaries and invalid configs", () => {
+    const sample: LegalRevisionNotice = {
+      effectiveDate: "2027-02-01",
+      targets: ["terms", "privacy"],
+      summary: "料金改定に伴い、利用規約第4条を変更します。",
+    };
+
+    expect(activeLegalNotice(null)).toBeNull();
+    expect(activeLegalNotice({ ...sample, effectiveDate: "2027-02-30" })).toBeNull();
+    expect(activeLegalNotice({ ...sample, effectiveDate: "2027/02/01" })).toBeNull();
+    expect(activeLegalNotice({ ...sample, summary: "   " })).toBeNull();
+    expect(activeLegalNotice({ ...sample, postEffectiveDays: -1 })).toBeNull();
+    expect(activeLegalNotice({ ...sample, postEffectiveDays: 1.5 })).toBeNull();
+
+    // Before effectiveDate (JST).
+    const before = activeLegalNotice(sample, Date.parse("2027-01-31T23:59:59+09:00"));
+    expect(before).toEqual({
+      effectiveDate: "2027-02-01",
+      effectiveDateJa: "2027年2月1日",
+      phase: "upcoming",
+      documents: [LEGAL_DOCUMENTS.terms, LEGAL_DOCUMENTS.privacy],
+      summary: "料金改定に伴い、利用規約第4条を変更します。",
+      displayUntil: "2027-03-03",
+    });
+
+    // At 00:00:00 JST on effectiveDate, phase switches to effective.
+    const onEffective = activeLegalNotice(sample, Date.parse("2027-02-01T00:00:00+09:00"));
+    expect(onEffective?.phase).toBe("effective");
+    expect(onEffective?.displayUntil).toBe("2027-03-03");
+
+    // Still visible at the end of the 30th day after effectiveDate (JST).
+    const lastMoment = activeLegalNotice(sample, Date.parse("2027-03-03T23:59:59+09:00"));
+    expect(lastMoment?.phase).toBe("effective");
+    expect(LEGAL_NOTICE_POST_EFFECTIVE_DAYS).toBe(30);
+
+    // Automatically hidden starting 00:00:00 JST on day 31.
+    expect(activeLegalNotice(sample, Date.parse("2027-03-04T00:00:00+09:00"))).toBeNull();
+
+    // Custom postEffectiveDays: 0 hides the notice the next JST day.
+    const zeroDays: LegalRevisionNotice = { ...sample, postEffectiveDays: 0 };
+    expect(activeLegalNotice(zeroDays, Date.parse("2027-02-01T23:59:59+09:00"))?.phase).toBe("effective");
+    expect(activeLegalNotice(zeroDays, Date.parse("2027-02-02T00:00:00+09:00"))).toBeNull();
+
+    // Deduplicates targets and supports single-target notices.
+    const deduped = activeLegalNotice(
+      { effectiveDate: "2027-02-01", targets: ["terms", "terms"], summary: "要約" },
+      Date.parse("2027-01-20T12:00:00+09:00"),
+    );
+    expect(deduped?.documents).toEqual([LEGAL_DOCUMENTS.terms]);
+
+    const privacyOnly = activeLegalNotice(
+      { effectiveDate: "2027-02-01", targets: ["privacy"], summary: "要約" },
+      Date.parse("2027-01-20T12:00:00+09:00"),
+    );
+    expect(privacyOnly?.documents).toEqual([LEGAL_DOCUMENTS.privacy]);
+  });
+
+  it("shows no legal-notice banner by default when LEGAL_REVISION_NOTICE is null", async () => {
+    expect(LEGAL_REVISION_NOTICE).toBeNull();
+    const lpHtml = await (await call("/")).text();
+    expect(lpHtml).not.toContain('class="notice-box legal-notice"');
+
+    const r = await signInWithGoogle(env.DB, PEPPER, `notice-default-${crypto.randomUUID()}`);
+    if (r.kind !== "signed_in") throw new Error("sign-in failed");
+    const { setCookie } = await createSession(env.DB, r.account.id);
+    const cookie = setCookie.split(";")[0]!;
+
+    const accountHtml = await (await call("/account", { headers: { cookie } })).text();
+    expect(accountHtml).not.toContain('class="notice-box legal-notice"');
+  });
+
+  it("shows the configured notice on / and /account before and after the effective date, then hides it", async () => {
+    const notice: LegalRevisionNotice = {
+      effectiveDate: "2027-02-01",
+      targets: ["terms", "privacy"],
+      summary: "料金改定および新しい集計項目の追加に伴い改定します。",
+    };
+    let nowMs = Date.parse("2027-01-15T12:00:00+09:00");
+    const provider = createProviderWithNotice(notice, () => nowMs);
+
+    const r = await signInWithGoogle(env.DB, PEPPER, `notice-site-${crypto.randomUUID()}`);
+    if (r.kind !== "signed_in") throw new Error("sign-in failed");
+    const { setCookie } = await createSession(env.DB, r.account.id);
+    const cookie = setCookie.split(";")[0]!;
+
+    // 1. Upcoming notice appears on both / and /account.
+    const lpUpcoming = await (await callProvider(provider, "/")).text();
+    const accountUpcoming = await (await callProvider(provider, "/account", { headers: { cookie } })).text();
+    for (const html of [lpUpcoming, accountUpcoming]) {
+      expect(html).toContain('class="notice-box legal-notice"');
+      expect(html).toContain("利用規約・プライバシーポリシーの改定のお知らせ（効力発生日: 2027年2月1日）");
+      expect(html).toContain("料金改定および新しい集計項目の追加に伴い改定します。");
+      expect(html).toContain('<a href="/terms">利用規約</a>');
+      expect(html).toContain('<a href="/privacy">プライバシーポリシー</a>');
+    }
+
+    // 2. Effective phase within the 30-day window remains visible on both pages.
+    nowMs = Date.parse("2027-03-03T23:59:59+09:00");
+    const lpEffective = await (await callProvider(provider, "/")).text();
+    const accountEffective = await (await callProvider(provider, "/account", { headers: { cookie } })).text();
+    for (const html of [lpEffective, accountEffective]) {
+      expect(html).toContain('class="notice-box legal-notice"');
+      expect(html).toContain("利用規約・プライバシーポリシーを改定しました（効力発生日: 2027年2月1日）");
+    }
+
+    // 3. Past the 30-day post-effective window, both pages omit the notice.
+    nowMs = Date.parse("2027-03-04T00:00:00+09:00");
+    const lpExpired = await (await callProvider(provider, "/")).text();
+    const accountExpired = await (await callProvider(provider, "/account", { headers: { cookie } })).text();
+    expect(lpExpired).not.toContain('class="notice-box legal-notice"');
+    expect(lpExpired).not.toContain(notice.summary);
+    expect(accountExpired).not.toContain('class="notice-box legal-notice"');
+    expect(accountExpired).not.toContain(notice.summary);
+
+    // 4. Clearing the notice constant removes it even during the active window.
+    const clearedProvider = createProviderWithNotice(null, () => Date.parse("2027-01-15T12:00:00+09:00"));
+    const lpCleared = await (await callProvider(clearedProvider, "/")).text();
+    const accountCleared = await (await callProvider(clearedProvider, "/account", { headers: { cookie } })).text();
+    expect(lpCleared).not.toContain('class="notice-box legal-notice"');
+    expect(accountCleared).not.toContain('class="notice-box legal-notice"');
+
+    // 5. Escapes HTML in summary, links only targeted documents, and leaves selfhost / unaffected.
+    const xssProvider = createProviderWithNotice(
+      {
+        effectiveDate: "2027-02-01",
+        targets: ["terms"],
+        summary: "更新 <script>alert(1)</script>",
+      },
+      () => Date.parse("2027-01-15T12:00:00+09:00"),
+    );
+    const xssHtml = await (await callProvider(xssProvider, "/")).text();
+    expect(xssHtml).toContain("更新 &lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(xssHtml).not.toContain("<script>alert(1)</script>");
+    expect(xssHtml).toContain('詳しくは<a href="/terms">利用規約</a>をご確認ください。');
+
+    const selfhostRes = await callProvider(xssProvider, "/", {}, env);
+    expect(selfhostRes.status).toBe(200);
+    expect(selfhostRes.headers.get("content-type")).toContain("text/plain");
+    expect(await selfhostRes.text()).toContain("ごまめし MCP サーバー");
   });
 });

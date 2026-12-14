@@ -32,6 +32,7 @@ import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, type AppEnv } from "./config";
 import { BRAND_MARK_SVG, FAVICON_SVG, heroImageBytes } from "./heroImageData";
 import { escapeHtml, page, redirect } from "./html";
+import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
 import { SCOPES } from "./mcp";
 import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
 import {
@@ -254,12 +255,22 @@ async function parseRequest(
   return authRequest;
 }
 
+export interface AuthAppOptions {
+  legalNotice?: LegalRevisionNotice | null;
+  now?: () => number;
+}
+
 /**
  * The non-API routes: the consent page, sign-in (saas) and the landing
  * page. `options` is read lazily because the provider options and this
  * app refer to each other.
  */
-export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
+export function createAuthApp(
+  getOptions: () => OAuthProviderOptions<Env>,
+  opts?: AuthAppOptions,
+): Hono<HonoEnv> {
+  const legalNotice = opts && "legalNotice" in opts ? opts.legalNotice : LEGAL_REVISION_NOTICE;
+  const clock = opts?.now ?? Date.now;
   const app = new Hono<HonoEnv>();
 
   app.onError((err, c) => {
@@ -306,7 +317,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
     if (mode === "saas") {
       const { channel, refererHost } = landingChannel(c.req.raw);
       recordTraffic(trafficDataset(c.env), "lp_view", channel, refererHost);
-      return saasLanding(c.env, channel);
+      return saasLanding(c.env, channel, { notice: legalNotice, now: clock() });
     }
     if (mode === null) return misconfigured();
     return c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。");
@@ -314,7 +325,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
 
   registerPublicRoutes(app);
   registerSaasRoutes(app);
-  registerAccountRoutes(app, getOptions);
+  registerAccountRoutes(app, getOptions, { legalNotice, now: clock });
   registerBillingRoutes(app);
   registerAdminRoutes(app, getOptions);
 

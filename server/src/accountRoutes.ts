@@ -19,7 +19,8 @@ import { formSession } from "./billingRoutes";
 import { appMode, billingConfig, publicSiteConfig } from "./config";
 import { escapeHtml, jstDateTime, redirect } from "./html";
 import { redeemInviteCode } from "./invite";
-import { MCP_URL_LABEL, connectSteps, saasPage } from "./publicPages";
+import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
+import { MCP_URL_LABEL, connectSteps, legalNoticeBanner, saasPage } from "./publicPages";
 import { purgeAccount } from "./purge";
 import { accountDetails, billingForms, requireSaas, signInPath, statusLine, type HonoEnv } from "./saasAuth";
 import { clearSessionCookie, csrfToken, readSession } from "./session";
@@ -167,7 +168,18 @@ function stripeFailure(e: unknown, what: string, message: string): Response {
   return saasPage("ごまめし", `<div class="warn-box"><p class="warn">${message}</p></div>${backLink}`, 502);
 }
 
-export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthProviderOptions<Env>): void {
+export interface AccountRouteOptions {
+  legalNotice?: LegalRevisionNotice | null;
+  now?: () => number;
+}
+
+export function registerAccountRoutes(
+  app: Hono<HonoEnv>,
+  getOptions: () => OAuthProviderOptions<Env>,
+  opts?: AccountRouteOptions,
+): void {
+  const configuredLegalNotice = opts && "legalNotice" in opts ? opts.legalNotice : LEGAL_REVISION_NOTICE;
+  const clock = opts?.now ?? Date.now;
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     if (appMode(c.env) !== "saas") return c.notFound();
     await next();
@@ -180,7 +192,7 @@ export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAut
     if (cfg instanceof Response) return cfg;
     const current = await readSession(cfg.db, c.req.raw, { rotate: true });
     if (!current) return redirect(signInPath("/account"));
-    const now = Date.now();
+    const now = clock();
     const account = await settleAccount(cfg.db, current.session.account, now);
     const csrf = await csrfToken(cfg.sessionSecret, current.session);
     const billing = billingConfig(c.env);
@@ -194,6 +206,7 @@ export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAut
         : done && Object.hasOwn(notices, done)
           ? `<div class="notice-box"><p>${notices[done]}</p></div>`
           : "";
+    const legalNotice = legalNoticeBanner(configuredLegalNotice, now);
     const apps = await connectedApps(getOAuthApi(getOptions(), c.env), account.id, csrf);
     const contact = site.supportEmail
       ? `<p>お問い合わせ先: <a href="mailto:${escapeHtml(site.supportEmail)}">${escapeHtml(site.supportEmail)}</a></p>`
@@ -206,6 +219,7 @@ export function registerAccountRoutes(app: Hono<HonoEnv>, getOptions: () => OAut
   <h1>アカウント</h1>
 </div>
 ${notice}
+${legalNotice}
 <div class="card-surface">
   <div class="status-header">
     <span class="status-badge"><span class="status-dot" aria-hidden="true"></span>${escapeHtml(statusLine(account, now))}</span>

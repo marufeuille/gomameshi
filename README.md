@@ -67,6 +67,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `server/src/config.ts` | 動作モード `APP_MODE`（`selfhost` / `saas`）と、saas に要る設定の確認 |
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
 | `server/src/publicPages.ts` | 公開ページ: LP（`/`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）（saas） |
+| `server/src/legalNotice.ts` | 利用規約・プライバシーポリシーの改定予告設定と掲示期間の判定（saas） |
 | `server/src/access.ts` | Cloudflare Access の JWT 検証と owner allowlist（selfhost の同意画面の本人確認） |
 | `server/src/saasAuth.ts` | Google でサインイン・ログアウト・課金申し込み確認（saas） |
 | `server/src/accountRoutes.ts` | アカウント画面: 接続案内・接続中のアプリ・JSON ダウンロード・招待コード・退会（saas） |
