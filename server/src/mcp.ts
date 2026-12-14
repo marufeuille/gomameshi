@@ -4,7 +4,7 @@
 // nutrient math stay in one place. Every read tool needs the `read` scope of
 // the caller's OAuth grant; every write tool:
 // - needs the `write` scope,
-// - counts against MCP_WRITE_LIMITER per OAuth grant,
+// - counts against MCP_WRITE_LIMITER per account,
 // - is recorded in audit_logs (who, which tool, input, result or error),
 // - removes rows by soft delete only (deleted_at), never by DELETE.
 // Meal-log writes are limited to the last 7 days (6 days ago – today, JST).
@@ -172,9 +172,9 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     if (!grant.scopes.includes("write")) {
       return failure("この接続には書き込み権限（write スコープ）がありません");
     }
-    const { success } = await env.MCP_WRITE_LIMITER.limit({
-      key: `${grant.userId}:${grant.clientId}`,
-    });
+    // Keyed by account for the same reason as MCP_LIMITER (worker.ts):
+    // a per-client key is one the account can raise by registering again.
+    const { success } = await env.MCP_WRITE_LIMITER.limit({ key: grant.userId });
     if (!success) {
       console.warn(
         JSON.stringify({

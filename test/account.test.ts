@@ -7,6 +7,7 @@ import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { signInWithGoogle, subjectHash, type Account } from "../server/src/accounts";
 import { readAccount } from "../server/src/billing";
+import { connectedApps, GRANTS_SHOWN } from "../server/src/accountRoutes";
 import { inviteCodeHash } from "../server/src/invite";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
@@ -290,6 +291,98 @@ describe("account page", () => {
     for (const path of ["/account", "/account/export", "/account/delete"]) {
       expect((await call(path, {}, env)).status, path).toBe(404);
     }
+  });
+});
+
+/** A stand-in for the OAuth helpers, counting what the page asks of them. */
+function fakeOauth(grants: Array<{ clientId: string }>, pageSize = 10) {
+  const pages: Array<string | undefined> = [];
+  const lookups: string[] = [];
+  const items = grants.map((g, i) => ({ id: `grant-${i}`, clientId: g.clientId, createdAt: 1_700_000_000 + i }));
+  const oauth = {
+    listUserGrants: async (_userId: string, opts?: { cursor?: string }) => {
+      pages.push(opts?.cursor);
+      const from = opts?.cursor ? Number(opts.cursor) : 0;
+      const to = from + pageSize;
+      return { items: items.slice(from, to), cursor: to < items.length ? String(to) : undefined };
+    },
+    lookupClient: async (clientId: string) => {
+      lookups.push(clientId);
+      return { clientName: `app for ${clientId}` };
+    },
+  };
+  return { oauth: oauth as unknown as Parameters<typeof connectedApps>[0], pages, lookups };
+}
+
+const cards = (html: string) => html.split('<div class="app-card">').length - 1;
+
+// GET /account used to read every grant and look each one up, and a client id
+// may be an https URL whose metadata document is fetched: one page view fanned
+// out into as many outbound requests as the account chose to arrange.
+describe("the connected apps list", () => {
+  it(`lists at most ${GRANTS_SHOWN} connections and says when it left some out`, async () => {
+    const f = fakeOauth(Array.from({ length: 50 }, (_, i) => ({ clientId: `https://c${i}.example/id` })));
+    const html = await connectedApps(f.oauth, "account-1", "csrf");
+
+    expect(cards(html)).toBe(GRANTS_SHOWN);
+    expect(html).toContain(`${GRANTS_SHOWN} 件までを表示しています`);
+    // It stopped paging once it had enough, instead of reading all 50.
+    expect(f.pages.length).toBe(3);
+    expect(f.lookups.length).toBe(GRANTS_SHOWN);
+  });
+
+  it("looks a client up once, however many grants point at it", async () => {
+    const f = fakeOauth(Array.from({ length: 15 }, () => ({ clientId: "https://one.example/id" })));
+    const html = await connectedApps(f.oauth, "account-1", "csrf");
+
+    expect(cards(html)).toBe(15);
+    expect(f.lookups).toEqual(["https://one.example/id"]);
+    expect(html).not.toContain("までを表示しています");
+  });
+
+  it("says so plainly when there are none", async () => {
+    const f = fakeOauth([]);
+    expect(await connectedApps(f.oauth, "account-1", "csrf")).toContain("接続しているアプリはありません");
+    expect(f.lookups).toEqual([]);
+  });
+});
+
+describe("the /mcp limiter", () => {
+  it("is keyed by the account alone, so another client does not buy more room", async () => {
+    const user = await newUser();
+    const first = await connect(user, "client one");
+    const second = await connect(user, "client two");
+    const keys: string[] = [];
+    const limiterEnv = {
+      ...saasEnv,
+      MCP_LIMITER: {
+        limit: async ({ key }: { key: string }) => {
+          keys.push(key);
+          return { success: true };
+        },
+      } as unknown as RateLimit,
+    } as Env;
+
+    for (const c of [first, second]) {
+      const res = await call(
+        "/mcp",
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${c.accessToken}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        },
+        limiterEnv,
+      );
+      expect(res.status).toBe(200);
+    }
+
+    expect(first.clientId).not.toBe(second.clientId);
+    expect(keys).toEqual([user.account.id, user.account.id]);
   });
 });
 

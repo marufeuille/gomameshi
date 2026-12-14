@@ -1,14 +1,18 @@
-// Rate limits on the endpoints anyone can reach without a token.
+// Rate limits on everything the router serves outside /mcp.
 //
-// /mcp has its own limiter, keyed by OAuth grant (worker.ts). That one cannot
-// protect the public surface: there is no grant yet when someone signs in or
-// registers a client. These are keyed by the caller's IP instead.
+// /mcp has its own limiter, keyed by account (worker.ts). That one cannot
+// protect this surface: there is no grant yet when someone signs in or
+// registers a client, and the account pages are reached with a cookie rather
+// than a token. These are keyed by the caller's IP instead.
 //
 // What this does and does not stop
 //
 //   stops    a burst from one place: scripted sign-in attempts, a flood of
 //            dynamic client registrations, the Google token exchange and
-//            JWKS fetch being used as a free outbound request
+//            JWKS fetch being used as a free outbound request, a signed-in
+//            account spending the operator's Stripe quota on checkout
+//            sessions, and the account page's fan-out of client-metadata
+//            fetches
 //   does not stop someone farming free trials patiently from many addresses
 //            over days. The trial is keyed by HMAC(Google sub), so that needs
 //            Turnstile or a second fingerprint, not a rate limit (GOMA-230).
@@ -25,6 +29,10 @@ import { page } from "./html";
 export interface PublicLimiters {
   AUTH_LIMITER: RateLimit;
   REGISTER_LIMITER: RateLimit;
+  AUTHORIZE_LIMITER: RateLimit;
+  TOKEN_LIMITER: RateLimit;
+  ACCOUNT_LIMITER: RateLimit;
+  BILLING_LIMITER: RateLimit;
 }
 
 type Rule = {
@@ -37,6 +45,11 @@ type Rule = {
   browser: boolean;
 };
 
+// The exact paths are the ones the router answers, and nothing else:
+// workers-oauth-provider compares `url.pathname` to the configured endpoint
+// with `===` (matchEndpoint in its dist bundle), and Hono is strict about
+// trailing slashes and case. So `/register/`, `/Register` and `/token/` reach
+// no handler at all, which is why these rules need no normalisation.
 const RULES: Rule[] = [
   // Google sign-in: /auth/google, /auth/google/callback, /auth/logout.
   // The callback is the expensive one (it fetches Google twice).
@@ -45,6 +58,21 @@ const RULES: Rule[] = [
   // call it, so several people can share one address: keep this loose enough
   // that real traffic never meets it.
   { limiter: "REGISTER_LIMITER", name: "register", matches: (p) => p === "/register", browser: false },
+  // The consent page: reached in a browser, so it gets a page back. A GET
+  // renders it, a POST writes the grant to OAUTH_KV.
+  { limiter: "AUTHORIZE_LIMITER", name: "authorize", matches: (p) => p === "/authorize", browser: true },
+  // Code and refresh-token exchange. Called by the AI client's servers, like
+  // /register, and far more often than it: every client behind one egress
+  // address refreshes here, so this is the loosest of the rules.
+  { limiter: "TOKEN_LIMITER", name: "token", matches: (p) => p === "/token", browser: false },
+  // The account page and its forms. GET /account lists the connected clients,
+  // and each one whose client id is an https URL costs an outbound fetch.
+  { limiter: "ACCOUNT_LIMITER", name: "account", matches: (p) => p === "/account" || p.startsWith("/account/"), browser: true },
+  // /billing/checkout and /billing/portal call Stripe, whose own rate limit
+  // is per Stripe account: a burst here is paid for by every other account's
+  // billing and by the daily purge. Not /webhooks/stripe, which Stripe calls
+  // and which is already authenticated by its signature.
+  { limiter: "BILLING_LIMITER", name: "billing", matches: (p) => p === "/billing" || p.startsWith("/billing/"), browser: true },
 ];
 
 const tooManyJson = () =>

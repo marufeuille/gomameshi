@@ -20,7 +20,7 @@ import { appMode, billingConfig, publicSiteConfig } from "./config";
 import { escapeHtml, jstDate, jstDateTime, redirect } from "./html";
 import { redeemInviteCode } from "./invite";
 import { saasPage } from "./publicPages";
-import { listAllGrants, purgeAccount } from "./purge";
+import { purgeAccount } from "./purge";
 import { accountDetails, billingForms, requireSaas, signInPath, statusLine, type HonoEnv } from "./saasAuth";
 import { clearSessionCookie, csrfToken, readSession } from "./session";
 import { StripeError, stripeClient } from "./stripe";
@@ -36,7 +36,7 @@ const stripeFor = (c: C) => {
 };
 
 /** The client's self-reported name, and its verified domain if it has one. */
-async function clientLabel(oauth: OAuthHelpers, clientId: string): Promise<string> {
+async function clientLabel(oauth: Pick<OAuthHelpers, "lookupClient">, clientId: string): Promise<string> {
   let name: string | undefined;
   try {
     name = (await oauth.lookupClient(clientId))?.clientName;
@@ -55,23 +55,69 @@ async function clientLabel(oauth: OAuthHelpers, clientId: string): Promise<strin
   return name || domain || "名前のないアプリ";
 }
 
-async function connectedApps(oauth: OAuthHelpers, userId: string, csrf: string): Promise<string> {
-  const grants = (await listAllGrants(oauth, userId)).sort((a, b) => b.createdAt - a.createdAt);
+/** How many connected clients the account page lists. */
+export const GRANTS_SHOWN = 20;
+
+/**
+ * The grants to list, newest of those read first, and whether more were
+ * left out.
+ *
+ * Bounded on purpose. An account may register any number of clients, every
+ * grant listed costs a `lookupClient`, and looking up a client id that is an
+ * https URL is an outbound fetch (Client ID Metadata Documents are on). Read
+ * without a bound, one page view fans out into as many fetches as the account
+ * cares to arrange. KV lists by key rather than by date, so past the bound
+ * the page shows some of the connections, not the most recent ones; anyone
+ * with that many has a client registering itself over and over.
+ */
+async function grantsToShow(
+  oauth: Pick<OAuthHelpers, "listUserGrants">,
+  userId: string,
+): Promise<{ grants: Awaited<ReturnType<OAuthHelpers["listUserGrants"]>>["items"]; more: boolean }> {
+  const grants: Awaited<ReturnType<OAuthHelpers["listUserGrants"]>>["items"] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await oauth.listUserGrants(userId, { cursor });
+    grants.push(...page.items);
+    cursor = page.cursor;
+  } while (cursor && grants.length <= GRANTS_SHOWN);
+  grants.sort((a, b) => b.createdAt - a.createdAt);
+  return { grants: grants.slice(0, GRANTS_SHOWN), more: grants.length > GRANTS_SHOWN };
+}
+
+export async function connectedApps(
+  oauth: Pick<OAuthHelpers, "listUserGrants" | "lookupClient">,
+  userId: string,
+  csrf: string,
+): Promise<string> {
+  const { grants, more } = await grantsToShow(oauth, userId);
   if (grants.length === 0) {
     return '<div class="box"><p class="muted">接続しているアプリはありません。</p></div>';
   }
+  // One lookup per distinct client, however many grants point at it.
+  const labels = new Map<string, Promise<string>>();
+  const labelOf = (clientId: string) => {
+    const known = labels.get(clientId);
+    if (known) return known;
+    const pending = clientLabel(oauth, clientId);
+    labels.set(clientId, pending);
+    return pending;
+  };
   const items = await Promise.all(
     grants.map(
       async (g) => `<div class="app-card">
 <div class="app-meta">
-<p><strong>${escapeHtml(await clientLabel(oauth, g.clientId))}</strong></p>
+<p><strong>${escapeHtml(await labelOf(g.clientId))}</strong></p>
 <p class="muted">許可した日時: ${jstDateTime(g.createdAt * 1000)}</p>
 </div>
 <form method="post" action="/account/grants/${encodeURIComponent(g.id)}/revoke">${tokenField(csrf)}<button class="btn btn-soft deny">接続を解除する</button></form>
 </div>`,
     ),
   );
-  return items.join("");
+  const note = more
+    ? `<p class="muted">接続が多いため、${GRANTS_SHOWN} 件までを表示しています。</p>`
+    : "";
+  return items.join("") + note;
 }
 
 function connectGuide(mcpUrl: string): string {

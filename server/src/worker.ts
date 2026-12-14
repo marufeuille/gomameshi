@@ -91,7 +91,9 @@ const mcpApi = {
     const user = await resolveUser(env as AppEnv, props);
     if (user instanceof Response) return user;
     const { userId } = user;
-    const { success } = await env.MCP_LIMITER.limit({ key: `${userId}:${auth.clientId ?? ""}` });
+    // Keyed by account, not by grant: an account can register as many
+    // clients as it likes, so a per-client key is a limit it sets itself.
+    const { success } = await env.MCP_LIMITER.limit({ key: userId });
     if (!success) {
       console.warn(JSON.stringify({ msg: "rate limited", limiter: "mcp", user: userId, client: auth.clientId ?? "" }));
       return Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
@@ -118,8 +120,8 @@ const provider = new OAuthProvider(options);
 
 export default {
   async fetch(request, env, ctx) {
-    // Before the router: /auth/* and /register are reachable with no token,
-    // so the per-grant limiter on /mcp cannot cover them.
+    // Before the router: everything but /mcp is counted here, since the
+    // limiter inside mcpApi only sees calls that already carry a token.
     const limited = await rateLimitPublic(request, env);
     if (limited) return limited;
     return provider.fetch(request, env, ctx);
