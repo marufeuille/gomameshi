@@ -169,6 +169,31 @@ describe("helpers", () => {
     expect(isAllowedRedirect("https://claude.ai.evil.example/x", list)).toBe(false);
     expect(isAllowedRedirect("http://claude.ai/api/mcp/auth_callback", list)).toBe(false);
     expect(isAllowedRedirect("javascript:alert(1)", list)).toBe(false);
+    expect(isAllowedRedirect("https://agent.meta.ai/api/hatch/oauth/callback", list)).toBe(true);
+    expect(isAllowedRedirect("https://agent.meta.ai/api/hatch/oauth/callback/x", list)).toBe(false);
+  });
+
+  it("sends codes to a desktop client's own scheme only when it is listed", () => {
+    const list = `${env.REDIRECT_URI_ALLOWLIST},cursor://anysphere.cursor-retrieval/*`;
+    expect(isAllowedRedirect("cursor://anysphere.cursor-retrieval/oauth/cb", list)).toBe(true);
+    expect(isAllowedRedirect("cursor://anysphere.cursor-retrieval/oauth/cb", env.REDIRECT_URI_ALLOWLIST)).toBe(false);
+    expect(isAllowedRedirect("windsurf://other/cb", list)).toBe(false);
+    // A dangerous scheme stays refused even if one reaches the allowlist.
+    expect(isAllowedRedirect("javascript:alert(1)", "javascript:*")).toBe(false);
+    expect(isAllowedRedirect("data:text/html,x", "data:*")).toBe(false);
+  });
+
+  it("accepts a redirect on the same origin as an https client id", () => {
+    const list = env.REDIRECT_URI_ALLOWLIST;
+    const clientId = "https://newclient.example/.well-known/mcp-client";
+    expect(isAllowedRedirect("https://newclient.example/oauth/callback", list, clientId)).toBe(true);
+    // Any other origin is not covered by that id, however it is spelled.
+    expect(isAllowedRedirect("https://evil.example/cb", list, clientId)).toBe(false);
+    expect(isAllowedRedirect("https://newclient.example.evil.example/cb", list, clientId)).toBe(false);
+    expect(isAllowedRedirect("https://newclient.example:8443/cb", list, clientId)).toBe(false);
+    expect(isAllowedRedirect("http://newclient.example/cb", list, clientId)).toBe(false);
+    // An id handed out by dynamic registration is opaque and vouches for nothing.
+    expect(isAllowedRedirect("https://newclient.example/cb", list, "YVzq6IvKUhWJ_bGd")).toBe(false);
   });
 
   it("refuses the consent page without an Access identity", async () => {

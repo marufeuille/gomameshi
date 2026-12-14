@@ -12,8 +12,9 @@
 // - saas: the browser must have a session (Google sign-in); without one the
 //   consent page sends it to sign in and back. The grant belongs to the
 //   account's id (users.id).
-// Either way, codes are only ever sent to redirect URIs on
-// REDIRECT_URI_ALLOWLIST (or loopback), whatever the client registered.
+// Either way, codes are only ever sent to a redirect URI that is on
+// REDIRECT_URI_ALLOWLIST, is loopback, or is on the same origin as a client
+// id that is itself an https URL — whatever the client registered.
 
 import {
   AuthorizationError,
@@ -51,20 +52,52 @@ export interface AuthProps {
   userId: string;
 }
 
-export function isAllowedRedirect(uri: string, allowlist: string): boolean {
+/**
+ * A client whose id is an https URL vouches for itself: the client ID
+ * metadata document is fetched from that very URL and must name the same id
+ * (clientIdMetadataDocumentEnabled in createOAuthOptions), so only whoever
+ * controls that origin can register under it. A redirect back to the same
+ * origin is therefore worth exactly as much as the id, and needs no entry on
+ * the allowlist — which is what keeps a new client from needing a deploy.
+ */
+function isSelfDescribedRedirect(redirect: URL, clientId: string | undefined): boolean {
+  if (!clientId) return false;
+  let client: URL;
+  try {
+    client = new URL(clientId);
+  } catch {
+    return false;
+  }
+  return client.protocol === "https:" && client.origin === redirect.origin;
+}
+
+/**
+ * Schemes a code is never sent to, however the allowlist is written: each
+ * one hands the code to whatever page is open rather than to an app.
+ */
+const DENIED_SCHEMES = new Set(["javascript:", "data:", "blob:", "file:", "about:", "vbscript:"]);
+
+export function isAllowedRedirect(uri: string, allowlist: string, clientId?: string): boolean {
   let url: URL;
   try {
     url = new URL(uri);
   } catch {
     return false;
   }
+  if (DENIED_SCHEMES.has(url.protocol)) return false;
   if (
     url.protocol === "http:" &&
     (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")
   ) {
     return true;
   }
-  if (url.protocol !== "https:") return false;
+  // Plain http anywhere else is not a safe place to send a code.
+  if (url.protocol === "http:") return false;
+  if (url.protocol === "https:" && isSelfDescribedRedirect(url, clientId)) return true;
+  // Anything else — a desktop client's own scheme, say cursor:// or
+  // vscode:// — is only ever allowed by being written on the allowlist.
+  // Such a client has no origin to vouch for it (RFC 8252), so there is
+  // nothing to check beyond the entry the operator put there.
   return allowlist
     .split(",")
     .map((s) => s.trim())
@@ -110,6 +143,42 @@ type C = Context<HonoEnv>;
 const signInRequired = () => page("ごまめし", '<div class="box"><p>サインインが必要です。</p></div>', 401);
 const badRequest = (message: string) =>
   page("ごまめし", `<div class="warn-box"><p class="warn">${escapeHtml(message)}</p></div>`, 400);
+
+/**
+ * Shown on the refusal page and written to the log beside it, so "it would
+ * not connect" can be matched to the line that says why. A zone-level block
+ * (Cloudflare's bot protection, Access) never reaches the Worker and so
+ * never carries this code: those are only in Security Events.
+ */
+export const REDIRECT_REFUSED_CODE = "E-REDIRECT";
+
+/**
+ * Records a refused redirect URI: its scheme and host, and whether the
+ * client vouches for itself with a metadata document. Never the path or the
+ * client id — a real callback's path can carry a per-connector identifier,
+ * and this repository is public.
+ */
+function logRefusedRedirect(stage: "authorize" | "approve", uri: string, clientId: string): void {
+  let scheme = "(unparsable)";
+  let host = "";
+  try {
+    const url = new URL(uri);
+    scheme = url.protocol;
+    host = url.host;
+  } catch {
+    // keep the placeholder
+  }
+  console.warn(
+    JSON.stringify({
+      msg: "redirect refused",
+      code: REDIRECT_REFUSED_CODE,
+      stage,
+      scheme,
+      host,
+      client: clientId.startsWith("https://") ? "cimd" : "registered",
+    }),
+  );
+}
 
 function authorizationFailure(e: unknown): Response {
   if (!(e instanceof AuthorizationError)) throw e;
@@ -171,10 +240,11 @@ async function parseRequest(
 ): Promise<AuthRequest | Response> {
   const oauth = getOAuthApi(getOptions(), c.env);
   const authRequest = await oauth.parseAuthRequest(c.req.raw);
-  if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
+  if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, authRequest.clientId)) {
+    logRefusedRedirect("authorize", authRequest.redirectUri, authRequest.clientId);
     return page(
       "ごまめし",
-      `<div class="warn-box"><p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p></div>`,
+      `<div class="warn-box"><p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p><p class="muted">参照コード: ${REDIRECT_REFUSED_CODE}</p></div>`,
       400,
     );
   }
@@ -313,8 +383,9 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
         .map(String)
         .filter((s) => (SCOPES as readonly string[]).includes(s));
       const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
-      if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
-        return badRequest("このリダイレクト先は許可されていません。");
+      if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, approved.request.clientId)) {
+        logRefusedRedirect("approve", approved.request.redirectUri, approved.request.clientId);
+        return badRequest(`このリダイレクト先は許可されていません。（${REDIRECT_REFUSED_CODE}）`);
       }
       const props: AuthProps = { userId: approver.userId };
       const { redirectTo } = await oauth.completeAuthorization({

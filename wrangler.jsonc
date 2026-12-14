@@ -140,7 +140,12 @@
     "ACCESS_AUD": "",
     // 認可コードを返してよいリダイレクト URI。カンマ区切りで、末尾の * は前方一致。
     // ループバック（localhost / 127.0.0.1 の任意ポート）はローカルの MCP クライアント用に常に許可する。
-    "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*"
+    // client_id が https の URL のクライアント（クライアント ID メタデータ文書）は、
+    // その URL と同一オリジンの戻り先なら列挙なしで許可する。文書はその URL 自体から
+    // 取得され、同じ id を名乗っていなければ通らないので、オリジンの持ち主しか登録できない。
+    // デスクトップのクライアントが使う独自スキーム（cursor:// など）も、ここへ
+    // 書けば許可される。オリジンで裏が取れないので、書いた分だけが通る。
+    "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*,https://agent.meta.ai/api/hatch/oauth/callback"
   },
   "env": {
     // 開発用の Worker「gomameshi-dev」（saas モード）。`wrangler deploy --env dev` でデプロイする。
@@ -181,7 +186,7 @@
         "SITE_NOINDEX": "1",
         "ACCESS_TEAM_DOMAIN": "",
         "ACCESS_AUD": "",
-        "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*"
+        "REDIRECT_URI_ALLOWLIST": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://chatgpt.com/connector/oauth/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*,https://agent.meta.ai/api/hatch/oauth/callback"
       }
     }
   }
