@@ -275,7 +275,7 @@ describe("checkout confirmation, cross-links and mode gating", () => {
     expect(html).toContain("月額290円（税込）");
     expect(html).toContain("お支払い方法:");
     expect(html).toContain("初回のお支払い:");
-    expect(html).toContain("2回目以降のお支払い:");
+    expect(html).toContain("2 回目以降のお支払い:");
     expect(html).toContain("利用開始:");
     expect(html).toContain("解約・返金:");
     expect(html).toContain('<a href="/terms">利用規約</a>');

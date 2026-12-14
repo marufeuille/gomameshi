@@ -626,8 +626,10 @@ describe("the whole life of a subscription", () => {
     expect(await list.text()).toContain("get_profile");
     const canceledHtml = (await accountPage(jar)).html;
     expect(canceledHtml).toContain("まで保管されます");
-    expect(canceledHtml).toContain("お支払い履歴・領収書");
-    expect(canceledHtml).not.toContain("お支払い・契約の管理");
+    // The portal button reads differently once the subscription is over
+    // (the checkout form's terms still name the portal, so match the button).
+    expect(canceledHtml).toContain('deny">お支払い履歴・領収書<');
+    expect(canceledHtml).not.toContain('deny">お支払い・契約の管理<');
 
     // Subscribe again: billed at once, a new subscription.
     expect((await checkout(jar)).status).toBe(303);
