@@ -236,7 +236,9 @@ Stripe の SDK は使わず、REST API を `fetch` で呼び、Webhook の署名
 Checkout セッションのこの2つは**コードから指定していない**。アカウント側の既定がそのまま付くので、本番とサンドボックスで食い違わないよう、ダッシュボードで明示的に揃える。
 
 - **Managed Payments（マーチャントオブレコード）は無効のままにする**（設定 → [Managed Payments](https://dashboard.stripe.com/settings/managed-payments)。利用規約に同意しなければ有効にならない）。有効にすると日本国内の取引では税務のメリットが無い（[Stripe のドキュメント](https://docs.stripe.com/payments/managed-payments/tax-compliance)に「domestic sales ... except ... Japan (all domestic transactions)」と明記）一方で、顧客から見た売主・領収書の差出人・サポート窓口・返金の判断が Link 側に移り、決済手数料も別途かかる。特商法の表示（販売事業者）とプライバシーポリシー（Stripe は決済代行会社）、利用規約 第4条第4項の返金の定めと食い違う。
-- **Stripe Tax（`automatic_tax`）は有効のままでよい**（設定 → [Tax](https://dashboard.stripe.com/settings/tax)）。税の登録（Tax registrations）が無いあいだ税額は 0 円で、価格は `tax_behavior=inclusive` なので、課税事業者になって登録を足したときも請求額は税込 290 円のまま内税に切り替わる。
+- **Stripe Tax（`automatic_tax`）は当面オフでよい**。サンドボックスで有効になっていたのは Managed Payments が付けていたもので、Managed Payments を無効にすると `automatic_tax.enabled` は `false` になる（コードから送っていないため）。税の登録（Tax registrations）が無いあいだ税額は 0 円なので、請求額は変わらない。
+
+課税事業者になって税の登録を足すときは、Checkout に Stripe Tax を効かせる必要がある。ダッシュボード 設定 → Tax → Integrations で有効にするか、`createCheckoutSession` から `automatic_tax[enabled]=true` を送る。**コードから送る場合は `customer_update[address]=auto` も要る**（既存の顧客を `customer` で渡しているため、住所の更新を許可しないと Stripe が拒否する）。価格は `tax_behavior=inclusive` なので、どちらの場合も請求額は税込 290 円のまま内税に切り替わる。
 
 申し込みの経路を変えたあとや本番を有効にしたあとは、サンドボックスで Checkout を1つ作って次を確認する。
 
@@ -245,7 +247,7 @@ stripe checkout sessions list --limit=1 | \
   grep -E '"(managed_payments|automatic_tax)"' -A3
 ```
 
-`managed_payments.enabled` が `false`、`automatic_tax.enabled` が `true` であること。
+`managed_payments.enabled` が `false` であること（`automatic_tax.enabled` は、上の設定をするまでは `false` が正しい）。
 
 #### 契約状態と `/mcp`
 
