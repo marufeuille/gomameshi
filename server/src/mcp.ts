@@ -1,7 +1,8 @@
 // The MCP server: the tools AI clients use to read and write the meal log.
 //
 // Tools are thin wrappers over the actions in actions.ts, so validation and
-// nutrient math stay in one place. Every write tool:
+// nutrient math stay in one place. Every read tool needs the `read` scope of
+// the caller's OAuth grant; every write tool:
 // - needs the `write` scope,
 // - counts against MCP_WRITE_LIMITER per OAuth grant,
 // - is recorded in audit_logs (who, which tool, input, result or error),
@@ -152,6 +153,9 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
   }
 
   async function read<T>(fn: () => Promise<T>) {
+    if (!grant.scopes.includes("read")) {
+      return failure("この接続には読み取り権限（read スコープ）がありません");
+    }
     try {
       return text(await fn());
     } catch (e) {
