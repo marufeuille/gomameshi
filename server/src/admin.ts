@@ -19,12 +19,14 @@ import {
   type Account,
   type AccountRow,
 } from "./accounts";
+import { backupUserDb, type BackupResult } from "./backup";
 import { compAccount, readAccount, uncompAccount } from "./billing";
 import { generateInviteCode, inviteCodeHash } from "./invite";
 import { listAllGrants, purgeAccount, type PurgeDeps } from "./purge";
 import { expireOpenCheckouts, type StripeClient } from "./stripe";
 import type { UserSnapshot } from "./userData";
-import type { ImportSummary, UserDb } from "./userDb";
+import { SELFHOST_USER, type ImportSummary, type UserDb } from "./userDb";
+import type { UserTable } from "./userMigrations";
 
 export interface AdminAuditEntry {
   id: number;
@@ -498,4 +500,93 @@ export async function adminImportAccountData(
     now,
   );
   return { ok: true, summary, sourceRows };
+}
+
+// ------------------------------------------------------------ legacy selfhost purge
+
+export type AdminPurgeLegacySelfhostResult =
+  | { ok: true; key: string; bytes: number; rows: Record<UserTable, number> }
+  | { ok: false; kind: "source_empty" | "backup_failed"; message?: string };
+
+/**
+ * Backs up the retired `UserDb("selfhost")` object to R2, verifies the written
+ * object via `head()`, and then deletes all of its storage via `purgeAll()`.
+ *
+ * The target object name is fixed to `SELFHOST_USER` (never parameterized) so
+ * this path can never touch a live saas user's Durable Object.
+ */
+export async function adminPurgeLegacySelfhost(
+  db: D1Database,
+  users: DurableObjectNamespace<UserDb>,
+  backups: R2Bucket,
+  opts: { reason: string; now?: number },
+): Promise<AdminPurgeLegacySelfhostResult> {
+  const now = opts.now ?? Date.now();
+  const stub = users.get(users.idFromName(SELFHOST_USER));
+
+  const counts = await stub.tableCounts();
+  const total = Object.values(counts).reduce((n, c) => n + c, 0);
+  if (total === 0) return { ok: false, kind: "source_empty" };
+
+  let backup: BackupResult;
+  try {
+    backup = await backupUserDb(users, SELFHOST_USER, backups, new Date(now));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    await recordAdminAction(
+      db,
+      "legacy.selfhost.purge.failed",
+      SELFHOST_USER,
+      { stage: "backup", reason: opts.reason, error: message.slice(0, 300) },
+      now,
+    );
+    return { ok: false, kind: "backup_failed", message };
+  }
+
+  let head: R2Object | null;
+  try {
+    head = await backups.head(backup.key);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    await recordAdminAction(
+      db,
+      "legacy.selfhost.purge.failed",
+      SELFHOST_USER,
+      { stage: "verify", key: backup.key, reason: opts.reason, error: message.slice(0, 300) },
+      now,
+    );
+    return { ok: false, kind: "backup_failed", message };
+  }
+
+  if (!head || head.size !== backup.bytes || head.size === 0) {
+    const message = !head
+      ? `backup object missing after write: ${backup.key}`
+      : `backup size mismatch: expected ${backup.bytes}, got ${head.size}`;
+    await recordAdminAction(
+      db,
+      "legacy.selfhost.purge.failed",
+      SELFHOST_USER,
+      {
+        stage: "verify",
+        key: backup.key,
+        expectedBytes: backup.bytes,
+        actualBytes: head?.size ?? null,
+        reason: opts.reason,
+      },
+      now,
+    );
+    return { ok: false, kind: "backup_failed", message };
+  }
+
+  await stub.purgeAll();
+
+  const rows = backup.tables as Record<UserTable, number>;
+  await recordAdminAction(
+    db,
+    "legacy.selfhost.purge",
+    SELFHOST_USER,
+    { rows, key: backup.key, bytes: head.size, reason: opts.reason },
+    now,
+  );
+  return { ok: true, key: backup.key, bytes: head.size, rows };
 }

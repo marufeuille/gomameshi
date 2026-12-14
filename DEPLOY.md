@@ -341,6 +341,7 @@ bun scripts/admin.ts audit [--limit 50]
 
 - **BAN（`ban`）**: `blocked_subjects` に `sub_hash` を登録して即時に新規登録・サインイン・`/mcp` を遮断したうえで、Stripe サブスクを即時解約し、`UserDb`・セッション・OAuth グラントを削除する。
 - **記録の取り込み（`POST /admin/accounts/<users.id>/import`）**: 空の `UserDb` にスナップショットを流し込む。`selfhost` 時代の記録を本人の saas アカウントへ移すための入口（`scripts/admin.ts` にはまだコマンドがないので curl で叩く）。移行元は `{"source":"selfhost"}`（Durable Object から Durable Object へ直接コピーするので、スナップショットが HTTP ボディに収まる必要がない）か `{"snapshot": <`/account/export` の JSON>}` のどちらか一方。移行元に指定できる名前は `selfhost` だけで、ほかのアカウントの UUID は 400（`invalid_source`）で拒否する。取り込み先にすでに記録があるときは 409（`target_not_empty`）で、既存データは一切触らない。
+- **旧 `UserDb("selfhost")` の退避と削除（`POST /admin/legacy/selfhost/purge`）**: saas 移行後に使われなくなった `UserDb("selfhost")` を R2（`do/selfhost/YYYY-MM-DD.json`）へ退避し、`BACKUPS.head()` でサイズを確認してから `purgeAll()` で削除する（`{"reason": "..."}` 必須）。対象はコード内で `selfhost` に固定しており、他のアカウントへは向けられない。`UserDb("selfhost")` が空のときは 409（`source_empty`）、R2 への書き込みや検証に失敗したときは 502（`backup_failed`）で中断し、データを消さない。実行結果は消した行数と R2 キーとともに `admin_audit_logs`（`legacy.selfhost.purge`）へ残る。
 - **通知の確認（`alert-test`）**: `ALERT_WEBHOOK_URL` の送り先へ確認用の1通を投げるだけで、何も変更しない（監査ログにも残さない）。詳細は下の「[気づく仕組み](#気づく仕組み運用者向け通知)」。
 - **監査ログ**: すべての管理操作は管理用 D1 の `admin_audit_logs` と構造化ログ（`msg: "admin action"`）へ記録する（招待コード平文や `sub_hash` は記録しない）。
 

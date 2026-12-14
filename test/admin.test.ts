@@ -359,12 +359,14 @@ describe("admin access control and general user isolation", () => {
     expect((await adminCall("POST", "/admin/alert/test", {}, ADMIN_TOKEN, env)).status).toBe(404);
     const importPath = `/admin/accounts/${user.account.id}/import`;
     expect((await adminCall("POST", importPath, { source: "selfhost" }, ADMIN_TOKEN, env)).status).toBe(404);
+    expect((await adminCall("POST", "/admin/legacy/selfhost/purge", { reason: "cleanup" }, ADMIN_TOKEN, env)).status).toBe(404);
 
     const noToken = { ...saasEnv, ADMIN_API_TOKEN: undefined } as unknown as Env;
     const shortToken = { ...saasEnv, ADMIN_API_TOKEN: "short" } as Env;
     expect((await adminCall("GET", `/admin/accounts/${user.account.id}`, undefined, ADMIN_TOKEN, noToken)).status).toBe(503);
     expect((await adminCall("POST", "/admin/invites", {}, ADMIN_TOKEN, shortToken)).status).toBe(503);
     expect((await adminCall("POST", importPath, { source: "selfhost" }, ADMIN_TOKEN, noToken)).status).toBe(503);
+    expect((await adminCall("POST", "/admin/legacy/selfhost/purge", { reason: "cleanup" }, ADMIN_TOKEN, noToken)).status).toBe(503);
   });
 
   it("rejects missing/wrong tokens, normal user session cookies, and MCP OAuth tokens", async () => {
@@ -378,6 +380,7 @@ describe("admin access control and general user isolation", () => {
       ["POST", "/admin/alert/test", {}],
       ["GET", "/admin/audit-logs", undefined],
       ["POST", `/admin/accounts/${user.account.id}/import`, { source: "selfhost" }],
+      ["POST", "/admin/legacy/selfhost/purge", { reason: "cleanup" }],
     ] as const) {
       expect((await adminCall(method, path, body, null)).status, `${path} no auth`).toBe(401);
       expect((await adminCall(method, path, body, "b".repeat(48))).status, `${path} wrong token`).toBe(401);
@@ -1034,5 +1037,133 @@ describe("alert channel check", () => {
     const body = (await res.json()) as Record<string, unknown>;
     expect(body).toEqual({ error: "alert_failed" });
     expect(JSON.stringify(body)).not.toContain("alert.invalid");
+  });
+});
+
+// Placed last because the final test calls purgeAll() on the shared "selfhost" UserDb.
+describe("legacy selfhost purge (POST /admin/legacy/selfhost/purge)", () => {
+  const SELFHOST = "selfhost";
+  const PATH = "/admin/legacy/selfhost/purge";
+
+  it("requires a non-empty reason string and refuses an empty selfhost object with 409", async () => {
+    await clearUserDb(SELFHOST);
+
+    for (const body of [{}, { reason: "" }, { reason: "   " }, { reason: null }, { reason: 123 }]) {
+      const res = await adminCall("POST", PATH, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_reason" });
+    }
+
+    const empty = await adminCall("POST", PATH, { reason: "retire selfhost" });
+    expect(empty.status).toBe(409);
+    expect(await empty.json()).toEqual({ error: "source_empty" });
+    // Object was not purged: tables still exist and /mcp still responds (not 401).
+    expect((await userTables(SELFHOST)).length).toBeGreaterThan(0);
+  });
+
+  it("keeps selfhost data untouched when R2 backup write or head verification fails", async () => {
+    await clearUserDb(SELFHOST);
+    await seedTool(SELFHOST, "set_note", { key: "habit.keep", category: "habit", content: "残るべきメモ" });
+    const beforeRows = await userRowCount(SELFHOST);
+    expect(beforeRows).toBeGreaterThan(0);
+
+    // 1) R2 put() fails.
+    const failingPutEnv = {
+      ...saasEnv,
+      BACKUPS: {
+        put: async () => {
+          throw new Error("r2 put failed");
+        },
+        head: async () => null,
+      },
+    } as unknown as Env;
+    const putFail = await adminCall("POST", PATH, { reason: "put failure test" }, ADMIN_TOKEN, failingPutEnv);
+    expect(putFail.status).toBe(502);
+    expect(await putFail.json()).toMatchObject({ error: "backup_failed" });
+    expect(await userRowCount(SELFHOST)).toBe(beforeRows);
+
+    // 2) R2 put() succeeds but head() reports missing / wrong size.
+    const badHeadEnv = {
+      ...saasEnv,
+      BACKUPS: {
+        put: async (key: string, value: ArrayBuffer | ArrayBufferView | string) => env.BACKUPS.put(key, value),
+        head: async () => ({ size: 1 }),
+      },
+    } as unknown as Env;
+    const headFail = await adminCall("POST", PATH, { reason: "head mismatch test" }, ADMIN_TOKEN, badHeadEnv);
+    expect(headFail.status).toBe(502);
+    expect(await headFail.json()).toMatchObject({ error: "backup_failed" });
+    expect(await userRowCount(SELFHOST)).toBe(beforeRows);
+  });
+
+  it("backs up UserDb(\"selfhost\") to R2, verifies it, purges the object, and logs the action", async () => {
+    await clearUserDb(SELFHOST);
+    const date = jstToday();
+    await seedTool(SELFHOST, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [{ type: "food", foodId: 1_012_004, quantity: 1, unit: "個" }],
+    });
+    await seedTool(SELFHOST, "set_note", { key: "habit.retire", category: "habit", content: "退避してから消す" });
+
+    const res = await adminCall("POST", PATH, { reason: "GOMA-255 retire selfhost" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    const body = (await res.json()) as {
+      ok: boolean;
+      key: string;
+      bytes: number;
+      rows: Record<string, number>;
+    };
+    expect(body.ok).toBe(true);
+    expect(body.key).toMatch(/^do\/selfhost\/\d{4}-\d{2}-\d{2}\.json$/);
+    expect(body.bytes).toBeGreaterThan(0);
+    expect(body.rows.meal_logs).toBe(1);
+    expect(body.rows.user_notes).toBe(1);
+
+    // Backup exists in R2 with the backed-up rows.
+    const stored = await env.BACKUPS.get(body.key);
+    expect(stored).not.toBeNull();
+    expect(stored!.size).toBe(body.bytes);
+    const snapshot = (await stored!.json()) as {
+      format: string;
+      tables: { meal_logs: unknown[]; user_notes: Array<{ key: string; content: string }> };
+    };
+    expect(snapshot.format).toBe("gomameshi-user-data");
+    expect(snapshot.tables.meal_logs).toHaveLength(1);
+    expect(snapshot.tables.user_notes).toEqual([
+      expect.objectContaining({ key: "habit.retire", content: "退避してから消す" }),
+    ]);
+
+    // After purge: exportAll() is empty and handleMcp() returns 401.
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(SELFHOST));
+    const afterExport = await stub.exportAll();
+    const afterTotal = Object.values(afterExport.tables).reduce((n, rows) => n + rows.length, 0);
+    expect(afterTotal).toBe(0);
+    const mcpAfter = await stub.handleMcp(
+      new Request("https://test.example/mcp", { method: "POST" }),
+      { token: "t", clientId: "c", scopes: ["read"], extra: { props: { userId: SELFHOST } } },
+    );
+    expect(mcpAfter.status).toBe(401);
+
+    // Repeating the purge reports 409 source_empty.
+    const again = await adminCall("POST", PATH, { reason: "second call" });
+    expect(again.status).toBe(409);
+    expect(await again.json()).toEqual({ error: "source_empty" });
+
+    // Audit log records counts, key, bytes, and reason (never user row content).
+    const logs = (await (await adminCall("GET", "/admin/audit-logs?limit=10")).json()) as {
+      logs: Array<{ action: string; targetId: string | null; detail: Record<string, unknown> | null }>;
+    };
+    const entry = logs.logs.find((l) => l.action === "legacy.selfhost.purge" && l.targetId === SELFHOST);
+    expect(entry).toBeDefined();
+    expect(entry!.detail).toEqual({
+      rows: body.rows,
+      key: body.key,
+      bytes: body.bytes,
+      reason: "GOMA-255 retire selfhost",
+    });
+    expect(JSON.stringify(entry!.detail)).not.toContain("退避してから消す");
   });
 });
