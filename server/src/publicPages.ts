@@ -63,6 +63,27 @@ function contactHtml(email: string | null): string {
   return email ? `<a href="mailto:${escapeHtml(email)}">${escapeHtml(email)}</a>` : "準備中";
 }
 
+/**
+ * The label for the MCP endpoint field, shared by the landing page and the
+ * account page so both call it the same thing.
+ */
+export const MCP_URL_LABEL = "MCP サーバー URL";
+
+/**
+ * The steps for connecting an AI client, shared by the landing page and the
+ * account page. Keeping one copy is what stops the two from drifting apart.
+ */
+export function connectSteps(mcpUrl: string): string {
+  const url = escapeHtml(mcpUrl);
+  return `<ol class="step-list">
+  <li class="step-item"><span class="step-idx">1</span><span>お使いの AI サービスの設定で、カスタムコネクタ（MCP サーバー）として下の URL を追加します。</span></li>
+  <li class="step-item"><span class="step-idx">2</span><span>画面の案内に沿ってサインインし、ごまめしへのアクセスを許可します。</span></li>
+</ol>
+<p class="step-note">追加する場所の呼び名や画面の作りは、AI サービス側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
+<p class="step-note"><strong>カスタムコネクタを追加できるかどうかは、お使いの AI サービスのプランによります。</strong>Claude は無料プランでも 1 件まで追加できます。ChatGPT（Web 版）は、公式の案内では Business・Enterprise／Edu での提供とされており、個人向けプランでは追加できないことがあります。ごまめしのお申し込み前に、お使いの AI サービス側の最新の条件をご確認ください。</p>
+<p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${url}</code></p>`;
+}
+
 /** The landing page in saas mode (GET /). */
 export function saasLanding(env: AppEnv): Response {
   const cfg = publicSiteConfig(env);
@@ -211,7 +232,7 @@ export function saasLanding(env: AppEnv): Response {
         <polyline points="9 12 11 14 15 10"/>
       </svg>
       <h3 class="feature-title">最小限の情報だけを持つ設計</h3>
-      <p class="feature-body">Google サインインでは識別情報のみを受け取り、メールアドレスや氏名は保存しません。記録に必要な情報だけで動きます。</p>
+      <p class="feature-body">Google サインインでは識別情報のみを受け取り、メールアドレスや氏名は保存しません。記録に必要な情報だけで動きます。そのぶん、<strong>Google アカウントにサインインできなくなると記録に到達できなくなります</strong>。連絡先を預かっていないため、本人確認による復旧も、別のアカウントへの引き継ぎもできません。</p>
     </article>
   </div>
 </section>
@@ -232,12 +253,7 @@ export function saasLanding(env: AppEnv): Response {
     <p class="section-intro">Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。接続先の URL は全利用者で共通で、サインイン後のアカウント画面でも確認できます。</p>
   </div>
   <div class="setup-box">
-    <ol class="step-list">
-      <li class="step-item"><span class="step-idx">1</span><span>お使いのクライアントの設定で、カスタムコネクタ（MCP サーバー）として下の URL を追加する</span></li>
-      <li class="step-item"><span class="step-idx">2</span><span>画面の案内に沿ってサインインし、ごまめしへのアクセスを許可する</span></li>
-    </ol>
-    <p class="step-note">追加する場所の呼び名や画面の作りは、クライアント側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
-    <p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${mcpUrl}</code></p>
+    ${connectSteps(env.MCP_RESOURCE_URL)}
     <div class="connector-sheet">
       <div class="connector-head">
         <span class="connector-tile" aria-hidden="true">
@@ -253,7 +269,7 @@ export function saasLanding(env: AppEnv): Response {
             <path d="M10 13a5 5 0 0 0 7.5 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/>
             <path d="M14 11a5 5 0 0 0-7.5 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/>
           </svg>
-          <span>MCP サーバー URL</span>
+          <span>${MCP_URL_LABEL}</span>
         </div>
         <div class="connector-field-val">${mcpUrl}</div>
       </div>
@@ -352,6 +368,7 @@ export function termsPage(cfg: PublicSiteConfig): Response {
 <li>本サービスの利用には Google アカウントによるサインインが必要です。初回サインイン時にアカウントが作成されます。</li>
 <li>初回登録時には、クレジットカードの登録なしで 14 日間の無料トライアルが付与されます。</li>
 <li>過去に無料トライアルを利用したことがある Google アカウントで再登録した場合、無料トライアルは再付与されません（未契約状態で開始し、過去の記録データは引き継がれません）。</li>
+<li>運営者は利用者のメールアドレスおよび氏名を保存しません。そのため、<strong>利用者がサインインに用いる Google アカウントを失った場合（削除、停止、サインイン手段の喪失等）、運営者は本人確認を行うことができず、当該アカウントおよび保存データへのアクセスの復旧、ならびに他の Google アカウントへの引き継ぎに応じることはできません。</strong>利用者は、Google アカウントの管理および保存データの JSON 書き出しを自己の責任で行うものとします。</li>
 </ol>
 
 <h2>第3条（サービス内容および免責）</h2>
@@ -363,14 +380,19 @@ export function termsPage(cfg: PublicSiteConfig): Response {
 <li>本サービスは利用者が利用する外部の AI クライアント（Claude、ChatGPT 等）を経由して利用されます。外部 AI クライアントの仕様変更、障害、利用制限、提供終了等により本サービスが利用できなくなった場合であっても、運営者は責任を負いません。</li>
 </ol>
 
-<h2>第4条（料金・支払い・解約・招待による無料利用）</h2>
+<h2>第4条（料金・支払い・解約・招待等による無料・割引利用）</h2>
 <ol>
-<li>有料プランの料金は ${escapeHtml(price)} とし、契約期間の定めなく 1 か月ごとに自動更新されます。最低利用期間はありません。</li>
+<li>有料プランの料金は ${escapeHtml(price)} とし、契約期間の定めなく 1 か月ごとに自動更新されます。最低利用期間はありません。ただし、本条第6項に基づく無料提供または割引を適用する場合は、この限りではありません。</li>
 <li>決済は Stripe を通じて行われます。お支払い方法の登録、更新、領収書の確認および解約手続きは、アカウント画面（「お支払い・契約の管理」）から行うことができます。</li>
 <li>無料トライアル期間中に有料プランへ申し込む場合、トライアルの残り期間が 48 時間以上あるときは残りの無料期間を引き継ぎ、トライアル終了時に初回課金が行われます。残り期間が 48 時間未満のときは、お申し込み時に直ちに初回課金が行われ、残りの無料期間は終了します。</li>
 <li>決済完了後のキャンセル、返品および支払い済み期間中の解約に伴う日割り・返金は、法令により必要な場合および第8条第4項に定める場合を除き行いません。解約手続き後も、支払い済み期間の終了日時まで本サービスをご利用いただけます。</li>
 <li>更新時の決済に失敗した場合、Stripe による再試行期間中は引き続き本サービスを利用できますが、最終的に決済が完了せずサブスクリプションが終了した時点をもって利用停止となります。また、運営者が Stripe 上でお支払いの徴収を一時停止した場合も、同様に利用停止となります（利用者ご自身の操作により契約を一時停止（休会）する機能はありません）。</li>
-<li>運営者は、招待コードの発行または個別の措置により、期限付きまたは無期限で本サービスを無料で提供することがあります。<strong>招待による無料提供の付与、条件の変更および終了は、運営者の判断によりいつでも行うことができます。</strong>無料提供が終了した場合、継続して利用するには有料プランの契約が必要です（有料契約中に招待を適用した場合、既存の有料プランは現在の請求期間終了時に自動解約されます）。</li>
+<li>運営者は、招待コードの発行または個別の措置により、期限付きまたは無期限で、本サービスを無料で、または運営者が定める割引価格で提供することがあります。付与および条件は運営者が定めるものとし、運営者はこれを終了することがあります。
+<ul>
+<li><strong>無料提供</strong>: 有料契約中に適用した場合、既存の有料プランは現在の請求期間終了時に自動解約されます。無料提供が終了した場合、継続して利用するには有料プランの契約が必要であり、有料契約がないときは第5条のとおり記録データが削除されます。</li>
+<li><strong>割引</strong>: 有料プランの契約は継続し、割引後の金額で毎月自動更新されます。割引が終了した場合、以後は第1項の料金で自動更新されます。</li>
+</ul>
+</li>
 </ol>
 
 <h2>第5条（データの保持・自動削除・退会）</h2>

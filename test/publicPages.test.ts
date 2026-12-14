@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { signInWithGoogle } from "../server/src/accounts";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
+import { MCP_URL_LABEL, connectSteps } from "../server/src/publicPages";
 import worker from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -115,6 +116,18 @@ describe("public pages in saas mode", () => {
     expect(noPriceHtml).not.toContain("月額290円");
   });
 
+  it("says on the landing page that a plan may be needed and that losing the Google account is final", async () => {
+    const html = await (await call("/")).text();
+    expect(html).toContain(connectSteps(env.MCP_RESOURCE_URL));
+    expect(html).toContain(MCP_URL_LABEL);
+    expect(html).toContain("お使いの AI サービスのプランによります");
+    expect(html).toContain("Google アカウントにサインインできなくなると記録に到達できなくなります");
+
+    // And the same warning stands as a term of service.
+    const terms = await (await call("/terms")).text();
+    expect(terms).toContain("Google アカウントを失った場合");
+  });
+
   it("serves the self-hosted astronaut SVG favicon and hero JPEG", async () => {
     const favicon = await call("/favicon.svg", {}, env);
     expect(favicon.status).toBe(200);
@@ -133,7 +146,7 @@ describe("public pages in saas mode", () => {
     expect(bytes[1]).toBe(0xd8);
   });
 
-  it("serves /terms with disclaimer, retention policy, comps, suspension and liability cap", async () => {
+  it("serves /terms with disclaimer, retention policy, comps, discounts, suspension and liability cap", async () => {
     const res = await call("/terms");
     expect(res.status).toBe(200);
     expectSecurityHeaders(res);
@@ -145,7 +158,11 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("90 日後");
     expect(html).toContain("事前通知を行いません");
     expect(html).toContain("要配慮個人情報");
-    expect(html).toContain("招待による無料提供");
+    // An invitation can make the account free or cheaper; only the free one
+    // ends the subscription the account already pays for.
+    expect(html).toContain("割引価格で提供することがあります");
+    expect(html).toContain("既存の有料プランは現在の請求期間終了時に自動解約されます");
+    expect(html).toContain("割引後の金額で毎月自動更新されます");
     expect(html).toContain("再登録を拒否");
     expect(html).toContain("ハッシュ値");
     expect(html).toContain("日本時間で 6 日前から当日までの 7 日間");

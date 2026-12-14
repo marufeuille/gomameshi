@@ -6,6 +6,7 @@ import { createExecutionContext, createScheduledController, runInDurableObject, 
 import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { signInWithGoogle, subjectHash, type Account } from "../server/src/accounts";
+import { MCP_URL_LABEL, connectSteps } from "../server/src/publicPages";
 import { adminRevokeInvite } from "../server/src/admin";
 import { compAccount, readAccount } from "../server/src/billing";
 import { connectedApps, GRANTS_SHOWN } from "../server/src/accountRoutes";
@@ -234,6 +235,13 @@ describe("account page", () => {
     expect(html).toContain(user.account.id);
     expect(html).toContain("&lt;b&gt;My AI&lt;/b&gt;");
     expect(html).not.toContain("<b>My AI</b>");
+  });
+
+  it("gives the same connecting steps as the landing page", async () => {
+    const user = await newUser();
+    const html = await (await get(user, "/account")).text();
+    expect(html).toContain(connectSteps(env.MCP_RESOURCE_URL));
+    expect(html).toContain(MCP_URL_LABEL);
   });
 
   it("disconnects one app, and only one's own", async () => {
