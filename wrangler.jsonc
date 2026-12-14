@@ -59,13 +59,14 @@
   ],
   "ratelimits": [
     {
-      // OAuth グラント（ユーザー×クライアント）ごと、/mcp の全リクエスト
+      // アカウントごと、/mcp の全リクエスト。
+      // クライアント id は入れない（登録し直せばいくらでも増やせるため）。
       "name": "MCP_LIMITER",
       "namespace_id": "4801",
       "simple": { "limit": 120, "period": 60 }
     },
     {
-      // OAuth グラントごと、書き込みツールだけ
+      // アカウントごと、書き込みツールだけ
       "name": "MCP_WRITE_LIMITER",
       "namespace_id": "4802",
       "simple": { "limit": 30, "period": 60 }
@@ -84,6 +85,36 @@
       "name": "REGISTER_LIMITER",
       "namespace_id": "4804",
       "simple": { "limit": 20, "period": 60 }
+    },
+    {
+      // 呼び出し元の IP ごと、/authorize（同意画面）。ブラウザから来るので
+      // 通常は 2 リクエスト（表示と承認）。
+      "name": "AUTHORIZE_LIMITER",
+      "namespace_id": "4805",
+      "simple": { "limit": 20, "period": 60 }
+    },
+    {
+      // 呼び出し元の IP ごと、/token（コード交換とリフレッシュ）。
+      // /register と同じく AI クライアントのサーバーが叩き、しかも
+      // 回数はこちらのほうが多いので、いちばんゆるくする。
+      "name": "TOKEN_LIMITER",
+      "namespace_id": "4806",
+      "simple": { "limit": 100, "period": 60 }
+    },
+    {
+      // 呼び出し元の IP ごと、/account と /account/*。
+      // ページ表示とフォーム送信だけなので 1 分に 30 で足りる。
+      "name": "ACCOUNT_LIMITER",
+      "namespace_id": "4807",
+      "simple": { "limit": 30, "period": 60 }
+    },
+    {
+      // 呼び出し元の IP ごと、/billing/*（Stripe を呼ぶ）。
+      // Stripe 側のレート制限は Stripe アカウント単位なので、ここが溢れると
+      // 他の利用者の課金処理と日次 purge まで巻き添えになる。きつめにする。
+      "name": "BILLING_LIMITER",
+      "namespace_id": "4808",
+      "simple": { "limit": 10, "period": 60 }
     }
   ],
   "vars": {
@@ -130,7 +161,11 @@
         { "name": "MCP_LIMITER", "namespace_id": "5801", "simple": { "limit": 120, "period": 60 } },
         { "name": "MCP_WRITE_LIMITER", "namespace_id": "5802", "simple": { "limit": 30, "period": 60 } },
         { "name": "AUTH_LIMITER", "namespace_id": "5803", "simple": { "limit": 20, "period": 60 } },
-        { "name": "REGISTER_LIMITER", "namespace_id": "5804", "simple": { "limit": 20, "period": 60 } }
+        { "name": "REGISTER_LIMITER", "namespace_id": "5804", "simple": { "limit": 20, "period": 60 } },
+        { "name": "AUTHORIZE_LIMITER", "namespace_id": "5805", "simple": { "limit": 20, "period": 60 } },
+        { "name": "TOKEN_LIMITER", "namespace_id": "5806", "simple": { "limit": 100, "period": 60 } },
+        { "name": "ACCOUNT_LIMITER", "namespace_id": "5807", "simple": { "limit": 30, "period": 60 } },
+        { "name": "BILLING_LIMITER", "namespace_id": "5808", "simple": { "limit": 10, "period": 60 } }
       ],
       "vars": {
         "APP_MODE": "saas",
