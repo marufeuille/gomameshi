@@ -500,14 +500,23 @@ MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI の
 
 ## D1 からの移行（以前からセルフホストしている場合）
 
-以前はデータを D1 に置いていた。`wrangler.jsonc` で旧 D1 を `LEGACY_DB` として結んだままデプロイすると、最初の `/mcp` リクエストで UserDb（`selfhost`）が一度だけ旧 D1 を読み込む。
+以前はデータを D1 に置いていた。旧 D1 を `LEGACY_DB` として結んでデプロイすると、最初の `/mcp` リクエストで UserDb（`selfhost`）が一度だけ旧 D1 を読み込む。`wrangler.jsonc` にこのバインディングは無いので、移行するときだけ `d1_databases` へ次のブロックを足す（`database_id` は自分の旧 D1 のもの）。
+
+```jsonc
+{
+  "binding": "LEGACY_DB",
+  "database_name": "gomameshi",
+  "database_id": "<旧 D1 の id>",
+  "migrations_dir": "drizzle"
+}
+```
 
 - 成分表の食品は共有マスタへの参照に置き換え（食事ログ・レシピの材料・配合食品の部品・摂取グループの食品 id を張り替える）、使用回数は `catalog_food_usage` に移す。自分で登録した食品は id のまま移す。
 - 監査ログの `user_id` は、以前の持ち主のメールアドレスから `selfhost` に置き換える（移行済みのデータも、次に UserDb が起動したとき一度だけ置き換わる）。R2 の古いバックアップと旧 D1 には元のまま残る（バックアップは90日で消える）。
 - 旧 Web UI のテーブル（`recipe_imports`・`food_research_jobs`・`assist_proposals`・`food_research`・`ai_metrics`）は移さない。
 - 取り込みは1トランザクションで、行数・日ごとの合計（kcal・PFC・食塩）・食品ごとの使用回数が移行前と一致しなければ全体を取り消し、`/mcp` はエラーを返し続ける（旧 D1 は読むだけで書き換えない）。
 - 事前に確かめるには、R2 のバックアップ（`d1/YYYY-MM-DD.json`）を落として `bun scripts/migrate-d1-to-do.ts <file>` を実行する（何も書き込まない）。
-- 移行を確かめたら `LEGACY_DB` のブロックを `wrangler.jsonc` から外してよい。
+- 移行を確かめたら `LEGACY_DB` のブロックを外してデプロイし直す。読み込みは一度きりなので、結んだままでも動くが要らない。
 
 ## selfhost から saas へ切り替えるとき（オーナー本人の記録の移動）
 

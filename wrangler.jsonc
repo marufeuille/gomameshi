@@ -38,15 +38,6 @@
       "database_name": "gomameshi-control",
       "database_id": "1d473da0-e510-4a4b-80a8-f0df370d82d1",
       "migrations_dir": "drizzle-control"
-    },
-    {
-      // 単一ユーザー時代のデータベース。初回起動時に UserDb("selfhost") へ
-      // 一度だけ読み込む（書き換えはしない）。移行を確かめたら外してよい。
-      // 新しくセルフホストする場合は不要（このブロックごと削除する）。
-      "binding": "LEGACY_DB",
-      "database_name": "gomameshi",
-      "database_id": "8c4ed204-6a2b-4b8b-adf8-c169ee481d5f",
-      "migrations_dir": "drizzle"
     }
   ],
   "r2_buckets": [
@@ -59,8 +50,6 @@
   },
   "kv_namespaces": [
     // OAuth の クライアント・グラント・トークン（workers-oauth-provider）
-    // 旧 id 2757fa2620154114aacf53ce5efa581f は selfhost 時代のもの。
-    // 切替が済んで問題がなければ削除してよい。
     { "binding": "OAUTH_KV", "id": "383a34af6b6a41b5bfce3b07d0e8bdad" }
   ],
   "ratelimits": [
