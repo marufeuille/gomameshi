@@ -19,7 +19,7 @@ import { formSession } from "./billingRoutes";
 import { appMode, billingConfig, publicSiteConfig } from "./config";
 import { escapeHtml, jstDate, jstDateTime, redirect } from "./html";
 import { redeemInviteCode } from "./invite";
-import { saasPage } from "./publicPages";
+import { MCP_URL_LABEL, connectSteps, saasPage } from "./publicPages";
 import { purgeAccount } from "./purge";
 import { accountDetails, billingForms, requireSaas, signInPath, statusLine, type HonoEnv } from "./saasAuth";
 import { clearSessionCookie, csrfToken, readSession } from "./session";
@@ -125,15 +125,10 @@ function connectGuide(mcpUrl: string): string {
   return `<section class="section-block">
 <h2>AI とつなぐ</h2>
 <div class="setup-box setup-box--compact">
-  <ol class="step-list">
-    <li class="step-item"><span class="step-idx">1</span><span>お使いのクライアントの設定で、カスタムコネクタ（MCP サーバー）として下の URL を追加します。</span></li>
-    <li class="step-item"><span class="step-idx">2</span><span>画面の案内に沿ってサインインし、ごまめしへのアクセスを許可します。</span></li>
-  </ol>
-  <p class="step-note">追加する場所の呼び名や画面の作りは、クライアント側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
-  <p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${url}</code></p>
+  ${connectSteps(mcpUrl)}
   <div class="connector-sheet">
     <div class="connector-field">
-      <div class="connector-field-label"><span>MCP サーバーの URL</span></div>
+      <div class="connector-field-label"><span>${MCP_URL_LABEL}</span></div>
       <div class="connector-field-val">${url}</div>
     </div>
   </div>
