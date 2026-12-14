@@ -145,7 +145,11 @@ CLOUDFLARE_API_TOKEN=... node scripts/ensure-bot-exceptions.mjs --dry-run  # 書
 - `/authorize`・`/auth/*`・`/account`・`/billing/*` は**入れない**。ブラウザで開くページで、サインイン前の Turnstile とブラウザ判定が実際に効いている
 - 外すのはブラウザ向けの判定（Browser Integrity Check・UA ブロック・セキュリティレベルの challenge・ホットリンク保護）と Super Bot Fight Mode だけ。マネージド WAF はこれらのパスでも有効なまま
 - 書き込むルールは logging 有効なので、一致は Security Events に残る
-- 冪等。トークンには Zone → WAF（Edit）と Zone → Zone（Read）が要る。デプロイの CI には載せていない（CI のトークンに WAF 権限が無いと毎回のデプロイが止まるため）
+- 冪等。ルール名に対象ホストが入る（本番と dev は同じゾーンなので、名前を分けないと dev を当てたときに本番のルールを書き換えてしまう）
+  - 本番: `gomameshi machine endpoints on gomameshi.app (skip browser checks)`
+  - dev: `gomameshi machine endpoints on dev.gomameshi.app (skip browser checks)`
+- ダッシュボードで手作業で作るときも、この名前にしておけばスクリプトが同じルールとして扱う（二重に作らない）
+- トークンには Zone → WAF（Edit）と Zone → Zone（Read）が要る。デプロイの CI には載せていない（CI のトークンに WAF 権限が無いと毎回のデプロイが止まるため）
 
 ## saas モードで動かす
 
