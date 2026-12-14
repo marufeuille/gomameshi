@@ -26,6 +26,7 @@ import { Hono, type Context } from "hono";
 import { accessAllowlist, verifyAccessJwt } from "./access";
 import { registerAccountRoutes } from "./accountRoutes";
 import { registerAdminRoutes } from "./adminRoutes";
+import { mcpAccess } from "./billing";
 import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, type AppEnv } from "./config";
 import { BRAND_MARK_SVG, FAVICON_SVG, heroImageBytes } from "./heroImageData";
@@ -211,11 +212,12 @@ async function consentPage(
 <div class="consent-brand">${BRAND_MARK_SVG}<span>ごまめし</span></div>
 <h1>アクセスを許可しますか？</h1>
 <div class="consent-box">
-<p><strong>${escapeHtml(details.clientName)}</strong>${details.clientDomain ? `（${escapeHtml(details.clientDomain)}）` : "（名前はクライアントの自己申告）"}</p>
-<p>戻り先: <strong>${escapeHtml(details.redirectHost)}</strong></p>
-${details.redirectIsLoopback ? '<p class="warn">戻り先はこの端末上のアプリです。心当たりがなければ拒否してください。</p>' : ""}
+<p><strong>${escapeHtml(details.clientName)}</strong>${details.clientDomain ? `（${escapeHtml(details.clientDomain)}）` : ""}</p>
+<p>許可したあとの移動先: <strong>${escapeHtml(details.redirectHost)}</strong></p>
+${details.redirectIsLoopback ? '<p class="warn">移動先はこの端末上のアプリです。心当たりがなければ拒否してください。</p>' : ""}
 <ul>${scopes.map((s) => `<li>${escapeHtml(scopeLabel[s] ?? s)}</li>`).join("")}</ul>
-<p class="muted">サインイン中: ${escapeHtml(approver.label)}</p>
+<p class="muted">アプリの名前はアプリ側が申告したものです。いま使っているアプリに心当たりがあるか、上の移動先とあわせてご確認ください。</p>
+${approver.label ? `<p class="muted">サインイン中: ${escapeHtml(approver.label)}</p>` : ""}
 ${approver.note ?? ""}
 </div>
 <form method="post" action="/authorize">
@@ -244,7 +246,7 @@ async function parseRequest(
     logRefusedRedirect("authorize", authRequest.redirectUri, authRequest.clientId);
     return page(
       "ごまめし",
-      `<div class="warn-box"><p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p><p class="muted">参照コード: ${REDIRECT_REFUSED_CODE}</p></div>`,
+      `<div class="warn-box"><p class="warn">このアプリの移動先は、ごまめしでは許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p><p class="muted">参照コード: ${REDIRECT_REFUSED_CODE}</p></div>`,
       400,
     );
   }
@@ -339,10 +341,18 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
         return redirect(signInPath(`${url.pathname}${url.search}`));
       }
       const { account } = current.session;
+      // 契約がないと許可しても記録の読み書きはできないので、そのことを先に伝える。
+      const blocked = !mcpAccess(account).allowed
+        ? '<p class="warn">現在のご契約状態では、記録の読み書きはできません。許可したあと、<a href="/account">アカウント画面</a>からご契約ください。</p>'
+        : "";
       return await consentPage(c, getOptions, parsed, {
         userId: account.id,
-        label: "Google アカウント",
-        note: `<p>${escapeHtml(statusLine(account))}</p>`,
+        // saas モードでは、サインイン中の Google アカウントの情報（メール
+        // アドレス・氏名）を受け取っていないので、契約状態だけを出す。
+        label: "",
+        note: `<p>このブラウザでサインイン中のごまめしアカウントに対して許可します。</p>
+<p>ご契約状態: ${escapeHtml(statusLine(account))}</p>
+${blocked}`,
         footer: saasFooter(),
         setCookie: current.setCookie,
       });
@@ -385,7 +395,7 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
       const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
       if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, approved.request.clientId)) {
         logRefusedRedirect("approve", approved.request.redirectUri, approved.request.clientId);
-        return badRequest(`このリダイレクト先は許可されていません。（${REDIRECT_REFUSED_CODE}）`);
+        return badRequest(`この移動先は、ごまめしでは許可されていません。（${REDIRECT_REFUSED_CODE}）`);
       }
       const props: AuthProps = { userId: approver.userId };
       const { redirectTo } = await oauth.completeAuthorization({
