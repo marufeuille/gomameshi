@@ -320,7 +320,7 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 | `OPERATOR_ADDRESS` | 任意。所在地の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 | `OPERATOR_PHONE` | 任意。電話番号の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 
-利用規約・プライバシーポリシーの改定を予告するときは `server/src/legalNotice.ts` の `LEGAL_REVISION_NOTICE` を設定する（未設定 `null` のときは何も出ない）。設定中は `/` と `/account` に効力発生日・要点・対象ページへのリンクが表示され、効力発生日から 30 日（`postEffectiveDays` の既定値）を過ぎると自動的に非表示になる。
+利用規約・プライバシーポリシーの改定を予告するときは `server/src/legalNotice.ts` の `LEGAL_REVISION_NOTICE` を設定する（未設定 `null` のときは何も出ない）。設定中は `/` と `/account` に効力発生日・要点・対象ページへのリンクが表示されるほか、SaaS モードの MCP `get_profile` 応答にも `notice` 欄（効力発生日・要点・対象ページの URL）が含まれるようになり、効力発生日から 30 日（`postEffectiveDays` の既定値）を過ぎると自動的に出なくなる。
 
 ### 管理者用 API・CLI（`/admin/*`）
 

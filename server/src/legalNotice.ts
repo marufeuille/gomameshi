@@ -1,8 +1,8 @@
 // Scheduled revision notice for Terms of Service and Privacy Policy.
 //
 // Set `LEGAL_REVISION_NOTICE` when announcing an upcoming (or recently
-// effective) revision. While active, the notice is shown on `/` and
-// `/account` (and will be surfaced through `get_profile` in GOMA-263), then
+// effective) revision. While active, the notice is shown on `/`,
+// `/account`, and in the `get_profile` MCP tool response (saas mode), then
 // automatically stops appearing after `postEffectiveDays` (default 30) days
 // have passed since `effectiveDate` in JST.
 
@@ -115,5 +115,48 @@ export function activeLegalNotice(
     documents,
     summary,
     displayUntil,
+  };
+}
+
+export interface ProfileLegalNoticeDocument {
+  readonly label: string;
+  readonly url: string;
+}
+
+export interface ProfileLegalNotice {
+  readonly effectiveDate: string;
+  readonly phase: "upcoming" | "effective";
+  readonly summary: string;
+  readonly documents: readonly ProfileLegalNoticeDocument[];
+}
+
+/**
+ * Formats the active revision notice for the MCP `get_profile` response, or
+ * returns `null` when no notice is active or `origin` is not an http(s) URL.
+ */
+export function profileLegalNotice(
+  origin: string | null | undefined,
+  notice: LegalRevisionNotice | null = LEGAL_REVISION_NOTICE,
+  now = Date.now(),
+): ProfileLegalNotice | null {
+  if (!origin) return null;
+  let base: string;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    base = parsed.origin;
+  } catch {
+    return null;
+  }
+  const active = activeLegalNotice(notice, now);
+  if (!active) return null;
+  return {
+    effectiveDate: active.effectiveDate,
+    phase: active.phase,
+    summary: active.summary,
+    documents: active.documents.map((d) => ({
+      label: d.label,
+      url: `${base}${d.path}`,
+    })),
   };
 }

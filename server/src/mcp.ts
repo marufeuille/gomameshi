@@ -20,6 +20,11 @@ import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { Actions, httpUrl } from "./actions";
 import { INSTRUCTIONS } from "./instructions";
+import {
+  LEGAL_REVISION_NOTICE,
+  profileLegalNotice,
+  type LegalRevisionNotice,
+} from "./legalNotice";
 import { createCtx, runAction } from "./runtime";
 import * as schema from "./schema";
 
@@ -136,7 +141,19 @@ function round(n: number, digits: number): number {
   return Math.round(n * k) / k;
 }
 
-export function buildServer(grant: Grant, db: UserDatabase): McpServer {
+export interface McpServerOptions {
+  /** Site origin for legal notice URLs (saas mode only; omit/null in selfhost). */
+  siteOrigin?: string | null;
+  /** Override for LEGAL_REVISION_NOTICE (tests). */
+  legalNotice?: LegalRevisionNotice | null;
+  /** Clock override in ms since epoch (tests). */
+  now?: () => number;
+}
+
+export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOptions): McpServer {
+  const legalNotice = opts && "legalNotice" in opts ? opts.legalNotice : LEGAL_REVISION_NOTICE;
+  const clock = opts?.now ?? Date.now;
+  const siteOrigin = opts?.siteOrigin ?? null;
   const ctx = createCtx(db as DrizzleSqliteDODatabase<Record<string, unknown>>);
 
   async function call<K extends ActionName>(
@@ -464,7 +481,7 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
     {
       title: "利用者のプロフィール",
       description:
-        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・量の既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。",
+        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・量の既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。利用規約・プライバシーポリシーの改定のお知らせがあるあいだは notice（効力発生日・要点・対象ページの URL）も返す。notice があるときは、その会話で一度だけ利用者に伝える。",
       inputSchema: z.object({}),
       annotations: readOnly,
     },
@@ -474,7 +491,8 @@ export function buildServer(grant: Grant, db: UserDatabase): McpServer {
           call("getSettings", {}),
           call("listUserNotes", {}),
         ]);
-        return { targets, notes };
+        const notice = profileLegalNotice(siteOrigin, legalNotice, clock());
+        return notice ? { targets, notes, notice } : { targets, notes };
       }),
   );
 
@@ -936,7 +954,17 @@ function grantOf(authInfo: AuthInfo | undefined): Grant {
   };
 }
 
+function siteOriginOf(authInfo: AuthInfo | undefined): string | null {
+  const origin = authInfo?.extra?.siteOrigin;
+  return typeof origin === "string" ? origin : null;
+}
+
 /** The MCP endpoint over one user's database. */
-export function createUserMcpHandler(db: UserDatabase) {
-  return createMcpHandler((ctx) => buildServer(grantOf(ctx.authInfo), db));
+export function createUserMcpHandler(db: UserDatabase, opts?: McpServerOptions) {
+  return createMcpHandler((ctx) =>
+    buildServer(grantOf(ctx.authInfo), db, {
+      ...opts,
+      siteOrigin: opts && "siteOrigin" in opts ? opts.siteOrigin : siteOriginOf(ctx.authInfo),
+    }),
+  );
 }
