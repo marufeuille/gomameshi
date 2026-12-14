@@ -48,7 +48,6 @@ if (!token && !dryRun) {
   process.exit(0);
 }
 
-const RULE_DESCRIPTION = "gomameshi machine endpoints (skip browser checks)";
 /** Products the skip action turns off for these paths. */
 const SKIPPED_PRODUCTS = ["bic", "uaBlock", "securityLevel", "hot"];
 /** Phases the skip action steps over; the managed WAF is not one of them. */
@@ -107,6 +106,11 @@ if (!section) throw new Error(`wrangler.jsonc has no configuration for ${target}
 const resource = section.vars?.MCP_RESOURCE_URL;
 if (!resource) throw new Error(`MCP_RESOURCE_URL not found for ${target} in wrangler.jsonc`);
 const host = new URL(resource).host;
+
+// Production and dev share one zone (gomameshi.app), and the rule is found
+// again by its description, so the host has to be part of it: with one name
+// for both, ensuring dev would rewrite production's rule to the dev host.
+const RULE_DESCRIPTION = `gomameshi machine endpoints on ${host} (skip browser checks)`;
 
 async function api(path, init = {}) {
   const res = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
