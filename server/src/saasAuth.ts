@@ -213,16 +213,19 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
 <li>${escapeHtml(firstCharge)}</li>
 <li>2回目以降のお支払い: 初回お支払い日から1か月ごとに自動課金</li>
 <li>利用開始: 手続き完了後すぐにご利用いただけます</li>
-<li>解約・返金: 次回更新日時までにアカウント画面からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、お申し込み後のキャンセル・日割り・返金はありません</li></ul>
+<li>解約・返金: 次回更新日時までに、アカウント画面の「お支払い・契約の管理」からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、お申し込み後のキャンセル・日割り・返金はありません</li></ul>
 <label class="check-label"><input type="checkbox" name="agree" value="1" required> <span><a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>・<a href="/tokushoho">特定商取引法に基づく表記</a>および上記の内容を確認しました</span></label>
 <button class="btn btn-accent approve">お支払い手続きへ進む</button></form>`);
   }
   if (a.stripeCustomerId && a.stripeSubscriptionId) {
-    const portalLabel =
-      a.billingStatus === "active" || a.billingStatus === "past_due"
-        ? "お支払い・契約の管理"
-        : "お支払い履歴・領収書";
-    parts.push(`<form method="post" action="/billing/portal" class="actions">${token}
+    const live = a.billingStatus === "active" || a.billingStatus === "past_due";
+    const portalLabel = live ? "お支払い・契約の管理" : "お支払い履歴・領収書";
+    // 「解約」と書かれたボタンがないため、ここで解約もできることを明記する
+    // （下部の「退会」に進んでしまうのを防ぐ）。
+    const note = live
+      ? '<p class="muted">クレジットカードの変更、お支払い履歴・領収書の確認、有料プランの解約は、ここから行えます。解約しても記録は残ります（退会とは別の手続きです）。</p>'
+      : "";
+    parts.push(`${note}<form method="post" action="/billing/portal" class="actions">${token}
 <button class="btn btn-soft deny">${portalLabel}</button></form>`);
   }
   return parts.join("\n");

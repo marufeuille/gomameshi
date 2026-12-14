@@ -285,7 +285,7 @@ export function saasLanding(env: AppEnv): Response {
         <span class="price-amount">${escapeHtml(price)}</span>
       </div>
       <p class="price-desc"><strong>無料トライアル</strong>: 初回登録から 14 日間無料（クレジットカード登録不要・自動課金なし）。</p>
-      <p class="price-desc"><strong>有料プラン</strong>: ${escapeHtml(price)}／毎月自動更新。最低利用期間はなく、アカウント画面からいつでも解約できます。</p>
+      <p class="price-desc"><strong>有料プラン</strong>: ${escapeHtml(price)}／毎月自動更新。最低利用期間はなく、アカウント画面の「お支払い・契約の管理」からいつでも解約できます。</p>
     </div>
     <div class="pricing-terms">
       <p><strong>トライアル中の申し込み</strong>: 残り期間が 48 時間以上あれば残りの無料期間を引き継ぎ、トライアル終了時に初回課金が始まります。48 時間未満のときは、お申し込み時に初回課金が始まり、残りの無料期間は終了します。</p>

@@ -17,7 +17,7 @@ import type { Account } from "./accounts";
 import { mcpAccess, settleAccount } from "./billing";
 import { formSession } from "./billingRoutes";
 import { appMode, billingConfig, publicSiteConfig } from "./config";
-import { escapeHtml, jstDate, jstDateTime, redirect } from "./html";
+import { escapeHtml, jstDateTime, redirect } from "./html";
 import { redeemInviteCode } from "./invite";
 import { saasPage } from "./publicPages";
 import { purgeAccount } from "./purge";
@@ -296,6 +296,8 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
     if (!current) return redirect(signInPath("/account"));
     const a = current.session.account;
     const paid = a.stripeSubscriptionId != null && a.currentPeriodEnd != null && a.currentPeriodEnd > Date.now();
+    // 課金履歴があると、退会後は Stripe のカスタマーポータルを開けなくなる。
+    const billed = a.stripeCustomerId != null && a.stripeSubscriptionId != null;
     const csrf = await csrfToken(cfg.sessionSecret, current.session);
     return saasPage(
       "退会 | ごまめし",
@@ -304,10 +306,12 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
   <div class="eyebrow"><span class="eyebrow-sq" aria-hidden="true"></span><span>DELETE ACCOUNT</span></div>
   <h1>退会とデータの削除</h1>
 </div>
+<div class="notice-box"><p>データを残して有料プランの自動更新だけ止めたい場合は、退会ではなく、アカウント画面の「お支払い・契約の管理」から解約してください。</p></div>
 <div class="warn-box"><ul>
 <li>食事の記録・食品・レシピ・目標・メモなど、すべてのデータがすぐに削除されます。元に戻せません。</li>
 <li>接続している AI アプリからは使えなくなります。</li>
-<li>有料プランはすぐに解約されます。${paid ? `支払い済みの期間（${jstDate(a.currentPeriodEnd!)} まで）が残っていても使えなくなり、返金はありません。` : ""}</li>
+<li>有料プランはすぐに解約されます。${paid ? `支払い済みの期間（${jstDateTime(a.currentPeriodEnd!)} まで）が残っていても使えなくなり、返金はありません。` : ""}</li>
+${billed ? "<li>退会後は、アカウント画面から領収書・お支払い履歴を開けなくなります。必要な場合は、先に「お支払い・契約の管理」から保存してください。</li>" : ""}
 <li>同じ Google アカウントで登録し直しても、無料トライアルはご利用いただけません。</li>
 </ul></div>
 <p>記録を残したい場合は、先に <a href="/account/export" download>JSON をダウンロード</a> してください。</p>
