@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { signInWithGoogle } from "../server/src/accounts";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
+import { MCP_URL_LABEL, connectSteps } from "../server/src/publicPages";
 import worker from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -113,6 +114,18 @@ describe("public pages in saas mode", () => {
     const noPriceHtml = await noPrice.text();
     expect(noPriceHtml).toContain("有料プラン");
     expect(noPriceHtml).not.toContain("月額290円");
+  });
+
+  it("says on the landing page that a plan may be needed and that losing the Google account is final", async () => {
+    const html = await (await call("/")).text();
+    expect(html).toContain(connectSteps(env.MCP_RESOURCE_URL));
+    expect(html).toContain(MCP_URL_LABEL);
+    expect(html).toContain("お使いの AI サービスのプランによります");
+    expect(html).toContain("Google アカウントにサインインできなくなると記録に到達できなくなります");
+
+    // And the same warning stands as a term of service.
+    const terms = await (await call("/terms")).text();
+    expect(terms).toContain("Google アカウントを失った場合");
   });
 
   it("serves the self-hosted astronaut SVG favicon and hero JPEG", async () => {
