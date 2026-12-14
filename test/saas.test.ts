@@ -755,3 +755,228 @@ describe("mode switch", () => {
     expect((await call("/mcp", { method: "POST", headers: { authorization: "Bearer x" } }, typo)).status).toBe(401);
   });
 });
+
+describe("counting landing page views and sign-ups per channel", () => {
+  /** Stands in for the Analytics Engine dataset, keeping what was written. */
+  class FakeDataset {
+    readonly points: AnalyticsEngineDataPoint[] = [];
+    writeDataPoint(point?: AnalyticsEngineDataPoint): void {
+      if (point) this.points.push(point);
+    }
+  }
+
+  let dataset: FakeDataset;
+  let tracked: Env;
+  beforeEach(() => {
+    dataset = new FakeDataset();
+    tracked = { ...saasEnv, ANALYTICS: dataset } as unknown as Env;
+  });
+
+  const events = () => dataset.points.map((p) => ({ blobs: p.blobs, indexes: p.indexes, doubles: p.doubles }));
+
+  /**
+   * From the landing page to a signed-in browser the way a visitor goes:
+   * open `landing`, follow its "Google で始める" button, post the challenge
+   * form as the page rendered it, and come back from the fake Google.
+   */
+  async function signUpFrom(
+    landing: string,
+    sub: string,
+    headers: Record<string, string> = {},
+    withEnv: Env = tracked,
+  ): Promise<{ landing: Response; callback: Response }> {
+    const jar = new Jar();
+    const lp = await call(landing, { headers }, withEnv);
+    expect(lp.status).toBe(200);
+    const button = /<a href="(\/auth\/google\?[^"]*)" class="btn btn-primary">/.exec(await lp.text());
+    const gate = await call(button![1]!.replaceAll("&amp;", "&"), { headers }, withEnv);
+    expect(gate.status).toBe(200);
+    const body = new URLSearchParams();
+    for (const m of (await gate.text()).matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)) {
+      body.set(m[1]!, m[2]!);
+    }
+    body.set("cf-turnstile-response", GOOD_TOKEN);
+    const start = jar.take(
+      await call(
+        "/auth/google",
+        {
+          method: "POST",
+          headers: {
+            ...headers,
+            "content-type": "application/x-www-form-urlencoded",
+            origin: ORIGIN,
+            "sec-fetch-site": "same-origin",
+          },
+          body,
+        },
+        withEnv,
+      ),
+    );
+    expect(start.status).toBe(303);
+    const google = new URL(start.headers.get("location")!);
+    const code = `code-${crypto.randomUUID()}`;
+    codes.set(code, {
+      sub,
+      nonce: google.searchParams.get("nonce")!,
+      challenge: google.searchParams.get("code_challenge")!,
+    });
+    const callback = jar.take(
+      await call(
+        `/auth/google/callback?${new URLSearchParams({ code, state: google.searchParams.get("state")! })}`,
+        { headers: { ...headers, cookie: jar.header() } },
+        withEnv,
+      ),
+    );
+    return { landing: lp, callback };
+  }
+
+  it("counts the view and the sign-up under the ref the link carried", async () => {
+    const { callback } = await signUpFrom("/?ref=zenn", "google-sub-ref-zenn", { referer: "https://zenn.dev/articles/x" });
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("location")).toBe("/account");
+    expect(events()).toEqual([
+      { blobs: ["lp_view", "zenn", "zenn.dev"], indexes: ["zenn"], doubles: [1] },
+      { blobs: ["signup", "zenn", "trialing"], indexes: ["zenn"], doubles: [1] },
+    ]);
+  });
+
+  it("falls back to the referring host, this site, or direct when there is no ref", async () => {
+    await call("/", { headers: { referer: "https://Note.com/someone/n/abc?x=1" } }, tracked);
+    await call("/", { headers: { referer: `${ORIGIN}/terms` } }, tracked);
+    await call("/", {}, tracked);
+    await call("/", { headers: { referer: "not a url" } }, tracked);
+    await call("/", { headers: { referer: "https://[2001:db8::1]/" } }, tracked);
+    expect(events().map((e) => e.blobs)).toEqual([
+      ["lp_view", "note.com", "note.com"],
+      ["lp_view", "internal", new URL(ORIGIN).hostname],
+      ["lp_view", "direct", ""],
+      ["lp_view", "direct", ""],
+      ["lp_view", "other", "[2001:db8::1]"],
+    ]);
+    // A host carries on to the sign-up just as a ref does.
+    dataset.points.length = 0;
+    await signUpFrom("/", "google-sub-ref-host", { referer: "https://x.com/" });
+    expect(events().map((e) => e.blobs)).toEqual([
+      ["lp_view", "x.com", "x.com"],
+      ["signup", "x.com", "trialing"],
+    ]);
+  });
+
+  it("never records a ref that is not in the agreed form", async () => {
+    const bad = ["Zenn", "zenn!", "zenn.dev", "<script>", "a".repeat(41), ""];
+    for (const ref of bad) {
+      const res = await call(`/?${new URLSearchParams({ ref })}`, {}, tracked);
+      expect(res.status).toBe(200);
+      // The button carries "invalid" on to sign-in, not what was sent.
+      expect(await res.text()).toContain("/auth/google?return_to=%2Faccount&amp;ref=invalid");
+    }
+    expect(events().map((e) => e.blobs![1])).toEqual(bad.map(() => "invalid"));
+    // The longest ref that is allowed still goes through.
+    await call(`/?ref=${"a".repeat(40)}`, {}, tracked);
+    expect(dataset.points.at(-1)!.blobs![1]).toBe("a".repeat(40));
+
+    // Sent straight to sign-in, a malformed ref is dropped rather than carried.
+    const gate = await call(`/auth/google?${new URLSearchParams({ return_to: "/account", ref: '"><b>x' })}`, {}, tracked);
+    const html = await gate.text();
+    expect(html).not.toContain('name="ref"');
+    expect(html).not.toContain("<b>x");
+  });
+
+  it("counts a sign-up that did not start from the landing page as unknown", async () => {
+    const jar = new Jar();
+    const lp = await call(`/auth/google?return_to=%2Faccount`, {}, tracked);
+    expect(lp.status).toBe(200);
+    const start = jar.take(
+      await call(
+        "/auth/google",
+        {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, "sec-fetch-site": "same-origin" },
+          body: new URLSearchParams({ return_to: "/account", "cf-turnstile-response": GOOD_TOKEN }),
+        },
+        tracked,
+      ),
+    );
+    const google = new URL(start.headers.get("location")!);
+    const code = `code-${crypto.randomUUID()}`;
+    codes.set(code, {
+      sub: "google-sub-ref-unknown",
+      nonce: google.searchParams.get("nonce")!,
+      challenge: google.searchParams.get("code_challenge")!,
+    });
+    const res = await call(
+      `/auth/google/callback?${new URLSearchParams({ code, state: google.searchParams.get("state")! })}`,
+      { headers: { cookie: jar.header() } },
+      tracked,
+    );
+    expect(res.status).toBe(302);
+    expect(events().map((e) => e.blobs)).toEqual([["signup", "unknown", "trialing"]]);
+  });
+
+  it("records no sign-up when an existing account signs back in", async () => {
+    await signUpFrom("/?ref=note", "google-sub-ref-existing");
+    dataset.points.length = 0;
+    const { callback } = await signUpFrom("/?ref=note", "google-sub-ref-existing");
+    expect(callback.status).toBe(302);
+    expect(events().map((e) => e.blobs)).toEqual([["lp_view", "note", ""]]);
+  });
+
+  it("tells a returning Google account without a trial apart by its status", async () => {
+    await signUpFrom("/?ref=x", "google-sub-ref-again");
+    const old = (await userBySub("google-sub-ref-again"))!;
+    await env.DB.prepare("UPDATE users SET billing_status = 'deleted', sub_hash = NULL WHERE id = ?").bind(old.id).run();
+    dataset.points.length = 0;
+    await signUpFrom("/?ref=x", "google-sub-ref-again");
+    expect(events().map((e) => e.blobs)).toEqual([
+      ["lp_view", "x", ""],
+      ["signup", "x", "expired"],
+    ]);
+  });
+
+  it("writes nothing that leads back to a person", async () => {
+    const headers = {
+      "cf-connecting-ip": "203.0.113.77",
+      "user-agent": "Mozilla/5.0 (UniqueAgent/9.9)",
+      referer: "https://zenn.dev/",
+    };
+    await signUpFrom("/?ref=zenn", "google-sub-ref-private", headers);
+    const user = (await userBySub("google-sub-ref-private"))!;
+    const written = JSON.stringify(dataset.points);
+    for (const value of [user.id, user.sub_hash!, "google-sub-ref-private", "203.0.113.77", "UniqueAgent"]) {
+      expect(written).not.toContain(value);
+    }
+    // Every value written is one of the few the design allows.
+    for (const p of dataset.points) {
+      expect(Object.keys(p).sort()).toEqual(["blobs", "doubles", "indexes"]);
+      expect(p.blobs).toHaveLength(3);
+      expect(p.doubles).toEqual([1]);
+    }
+  });
+
+  it("serves the page and signs in as before without the binding, or when writing fails", async () => {
+    const unbound = { ...saasEnv, ANALYTICS: undefined } as unknown as Env;
+    const { landing, callback } = await signUpFrom("/?ref=zenn", "google-sub-ref-unbound", {}, unbound);
+    expect(landing.status).toBe(200);
+    expect(callback.status).toBe(302);
+    expect(await userBySub("google-sub-ref-unbound")).not.toBeNull();
+
+    const failing = {
+      ...saasEnv,
+      ANALYTICS: {
+        writeDataPoint() {
+          throw new Error("dataset unavailable");
+        },
+      },
+    } as unknown as Env;
+    const broken = await signUpFrom("/?ref=zenn", "google-sub-ref-failing", {}, failing);
+    expect(broken.landing.status).toBe(200);
+    expect(broken.callback.status).toBe(302);
+    expect(await userBySub("google-sub-ref-failing")).not.toBeNull();
+  });
+
+  it("counts nothing in selfhost mode", async () => {
+    const selfhost = { ...env, ANALYTICS: dataset } as unknown as Env;
+    expect((await call("/?ref=zenn", {}, selfhost)).status).toBe(200);
+    expect(dataset.points).toEqual([]);
+  });
+});

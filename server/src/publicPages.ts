@@ -78,9 +78,15 @@ export function connectSteps(mcpUrl: string): string {
 <p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${url}</code></p>`;
 }
 
-/** The landing page in saas mode (GET /). */
-export function saasLanding(env: AppEnv): Response {
+/**
+ * The landing page in saas mode (GET /). `channel` is where this view came
+ * from (server/src/analytics.ts); the sign-up button carries it on so a new
+ * account is counted under the same channel.
+ */
+export function saasLanding(env: AppEnv, channel?: string): Response {
   const cfg = publicSiteConfig(env);
+  const signUpQuery = new URLSearchParams({ return_to: "/account" });
+  if (channel) signUpQuery.set("ref", channel);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
   return saasPage(
     "ごまめし — AI から使う PFC 食事ログ MCP サーバー",
@@ -96,7 +102,7 @@ export function saasLanding(env: AppEnv): Response {
     </h1>
     <p class="hero-lead">専用のアプリや入力画面はありません。普段使っている Claude や ChatGPT に食事の写真や内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。</p>
     <div class="hero-actions">
-      <a href="/auth/google?return_to=%2Faccount" class="btn btn-primary">Google で始める（14 日間無料）</a>
+      <a href="/auth/google?${escapeHtml(signUpQuery.toString())}" class="btn btn-primary">Google で始める（14 日間無料）</a>
       <a href="/account" class="btn btn-soft">登録済みの方（アカウント画面）</a>
     </div>
     <p class="hero-note">クレジットカードの登録なしで 14 日間お試しいただけます。期間終了後に自動で課金されることはありません。</p>
@@ -447,6 +453,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 <li><strong>食事記録等の利用データ</strong>: 利用者ごとに物理的に分離された専用データベース（Cloudflare Durable Objects SQLite）に、食事ログ、独自登録食品、レシピ、目標 PFC、摂取グループ、常用品や量の既定等のメモ、および MCP 書き込みの監査ログを保存します（利用者が削除し、表示・集計の対象から外れた記録を含みます）。</li>
 <li><strong>認証・セッション情報</strong>: ブラウザセッション Cookie（<code>__Host-session</code>）のトークンは SHA-256 ハッシュ値のみを管理用データベースに保存し、生トークンは保存しません。OAuth クライアント登録情報・認可グラント・トークンは Cloudflare Workers KV に保存します。</li>
 <li><strong>決済・連絡先情報（Stripe が保持）</strong>: 有料プランの決済に必要なクレジットカード情報、請求先メールアドレス、請求書・領収書履歴等の情報は、決済代行会社である Stripe が直接取得・保持します。本サービスのサーバーにはこれらの決済情報・メールアドレスを保存しません。</li>
+<li><strong>流入元の集計</strong>: トップページの表示と新規登録について、どの経路から来たか（運営者が配布するリンクに付けたチャネル名、またはリファラーのドメイン）を、イベント単位で集計します。記録するのはイベントの種別・チャネル名・リファラーのドメイン・登録時の契約状態だけで、アカウント ID・IP アドレス・ブラウザの情報など個人と結び付く値は記録せず、個人と結び付けて利用することもありません。集計は Cloudflare の基盤内（Workers Analytics Engine）で行い、そのための Cookie やスクリプトは使用しません。</li>
 </ol>
 
 <h2>3. 利用目的</h2>
@@ -457,6 +464,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 <li>1 人 1 回限りの無料トライアルの判定、および利用規約違反により利用停止としたアカウントの再登録防止</li>
 <li>Stripe との契約・課金状態の同期、および招待による無料利用の管理</li>
 <li>不正利用の防止、レート制限、障害対応およびセキュリティ維持</li>
+<li>本サービスの紹介方法の改善のための、流入元ごとの表示数・登録数の集計（個人を特定しない統計としてのみ利用します）</li>
 <li>お問い合わせへの対応（アカウント画面の「お問い合わせ用 ID」を用いたアカウント特定を含みます）</li>
 </ul>
 
@@ -465,7 +473,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 <li>法令に基づく場合または本人の同意がある場合を除き、利用者のデータを第三者へ販売または提供しません。</li>
 <li>本サービスの稼働・認証・決済のため、以下の事業者のサービスを利用し、必要な範囲でデータを処理・送信します。<strong>いずれも外国（米国）にある事業者であり、データは米国内を含む国外のサーバーで取り扱われます。</strong>
 <ul>
-<li><strong>Cloudflare, Inc.</strong>（所在国: <strong>米国</strong>。Cloudflare Workers / Durable Objects / D1 / Workers KV / R2）: アプリケーションの実行環境およびデータの保管場所として利用します。保存されたデータの内容に同社が立ち入って取り扱うことはなく、アクセス制御は運営者が行います。</li>
+<li><strong>Cloudflare, Inc.</strong>（所在国: <strong>米国</strong>。Cloudflare Workers / Durable Objects / D1 / Workers KV / R2 / Workers Analytics Engine）: アプリケーションの実行環境およびデータの保管場所として利用します。保存されたデータの内容に同社が立ち入って取り扱うことはなく、アクセス制御は運営者が行います。</li>
 <li><strong>Stripe, Inc.</strong>（所在国: <strong>米国</strong>。日本国内の取引についてはストライプジャパン株式会社（日本）が関与します。Stripe Checkout / Customer Portal / Webhook）: 課金決済・契約管理・請求処理のため、本サービスから同社へ、契約の管理に必要な範囲の情報（顧客 ID・サブスクリプション ID 等）を<strong>提供</strong>します（クレジットカード情報や請求先メールアドレスは Stripe が直接取得・保持し、同社自身が決済事業者としてこれを取り扱います）。</li>
 <li><strong>Google LLC</strong>（所在国: <strong>米国</strong>。Google OAuth / OpenID Connect）: 利用者の本人識別のために利用します。利用者がサインインする際、本サービスから同社へ、本人識別に必要な範囲の情報（本サービスのクライアント識別子を含む認証の要求）を<strong>提供</strong>します。</li>
 </ul>
