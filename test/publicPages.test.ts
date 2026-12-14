@@ -199,6 +199,10 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("最大 30 日間");
     expect(html).toContain("最大 90 日間");
     expect(html).toContain("代替措置として本サービス上での公表");
+    // Counting where visitors come from: channel and referring domain only, never tied to a person.
+    expect(html).toContain("流入元の集計");
+    expect(html).toContain("個人と結び付けて利用することもありません");
+    expect(html).toContain("Workers Analytics Engine");
     expectFooterLinks(html);
   });
 

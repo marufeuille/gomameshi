@@ -25,6 +25,7 @@ import {
 import { Hono, type Context } from "hono";
 import { accessAllowlist, verifyAccessJwt } from "./access";
 import { registerAccountRoutes } from "./accountRoutes";
+import { landingChannel, recordTraffic, trafficDataset } from "./analytics";
 import { registerAdminRoutes } from "./adminRoutes";
 import { mcpAccess } from "./billing";
 import { registerBillingRoutes } from "./billingRoutes";
@@ -302,7 +303,11 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
 
   app.get("/", (c) => {
     const mode = appMode(c.env);
-    if (mode === "saas") return saasLanding(c.env);
+    if (mode === "saas") {
+      const { channel, refererHost } = landingChannel(c.req.raw);
+      recordTraffic(trafficDataset(c.env), "lp_view", channel, refererHost);
+      return saasLanding(c.env, channel);
+    }
     if (mode === null) return misconfigured();
     return c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。");
   });

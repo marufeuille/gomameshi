@@ -79,6 +79,7 @@ API トークンの権限:
 - D1 `gomameshi-control`（saas の管理用。アカウント・試用の記録・セッション。`migrations_dir` は `drizzle-control`）
 - R2 `gomameshi-backups`（毎日 03:00 JST の日次バックアップ。90日で消える。中身は `APP_MODE` で違い、saas では管理用 D1 の JSON だけ、selfhost では `UserDb("selfhost")` の全テーブルの JSON。saas で利用者ごとの `UserDb` を R2 へ写さないのは下の「日次 Cron・自動削除・バックアップと復旧」のとおり）
 - Durable Object `UserDb`（`wrangler.jsonc` の `migrations` で SQLite バックエンドとして宣言。Workers Free プランでも動く）
+- Workers Analytics Engine のデータセット `gomameshi_traffic`（dev は `gomameshi_dev_traffic`。流入元の集計。最初の書き込みで自動的に作られるので事前の作成は不要。下の「流入元の集計」）
 
 ### Cloudflare Access
 
@@ -469,6 +470,67 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 - Stripe Webhook: `stripe event`, `stripe event anomaly`（`customer_mismatch` / `no_account`）, `stripe event failed`, `stripe webhook invalid signature`
 - 戻り先の拒否: `redirect refused`（`stage`・`scheme`・`host`・`client`。戻り先のパスとクライアント id は含めない）
 - レート制限・認証・異常: `rate limited`（`limiter: "mcp" | "mcp_write" | "auth" | "register" | "authorize" | "token" | "account" | "billing"`）, `admin unauthorized`, `admin action`, `unhandled error`
+- 流入元の集計: `traffic event not recorded`（Analytics Engine への書き込みに失敗した。ページ表示・サインインは止めない）
+
+### 流入元の集計（Workers Analytics Engine）
+
+どのチャネル（Zenn・note・X など）が登録につながっているかを、チャネル単位で数える（`server/src/analytics.ts`）。個人の行動は追わず、スクリプトや Cookie も増やさない。
+
+**リンクの付け方**: 自分で配るリンクに `?ref=<チャネル>` を付ける。`ref` は英小文字・数字・ハイフンだけの 1〜40 文字（`^[a-z0-9-]{1,40}$`）。
+
+- 例: `https://gomameshi.app/?ref=zenn`、`/?ref=note`、`/?ref=x`、記事単位なら `/?ref=zenn-pfc-intro`
+- 形式に合わない `ref`（大文字・記号・長すぎる値）は、値そのものは記録せず `invalid` として数える
+
+**チャネルの決まり方**（LP 表示時）:
+
+| 状況 | チャネル |
+|---|---|
+| `ref` が形式どおり | その値 |
+| `ref` があるが形式違い | `invalid` |
+| `ref` なし・外部サイトから | リファラーのホスト名（例: `zenn.dev`。IP アドレスなどホスト名として使えない値は `other`） |
+| `ref` なし・自サイトの別ページから | `internal` |
+| `ref` なし・リファラーなし | `direct` |
+
+LP の「Google で始める」ボタンはこのチャネルをサインインへ引き継ぎ（`/auth/google?ref=...` → 確認画面の hidden → サインイン状態の Cookie `__Host-google-signin` の中身）、新規登録になったときに同じチャネルで数える。LP のボタンを通らずに登録した場合（AI クライアントの接続から直接サインインした、LP から規約ページなどを経由した等）は `unknown`。既存アカウントのサインインは数えない。
+
+**書き込む値**（イベントごとに1件。`double1` は常に 1、`index1` はチャネル）:
+
+| イベント | `blob1` | `blob2` | `blob3` |
+|---|---|---|---|
+| LP 表示（`GET /`、saas のみ） | `lp_view` | チャネル | リファラーのホスト名（無ければ空） |
+| 新規登録（`GET /auth/google/callback`） | `signup` | チャネル | 登録時の契約状態（通常は `trialing`。無料トライアルを使い終えた Google アカウントの再登録は `expired`） |
+
+アカウント ID・IP アドレス・User-Agent・Google の `sub` 由来の値は書かない。バインディング `ANALYTICS` が無い環境（selfhost・テスト）では何もしない。
+
+**集計のしかた**: [SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/) に、権限 Account › Account Analytics › Read を持つ API トークンで問い合わせる（デプロイ用のトークンとは別に作る）。データセット名は本番 `gomameshi_traffic`、dev `gomameshi_dev_traffic`。Analytics Engine はサンプリングされることがあるので、件数は `count()` ではなく `_sample_interval` の合計で数える。
+
+チャネル別・週ごとの「LP 表示数 → 登録数」と登録率（直近 12 週）:
+
+```sh
+curl "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/analytics_engine/sql" \
+  --header "Authorization: Bearer $ANALYTICS_READ_TOKEN" \
+  --data "
+SELECT
+  toStartOfWeek(timestamp) AS week,
+  blob2 AS channel,
+  sumIf(_sample_interval, blob1 = 'lp_view') AS lp_views,
+  sumIf(_sample_interval, blob1 = 'signup') AS signups,
+  round(100 * sumIf(_sample_interval, blob1 = 'signup') / sumIf(_sample_interval, blob1 = 'lp_view'), 1) AS signup_rate_pct
+FROM gomameshi_traffic
+WHERE timestamp > NOW() - INTERVAL '84' DAY
+GROUP BY week, channel
+ORDER BY week DESC, signups DESC, lp_views DESC
+FORMAT JSON"
+```
+
+- `signup_rate_pct` は LP 表示が 0 のチャネル（`unknown` など）では `inf` になる
+- LP 表示数にはクローラーも含まれるので、比較の主な指標は登録数にする
+- 登録の内訳（トライアルか、トライアルなしの再登録か）を見るときは `blob1 = 'signup'` に絞って `blob3` で `GROUP BY` する
+- 外部サイトからの流入元を見るときは `blob1 = 'lp_view'` に絞って `blob3`（リファラーのホスト名）で `GROUP BY` する
+
+**データの保持期間**: Analytics Engine は 3 か月で消える。長期の推移が要るなら、上のクエリの結果を定期的に別途控えておく。
+
+**対象外**: 有料プランへの転換（Checkout 完了）のチャネル別集計はしていない。
 
 ## AI からつなぐ
 

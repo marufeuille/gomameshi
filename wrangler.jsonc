@@ -52,6 +52,13 @@
     // 毎日 03:00 JST に日次ジョブ（saas は課金の締め・自動削除・管理用 D1 のバックアップ）
     "crons": ["0 18 * * *"]
   },
+  "analytics_engine_datasets": [
+    // 流入元（チャネル）ごとの LP 表示数と新規登録数（saas のみ。server/src/analytics.ts）。
+    // 書くのはイベント種別・チャネル名・リファラーのホスト名・契約状態だけで、
+    // 個人に結び付く値は書かない。データセットは最初の書き込みで作られる。
+    // 集計のクエリは DEPLOY.md の「流入元の集計」。
+    { "binding": "ANALYTICS", "dataset": "gomameshi_traffic" }
+  ],
   "kv_namespaces": [
     // OAuth の クライアント・グラント・トークン（workers-oauth-provider）
     { "binding": "OAUTH_KV", "id": "383a34af6b6a41b5bfce3b07d0e8bdad" }
@@ -161,6 +168,7 @@
       // dev は saas なので、R2 に入るのは管理用 D1 だけ（トップレベルの r2_buckets の注を参照）
       "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "gomameshi-dev-backups" }],
       "triggers": { "crons": ["0 18 * * *"] },
+      "analytics_engine_datasets": [{ "binding": "ANALYTICS", "dataset": "gomameshi_dev_traffic" }],
       "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "fc8e4b0488334c4983650ad8f926692a" }],
       "ratelimits": [
         // namespace_id は本番と分ける（カウンタを共有しない）

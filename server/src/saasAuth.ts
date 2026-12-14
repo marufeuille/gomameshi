@@ -12,12 +12,17 @@
 // keyed by HMAC(Google sub) alone, so without it a script can take one per
 // Google account it makes (server/src/turnstile.ts).
 //
+// A `ref` (the channel the landing page was reached from) may ride along:
+// a hidden field on the challenge, then the sealed sign-in state, so a new
+// account is counted under it (server/src/analytics.ts).
+//
 // The account page is in accountRoutes.ts.
 //
 // In selfhost mode these paths answer 404.
 
 import type { Context, Hono } from "hono";
 import { signInWithGoogle, TRIAL_DAYS, type Account } from "./accounts";
+import { CHANNEL_UNKNOWN, carriedChannel, recordTraffic, trafficDataset } from "./analytics";
 import { checkoutPlan } from "./billing";
 import { appMode, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
@@ -55,6 +60,8 @@ interface SignInState {
   nonce: string;
   verifier: string;
   returnTo: string;
+  /** The landing page's channel, if sign-in started from its button. */
+  ref?: string;
   exp: number;
 }
 
@@ -87,9 +94,9 @@ function requireTurnstile(c: C): TurnstileConfig | Response {
 /**
  * The page that stands between a visitor and Google: the widget, and the
  * form that posts its token back to /auth/google. `returnTo` rides along in
- * a hidden field and is validated again when it comes back.
+ * a hidden field and is validated again when it comes back; so does `ref`.
  */
-function challengePage(siteKey: string, returnTo: string, retry = false): Response {
+function challengePage(siteKey: string, returnTo: string, ref: string | null, retry = false): Response {
   const notice = retry
     ? '<div class="warn-box"><p class="warn">確認できませんでした。もう一度お試しください。</p></div>'
     : "";
@@ -100,7 +107,7 @@ function challengePage(siteKey: string, returnTo: string, retry = false): Respon
 <p>はじめてのサインインでごまめしのアカウントが作成され、${TRIAL_DAYS} 日間の無料トライアルが始まります（クレジットカードの登録は不要です）。</p>
 <form method="post" action="/auth/google">
 <input type="hidden" name="return_to" value="${escapeHtml(returnTo)}">
-${turnstileWidget(siteKey)}
+${ref ? `<input type="hidden" name="ref" value="${escapeHtml(ref)}">\n` : ""}${turnstileWidget(siteKey)}
 <p class="muted">サインインすることで、<a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>の内容に同意いただいたものとして取り扱います。</p>
 <div class="actions"><button class="btn btn-primary" type="submit">Google でサインインする</button></div>
 </form>
@@ -241,12 +248,13 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
   app.use("/auth/*", saasOnly);
 
   /** Off to Google, with this browser's PKCE and nonce sealed into a cookie. */
-  const toGoogle = async (cfg: SaasConfig, returnTo: string, status = 302): Promise<Response> => {
+  const toGoogle = async (cfg: SaasConfig, returnTo: string, ref: string | null, status = 302): Promise<Response> => {
     const st: SignInState = {
       state: randomToken(32),
       nonce: randomToken(32),
       verifier: randomToken(32),
       returnTo,
+      ...(ref ? { ref } : {}),
       exp: Date.now() + STATE_TTL_SEC * 1000,
     };
     const sealed = await seal(cfg.sessionSecret, STATE_PURPOSE, st);
@@ -271,7 +279,7 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     const returnTo = safeReturnTo(c.req.query("return_to"), cfg.origin) ?? DEFAULT_RETURN;
     // Already signed in: no challenge, and no second trip through Google.
     if (await readSession(cfg.db, c.req.raw)) return redirect(returnTo);
-    return challengePage(ts.siteKey, returnTo);
+    return challengePage(ts.siteKey, returnTo, carriedChannel(c.req.query("ref")));
   });
 
   app.post("/auth/google", async (c) => {
@@ -285,6 +293,7 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     const form = await c.req.raw.formData();
     const sent = form.get("return_to");
     const returnTo = safeReturnTo(typeof sent === "string" ? sent : null, cfg.origin) ?? DEFAULT_RETURN;
+    const ref = carriedChannel(form.get("ref"));
     if (await readSession(cfg.db, c.req.raw)) return redirect(returnTo, undefined, 303);
 
     const verdict = await verifyTurnstile({
@@ -299,10 +308,10 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
       console.warn(
         JSON.stringify({ msg: "turnstile rejected", reason: verdict.reason, codes: verdict.codes ?? [] }),
       );
-      return challengePage(ts.siteKey, returnTo, true);
+      return challengePage(ts.siteKey, returnTo, ref, true);
     }
     // 303 so the browser follows with a GET rather than re-posting.
-    return toGoogle(cfg, returnTo, 303);
+    return toGoogle(cfg, returnTo, ref, 303);
   });
 
   app.get("/auth/google/callback", async (c) => {
@@ -359,6 +368,13 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
     headers.append("set-cookie", setCookie);
     if (result.created) {
       console.log(JSON.stringify({ msg: "account created", status: result.account.billingStatus }));
+      // The channel and the plan status only: nothing that leads back to the account.
+      recordTraffic(
+        trafficDataset(c.env),
+        "signup",
+        carriedChannel(st.ref) ?? CHANNEL_UNKNOWN,
+        result.account.billingStatus,
+      );
     }
     return redirect(st.returnTo, headers);
   });
