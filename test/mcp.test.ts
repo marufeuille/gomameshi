@@ -173,6 +173,16 @@ describe("helpers", () => {
     expect(isAllowedRedirect("https://agent.meta.ai/api/hatch/oauth/callback/x", list)).toBe(false);
   });
 
+  it("sends codes to a desktop client's own scheme only when it is listed", () => {
+    const list = `${env.REDIRECT_URI_ALLOWLIST},cursor://anysphere.cursor-retrieval/*`;
+    expect(isAllowedRedirect("cursor://anysphere.cursor-retrieval/oauth/cb", list)).toBe(true);
+    expect(isAllowedRedirect("cursor://anysphere.cursor-retrieval/oauth/cb", env.REDIRECT_URI_ALLOWLIST)).toBe(false);
+    expect(isAllowedRedirect("windsurf://other/cb", list)).toBe(false);
+    // A dangerous scheme stays refused even if one reaches the allowlist.
+    expect(isAllowedRedirect("javascript:alert(1)", "javascript:*")).toBe(false);
+    expect(isAllowedRedirect("data:text/html,x", "data:*")).toBe(false);
+  });
+
   it("accepts a redirect on the same origin as an https client id", () => {
     const list = env.REDIRECT_URI_ALLOWLIST;
     const clientId = "https://newclient.example/.well-known/mcp-client";

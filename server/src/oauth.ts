@@ -71,6 +71,12 @@ function isSelfDescribedRedirect(redirect: URL, clientId: string | undefined): b
   return client.protocol === "https:" && client.origin === redirect.origin;
 }
 
+/**
+ * Schemes a code is never sent to, however the allowlist is written: each
+ * one hands the code to whatever page is open rather than to an app.
+ */
+const DENIED_SCHEMES = new Set(["javascript:", "data:", "blob:", "file:", "about:", "vbscript:"]);
+
 export function isAllowedRedirect(uri: string, allowlist: string, clientId?: string): boolean {
   let url: URL;
   try {
@@ -78,14 +84,20 @@ export function isAllowedRedirect(uri: string, allowlist: string, clientId?: str
   } catch {
     return false;
   }
+  if (DENIED_SCHEMES.has(url.protocol)) return false;
   if (
     url.protocol === "http:" &&
     (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")
   ) {
     return true;
   }
-  if (url.protocol !== "https:") return false;
-  if (isSelfDescribedRedirect(url, clientId)) return true;
+  // Plain http anywhere else is not a safe place to send a code.
+  if (url.protocol === "http:") return false;
+  if (url.protocol === "https:" && isSelfDescribedRedirect(url, clientId)) return true;
+  // Anything else — a desktop client's own scheme, say cursor:// or
+  // vscode:// — is only ever allowed by being written on the allowlist.
+  // Such a client has no origin to vouch for it (RFC 8252), so there is
+  // nothing to check beyond the entry the operator put there.
   return allowlist
     .split(",")
     .map((s) => s.trim())
