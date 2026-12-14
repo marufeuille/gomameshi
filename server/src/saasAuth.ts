@@ -176,7 +176,7 @@ export function accountDetails(a: Account, now = Date.now(), monthlyYen: number 
     );
   }
   if (a.billingStatus === "comped" && a.cancelAtPeriodEnd && a.currentPeriodEnd != null && a.currentPeriodEnd > now) {
-    lines.push("以前の有料プランは解約済みです（以降の請求はありません）。");
+    lines.push("以前の有料プランは自動更新を停止しました（支払い済みの期間が終わった時点で解約となり、以降の請求はありません）。");
   }
   if (a.billingStatus === "trialing" && a.trialEndsAt != null && now < a.trialEndsAt && a.graceEndsAt != null) {
     lines.push(
@@ -209,11 +209,11 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
           : "初回のお支払い: お申し込み時";
     parts.push(`<form method="post" action="/billing/checkout" class="card-surface">${token}
 <p><strong>有料プランを申し込む（${price}）</strong></p>
-<ul class="terms-list"><li>契約内容: ごまめし 有料プラン（期間の定めなし・1か月ごとの自動更新。最低利用期間はありません）</li>
-<li>料金: ${price}（1か月あたり／自動更新）</li>
+<ul class="terms-list"><li>契約内容: ごまめし 有料プラン（期間の定めなし・1 か月ごとの自動更新。最低利用期間はありません）</li>
+<li>料金: ${price}（1 か月あたり／自動更新）</li>
 <li>お支払い方法: クレジットカードなど（次の Stripe 決済画面で選択できます）</li>
 <li>${escapeHtml(firstCharge)}</li>
-<li>2回目以降のお支払い: 初回お支払い日から1か月ごとに自動課金</li>
+<li>2 回目以降のお支払い: 初回お支払い日から 1 か月ごとに自動課金</li>
 <li>利用開始: 手続き完了後すぐにご利用いただけます</li>
 <li>解約・返金: 次回更新日時までに、アカウント画面の「お支払い・契約の管理」からいつでも解約できます。解約後も支払い済み期間の終了まで利用でき、お申し込み後のキャンセル・日割り・返金はありません</li></ul>
 <label class="check-label"><input type="checkbox" name="agree" value="1" required> <span><a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>・<a href="/tokushoho">特定商取引法に基づく表記</a>および上記の内容を確認しました</span></label>

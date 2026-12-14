@@ -117,7 +117,10 @@ export async function connectedApps(
   const note = more
     ? `<p class="muted">接続が多いため、${GRANTS_SHOWN} 件までを表示しています。</p>`
     : "";
-  return items.join("") + note;
+  // 解除するのはごまめし側のアクセス権だけで、AI アプリ側の設定は残る。
+  const whatRevokeMeans =
+    '<p class="muted">「接続を解除する」で取り消すのは、そのアプリからごまめしを使う権限です。AI アプリ側に追加したコネクタの設定は残ることがあるので、使わなくなった場合はそちらでも削除してください。</p>';
+  return items.join("") + note + whatRevokeMeans;
 }
 
 function connectGuide(mcpUrl: string): string {
@@ -146,17 +149,19 @@ function inviteForm(account: Account, csrf: string, now: number): string {
   const paying = account.billingStatus === "active" || account.billingStatus === "past_due";
   return `<details class="disclosure"><summary>招待コードをお持ちの方</summary>
 <form method="post" action="/account/invite">${tokenField(csrf)}
-${paying ? "<p>コードを使うと招待による無料利用に切り替わり、有料プランは期間終了時に解約されます。</p>" : ""}
+${paying ? "<p>コードを使うと招待による無料利用に切り替わり、有料プランの自動更新を停止します（支払い済みの期間が終わった時点で解約となり、以降の請求はありません）。</p>" : ""}
 <div class="field-row">
 <label class="field-label" for="invite-code">招待コード</label>
 <input id="invite-code" name="code" required maxlength="64" autocomplete="off" autocapitalize="characters">
 <button class="btn btn-accent approve">コードを使う</button>
 </div>
+<p class="muted">期間の決まっている招待コードは、使った時点から日数を数えます。</p>
 </form></details>`;
 }
 
 const notices: Record<string, string> = {
-  revoked: "接続を解除しました。反映まで1分ほどかかる場合があります。",
+  revoked:
+    "接続を解除しました。反映まで 1 分ほどかかる場合があります。AI アプリ側のコネクタ設定は残ることがあるので、使わなくなった場合はそちらでも削除してください。",
   invited: "招待コードを適用しました。",
 };
 
@@ -231,7 +236,7 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
   ${contact}
 </section>
 <div class="danger-zone">
-  <form method="post" action="/auth/logout">${tokenField(csrf)}<button class="btn btn-soft deny">ログアウト</button></form>
+  <form method="post" action="/auth/logout">${tokenField(csrf)}<button class="btn btn-soft deny">サインアウト</button></form>
   <a class="danger-link" href="/account/delete">退会してすべてのデータを削除する</a>
 </div>`,
       200,

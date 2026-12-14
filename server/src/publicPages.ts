@@ -82,7 +82,7 @@ export function saasLanding(env: AppEnv): Response {
     </h1>
     <p class="hero-lead">専用のアプリや入力画面はありません。普段使っている Claude や ChatGPT に食事の写真や内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。</p>
     <div class="hero-actions">
-      <a href="/auth/google?return_to=%2Faccount" class="btn btn-primary">Google で始める（14日間無料）</a>
+      <a href="/auth/google?return_to=%2Faccount" class="btn btn-primary">Google で始める（14 日間無料）</a>
       <a href="/account" class="btn btn-soft">登録済みの方（アカウント画面）</a>
     </div>
     <p class="hero-note">クレジットカードの登録なしで 14 日間お試しいただけます。期間終了後に自動で課金されることはありません。</p>
@@ -211,7 +211,7 @@ export function saasLanding(env: AppEnv): Response {
         <polyline points="9 12 11 14 15 10"/>
       </svg>
       <h3 class="feature-title">最小限の情報だけを持つ設計</h3>
-      <p class="feature-body">Google ログインでは識別情報のみを受け取り、メールアドレスや氏名は保存しません。記録に必要な情報だけで動きます。</p>
+      <p class="feature-body">Google サインインでは識別情報のみを受け取り、メールアドレスや氏名は保存しません。記録に必要な情報だけで動きます。</p>
     </article>
   </div>
 </section>
@@ -229,7 +229,7 @@ export function saasLanding(env: AppEnv): Response {
       <span>SETUP</span>
     </div>
     <h2 class="section-heading">対応クライアント</h2>
-    <p class="section-intro">Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。接続先の URL は全利用者で共通で、ログイン後のアカウント画面でも確認できます。</p>
+    <p class="section-intro">Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。接続先の URL は全利用者で共通で、サインイン後のアカウント画面でも確認できます。</p>
   </div>
   <div class="setup-box">
     <ol class="step-list">
@@ -441,7 +441,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 
 <h2>1. 基本方針（最小取得・要配慮個人情報の不保持）</h2>
 <ul>
-<li><strong>メールアドレス・氏名は取得・保存しません</strong>: 本サービスの Google ログインでは <code>openid</code> スコープのみを要求し、メールアドレスや氏名を受け取りません。</li>
+<li><strong>メールアドレス・氏名は取得・保存しません</strong>: 本サービスの Google サインインでは <code>openid</code> スコープのみを要求し、メールアドレスや氏名を受け取りません。</li>
 <li><strong>要配慮個人情報は取得・保存しません</strong>: 病名、健康診断や検査の結果、医師等による指導や診療の内容などの要配慮個人情報は取得・保存しません。利用者にも送信・保存しないよう案内しています。</li>
 </ul>
 
@@ -457,7 +457,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 <h2>3. 利用目的</h2>
 <p>取得・保存した情報は、次の目的に限って利用します。</p>
 <ul>
-<li>本サービスの提供、アカウント認証およびログイン状態の維持</li>
+<li>本サービスの提供、アカウント認証およびサインイン状態の維持</li>
 <li>利用者が許可した AI クライアントとの MCP 連携の提供</li>
 <li>1 人 1 回限りの無料トライアルの判定、および利用規約違反により利用停止としたアカウントの再登録防止</li>
 <li>Stripe との契約・課金状態の同期、および招待による無料利用の管理</li>
@@ -498,7 +498,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 <ul>
 <li><strong>データの持ち出し</strong>: アカウント画面（<code>/account/export</code>）から、ご自身のすべての記録データをいつでも JSON ファイルとしてダウンロードできます（保管猶予期間中も可能です）。</li>
 <li><strong>データの削除</strong>: アカウント画面（<code>/account/delete</code>）から退会することで、即時にすべての記録データを削除できます。</li>
-<li><strong>Cookie</strong>: ログイン状態の維持（<code>__Host-session</code>）および Google サインイン時の CSRF・リプレイ防止（<code>__Host-google-signin</code>）など、サービスの提供に不可欠な必須 Cookie のみを使用し、広告やトラッキング目的の Cookie は使用しません。</li>
+<li><strong>Cookie</strong>: サインイン状態の維持（<code>__Host-session</code>）および Google サインイン時の CSRF・リプレイ防止（<code>__Host-google-signin</code>）など、サービスの提供に不可欠な必須 Cookie のみを使用し、広告やトラッキング目的の Cookie は使用しません。</li>
 </ul>
 
 <h2>8. 開示等の請求の手続き</h2>
