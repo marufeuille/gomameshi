@@ -36,7 +36,8 @@ const round0 = (n: number) => Math.round(n);
 // Citation URLs are rendered as <a href> in the client, so a bare
 // z.string().url() is not enough: it happily accepts javascript: /
 // data: URLs. Only http(s) may ever be stored as a source URL.
-const httpUrl = (max: number) =>
+// Exported so the MCP layer validates the same way at its own boundary.
+export const httpUrl = (max: number) =>
   z
     .string()
     .url()
@@ -1870,7 +1871,7 @@ export const Actions = {
       servings: z.number().positive().max(1000).nullable().optional(),
       servingsLabel: z.string().max(60).optional(),
       sourceType: z.enum(["url", "photo", "manual"]),
-      sourceUrl: z.string().url().max(1000).nullable().optional(),
+      sourceUrl: httpUrl(1000).nullable().optional(),
       ingredients: z.array(ingredientSchema).min(1).max(100),
     }),
     response: z.object({ id: z.number() }),
