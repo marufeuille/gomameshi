@@ -111,6 +111,42 @@ const signInRequired = () => page("ごまめし", '<div class="box"><p>サイン
 const badRequest = (message: string) =>
   page("ごまめし", `<div class="warn-box"><p class="warn">${escapeHtml(message)}</p></div>`, 400);
 
+/**
+ * Shown on the refusal page and written to the log beside it, so "it would
+ * not connect" can be matched to the line that says why. A zone-level block
+ * (Cloudflare's bot protection, Access) never reaches the Worker and so
+ * never carries this code: those are only in Security Events.
+ */
+export const REDIRECT_REFUSED_CODE = "E-REDIRECT";
+
+/**
+ * Records a refused redirect URI: its scheme and host, and whether the
+ * client vouches for itself with a metadata document. Never the path or the
+ * client id — a real callback's path can carry a per-connector identifier,
+ * and this repository is public.
+ */
+function logRefusedRedirect(stage: "authorize" | "approve", uri: string, clientId: string): void {
+  let scheme = "(unparsable)";
+  let host = "";
+  try {
+    const url = new URL(uri);
+    scheme = url.protocol;
+    host = url.host;
+  } catch {
+    // keep the placeholder
+  }
+  console.warn(
+    JSON.stringify({
+      msg: "redirect refused",
+      code: REDIRECT_REFUSED_CODE,
+      stage,
+      scheme,
+      host,
+      client: clientId.startsWith("https://") ? "cimd" : "registered",
+    }),
+  );
+}
+
 function authorizationFailure(e: unknown): Response {
   if (!(e instanceof AuthorizationError)) throw e;
   if (e.redirectTo) return Response.redirect(e.redirectTo, 302);
@@ -172,9 +208,10 @@ async function parseRequest(
   const oauth = getOAuthApi(getOptions(), c.env);
   const authRequest = await oauth.parseAuthRequest(c.req.raw);
   if (!isAllowedRedirect(authRequest.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
+    logRefusedRedirect("authorize", authRequest.redirectUri, authRequest.clientId);
     return page(
       "ごまめし",
-      `<div class="warn-box"><p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p></div>`,
+      `<div class="warn-box"><p class="warn">このクライアントのリダイレクト先は許可されていません。</p><p>${escapeHtml(authRequest.redirectUri)}</p><p class="muted">参照コード: ${REDIRECT_REFUSED_CODE}</p></div>`,
       400,
     );
   }
@@ -314,7 +351,8 @@ export function createAuthApp(getOptions: () => OAuthProviderOptions<Env>) {
         .filter((s) => (SCOPES as readonly string[]).includes(s));
       const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
       if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST)) {
-        return badRequest("このリダイレクト先は許可されていません。");
+        logRefusedRedirect("approve", approved.request.redirectUri, approved.request.clientId);
+        return badRequest(`このリダイレクト先は許可されていません。（${REDIRECT_REFUSED_CODE}）`);
       }
       const props: AuthProps = { userId: approver.userId };
       const { redirectTo } = await oauth.completeAuthorization({
