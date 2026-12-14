@@ -1083,6 +1083,28 @@ button.deny:hover {
   margin: 0;
 }
 
+.notice-box p + p {
+  margin-top: 6px;
+}
+
+.legal-notice-wrap {
+  max-width: 1052px;
+  margin: 24px auto 0;
+  padding: 0 20px;
+}
+
+.legal-notice-wrap .legal-notice {
+  margin-bottom: 0;
+}
+
+.legal-notice-wrap + .hero {
+  margin-top: 28px;
+}
+
+.legal-notice p:not(.legal-notice-title) {
+  color: var(--ink-secondary);
+}
+
 .warn-box {
   background-color: var(--bg-warn);
   border: 1px solid var(--border-warn);
@@ -1505,6 +1527,10 @@ body.layout-narrow .site-footer {
 
   .hero-copy {
     max-width: 600px;
+  }
+
+  .legal-notice-wrap + .hero {
+    margin-top: 20px;
   }
 }
 

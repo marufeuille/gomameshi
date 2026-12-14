@@ -7,13 +7,75 @@ import type { Context, Hono } from "hono";
 import { appMode, publicSiteConfig, type AppEnv, type PublicSiteConfig } from "./config";
 import { BRAND_MARK_SVG } from "./heroImageData";
 import { escapeHtml, page, type PageLayout } from "./html";
+import { LEGAL_REVISION_NOTICE, activeLegalNotice, type LegalRevisionNotice } from "./legalNotice";
 
 type PublicEnv = { Bindings: AppEnv };
 type C = Context<PublicEnv>;
 
+export interface LegalRevision {
+  readonly date: string;
+  readonly summary: string;
+}
+
 export const GITHUB_REPO_URL = "https://github.com/marufeuille/gomameshi";
 export const LEGAL_EFFECTIVE_DATE = "2026年12月13日";
+export const TERMS_REVISED_DATE = "2026年12月14日";
 export const PRIVACY_REVISED_DATE = "2026年12月15日";
+
+export const TERMS_REVISIONS: readonly LegalRevision[] = [
+  {
+    date: TERMS_REVISED_DATE,
+    summary:
+      "Google アカウント喪失時の扱い、食事記録の編集対象期間（直近 7 日間）と個別削除の扱い、招待等による割引利用、未契約再登録時のデータ保持表記を明記",
+  },
+  { date: LEGAL_EFFECTIVE_DATE, summary: "制定" },
+];
+
+export const PRIVACY_REVISIONS: readonly LegalRevision[] = [
+  {
+    date: PRIVACY_REVISED_DATE,
+    summary: "流入元の集計および最終利用日・利用状況の集計に関する記載を追加",
+  },
+  {
+    date: "2026年12月14日",
+    summary:
+      "開示等の請求における本人確認方法（「お問い合わせ用 ID」を基本とする手続き）と、データ削除・識別子ハッシュ保持に関する記載を明確化",
+  },
+  { date: LEGAL_EFFECTIVE_DATE, summary: "制定" },
+];
+
+function revisionHistorySection(revisions: readonly LegalRevision[]): string {
+  const items = revisions
+    .map((r) => `<li><strong>${escapeHtml(r.date)}</strong>: ${escapeHtml(r.summary)}</li>`)
+    .join("\n");
+  return `\n<h2 id="revision-history">改定履歴</h2>
+<ul class="revision-history">
+${items}
+</ul>`;
+}
+
+/**
+ * Renders the revision notice banner for `/` and `/account`, or `""` when no
+ * revision notice is active at `now`.
+ */
+export function legalNoticeBanner(
+  notice: LegalRevisionNotice | null = LEGAL_REVISION_NOTICE,
+  now = Date.now(),
+): string {
+  const active = activeLegalNotice(notice, now);
+  if (!active) return "";
+  const names = active.documents.map((d) => d.label).join("・");
+  const heading =
+    active.phase === "upcoming"
+      ? `${names}の改定のお知らせ（効力発生日: ${active.effectiveDateJa}）`
+      : `${names}を改定しました（効力発生日: ${active.effectiveDateJa}）`;
+  const links = active.documents.map((d) => `<a href="${d.path}">${escapeHtml(d.label)}</a>`).join("・");
+  return `<aside class="notice-box legal-notice" aria-label="${escapeHtml(names)}の改定のお知らせ">
+<p class="legal-notice-title"><strong>${escapeHtml(heading)}</strong></p>
+<p>${escapeHtml(active.summary)}</p>
+<p>詳しくは${links}をご確認ください。</p>
+</aside>`;
+}
 
 const DISCLOSE_ON_REQUEST = "請求があった場合に遅滞なく開示いたします";
 
@@ -84,14 +146,21 @@ export function connectSteps(mcpUrl: string): string {
  * from (server/src/analytics.ts); the sign-up button carries it on so a new
  * account is counted under the same channel.
  */
-export function saasLanding(env: AppEnv, channel?: string): Response {
+export function saasLanding(
+  env: AppEnv,
+  channel?: string,
+  opts?: { notice?: LegalRevisionNotice | null; now?: number },
+): Response {
   const cfg = publicSiteConfig(env);
   const signUpQuery = new URLSearchParams({ return_to: "/account" });
   if (channel) signUpQuery.set("ref", channel);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
+  const notice = opts && "notice" in opts ? opts.notice : LEGAL_REVISION_NOTICE;
+  const banner = legalNoticeBanner(notice, opts?.now);
+  const noticeSection = banner ? `<div class="legal-notice-wrap">${banner}</div>\n` : "";
   return saasPage(
     "ごまめし — AI から使う PFC 食事ログ MCP サーバー",
-    `<section class="hero">
+    `${noticeSection}<section class="hero">
   <div class="hero-copy">
     <div class="eyebrow">
       <span class="eyebrow-sq" aria-hidden="true"></span>
@@ -332,7 +401,7 @@ export function termsPage(cfg: PublicSiteConfig): Response {
     `${topNav}
 <article class="legal-article">
 <h1>利用規約</h1>
-<p class="muted">制定日: ${LEGAL_EFFECTIVE_DATE}</p>
+<p class="muted">制定日: ${LEGAL_EFFECTIVE_DATE} / 最終改定日: ${TERMS_REVISED_DATE}</p>
 <p>この利用規約（以下「本規約」といいます）は、ごまめし運営者（以下「運営者」といいます）が提供する食事記録 MCP サーバーサービス「ごまめし」のホスティング版（SaaS、以下「本サービス」といいます）の利用条件を定めるものです。利用者は、本規約に同意したうえで本サービスを利用するものとします。</p>
 
 <h2>第1条（適用範囲）</h2>
@@ -423,7 +492,7 @@ export function termsPage(cfg: PublicSiteConfig): Response {
 <ol>
 <li>本規約の準拠法は日本法とし、本サービスに関して生じた紛争については、運営者の所在地を管轄する日本の裁判所を第一審の専属的合意管轄裁判所とします。</li>
 <li>本サービスに関するお問い合わせ窓口: ${contactHtml(cfg.supportEmail)}（アカウント画面に表示される「お問い合わせ用 ID」をお知らせください）</li>
-</ol>
+</ol>${revisionHistorySection(TERMS_REVISIONS)}
 </article>`,
     200,
     undefined,
@@ -532,7 +601,7 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 
 <h2>9. ポリシーの変更およびお問い合わせ窓口</h2>
 <p>運営者は、法令の改正やサービス内容の変更に応じて本ポリシーを改定することがあります。重要な変更がある場合は本サービス上でお知らせします。</p>
-<p>個人情報の取扱いに関するお問い合わせ窓口: ${contactHtml(cfg.supportEmail)}（ご本人確認のため、アカウント画面に表示される「お問い合わせ用 ID」をお知らせください）</p>
+<p>個人情報の取扱いに関するお問い合わせ窓口: ${contactHtml(cfg.supportEmail)}（ご本人確認のため、アカウント画面に表示される「お問い合わせ用 ID」をお知らせください）</p>${revisionHistorySection(PRIVACY_REVISIONS)}
 </article>`,
     200,
     undefined,
