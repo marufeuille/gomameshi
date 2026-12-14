@@ -1,13 +1,22 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
+import { drizzle } from "drizzle-orm/durable-sqlite";
 import { beforeAll, describe, expect, it } from "vitest";
+import {
+  LEGAL_REVISION_NOTICE,
+  profileLegalNotice,
+  type LegalRevisionNotice,
+} from "../server/src/legalNotice";
 import {
   assertRecentDate,
   AUDIT_LOG_MAX_JSON_BYTES,
   AUDIT_LOG_RETENTION_DAYS,
+  createUserMcpHandler,
   serializeAuditJson,
 } from "../server/src/mcp";
 import { createAuthApp, isAllowedRedirect } from "../server/src/oauth";
+import * as schema from "../server/src/schema";
+import { mcpAuthInfo } from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
 const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
@@ -512,6 +521,7 @@ describe("OAuth + MCP", () => {
       {},
     );
     expect(profile.data.targets).toBeTruthy();
+    expect("notice" in profile.data).toBe(false);
     expect(profile.data.notes.map((n) => [n.key, n.content])).toEqual([
       ["portion.rice", "ご飯はいつも 180g"],
       ["staple.protein", "プロテインは水割り"],
@@ -637,5 +647,240 @@ describe("OAuth + MCP", () => {
     expect(ok.isError).toBe(false);
     const profile = await tool(readOnly, "get_profile", {});
     expect(profile.isError).toBe(false);
+  });
+});
+
+describe("get_profile legal revision notice", () => {
+  const sampleNotice: LegalRevisionNotice = {
+    effectiveDate: "2027-02-01",
+    targets: ["terms", "privacy"],
+    summary: "料金改定に伴い、利用規約第4条およびプライバシーポリシー第3章を変更します。",
+  };
+
+  it("formats profileLegalNotice across origins, targets, and JST window boundaries", () => {
+    expect(profileLegalNotice(null, sampleNotice)).toBeNull();
+    expect(profileLegalNotice(undefined, sampleNotice)).toBeNull();
+    expect(profileLegalNotice("", sampleNotice)).toBeNull();
+    expect(profileLegalNotice("not-a-url", sampleNotice)).toBeNull();
+    expect(profileLegalNotice("javascript:alert(1)", sampleNotice)).toBeNull();
+    expect(profileLegalNotice("https://gomameshi.app", null)).toBeNull();
+    expect(profileLegalNotice("https://gomameshi.app", { ...sampleNotice, effectiveDate: "2027-02-30" })).toBeNull();
+
+    // Normalizes path/trailing slash on origin to the site origin.
+    const upcoming = profileLegalNotice(
+      "https://gomameshi.app/mcp/",
+      sampleNotice,
+      Date.parse("2027-01-31T23:59:59+09:00"),
+    );
+    expect(upcoming).toEqual({
+      effectiveDate: "2027-02-01",
+      phase: "upcoming",
+      summary: sampleNotice.summary,
+      documents: [
+        { label: "利用規約", url: "https://gomameshi.app/terms" },
+        { label: "プライバシーポリシー", url: "https://gomameshi.app/privacy" },
+      ],
+    });
+
+    const onEffective = profileLegalNotice(
+      "https://gomameshi.app",
+      sampleNotice,
+      Date.parse("2027-02-01T00:00:00+09:00"),
+    );
+    expect(onEffective?.phase).toBe("effective");
+
+    const lastDay = profileLegalNotice(
+      "https://gomameshi.app",
+      sampleNotice,
+      Date.parse("2027-03-03T23:59:59+09:00"),
+    );
+    expect(lastDay?.phase).toBe("effective");
+
+    // Automatically stops appearing at 00:00:00 JST after the 30-day post-effective window.
+    expect(
+      profileLegalNotice("https://gomameshi.app", sampleNotice, Date.parse("2027-03-04T00:00:00+09:00")),
+    ).toBeNull();
+
+    // Custom postEffectiveDays: 0 hides on the next JST day.
+    const zeroDays: LegalRevisionNotice = { ...sampleNotice, postEffectiveDays: 0 };
+    expect(
+      profileLegalNotice("https://gomameshi.app", zeroDays, Date.parse("2027-02-01T23:59:59+09:00"))?.phase,
+    ).toBe("effective");
+    expect(
+      profileLegalNotice("https://gomameshi.app", zeroDays, Date.parse("2027-02-02T00:00:00+09:00")),
+    ).toBeNull();
+
+    // Single-target notices include only the targeted document URL.
+    expect(
+      profileLegalNotice(
+        "https://gomameshi.app",
+        { effectiveDate: "2027-02-01", targets: ["terms"], summary: "要約" },
+        Date.parse("2027-01-20T12:00:00+09:00"),
+      )?.documents,
+    ).toEqual([{ label: "利用規約", url: "https://gomameshi.app/terms" }]);
+
+    expect(
+      profileLegalNotice(
+        "https://gomameshi.app",
+        { effectiveDate: "2027-02-01", targets: ["privacy"], summary: "要約" },
+        Date.parse("2027-01-20T12:00:00+09:00"),
+      )?.documents,
+    ).toEqual([{ label: "プライバシーポリシー", url: "https://gomameshi.app/privacy" }]);
+  });
+
+  it("carries siteOrigin in mcpAuthInfo only for saas users", () => {
+    const auth = {
+      token: "tok",
+      clientId: "cli",
+      audience: "https://gomameshi.app/mcp",
+      scope: ["read"],
+      expiresAt: 123,
+    };
+    const saasInfo = mcpAuthInfo(auth, { userId: "u-1", saas: { origin: "https://gomameshi.app" } });
+    expect(saasInfo.extra).toEqual({
+      props: { userId: "u-1" },
+      siteOrigin: "https://gomameshi.app",
+    });
+
+    const selfhostInfo = mcpAuthInfo(auth, { userId: "selfhost" });
+    expect(selfhostInfo.extra).toEqual({ props: { userId: "selfhost" } });
+    expect("siteOrigin" in (selfhostInfo.extra ?? {})).toBe(false);
+  });
+
+  it("advertises notice guidance in get_profile tool description and includes/omits notice in response", async () => {
+    expect(LEGAL_REVISION_NOTICE).toBeNull();
+
+    // Helper that invokes the real MCP handler against UserDb SQLite storage.
+    async function callMcp<T = Record<string, unknown>>(
+      method: string,
+      params: unknown,
+      legalNotice: LegalRevisionNotice | null,
+      nowMs: number,
+      saasOrigin?: string,
+    ): Promise<T> {
+      const stub = env.USER_DB.get(env.USER_DB.idFromName("selfhost"));
+      return runInDurableObject(stub, async (_instance, state) => {
+        const db = drizzle(state.storage, { schema });
+        const handler = createUserMcpHandler(db, { legalNotice, now: () => nowMs });
+        const authInfo = mcpAuthInfo(
+          {
+            token: "tok",
+            clientId: "cli",
+            audience: "https://gomameshi.app/mcp",
+            scope: ["read"],
+          },
+          saasOrigin ? { userId: "u-test", saas: { origin: saasOrigin } } : { userId: "selfhost" },
+        );
+        const res = await handler.fetch(
+          new Request("https://test.example/mcp", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              "mcp-protocol-version": "2025-06-18",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method,
+              params,
+            }),
+          }),
+          { authInfo },
+        );
+        expect(res.status).toBe(200);
+        const body = await res.text();
+        const msg = (
+          res.headers.get("content-type")?.includes("text/event-stream")
+            ? body
+                .split("\n")
+                .filter((l) => l.startsWith("data:"))
+                .map((l) => JSON.parse(l.slice(5)))
+                .find((m) => "result" in m || "error" in m)
+            : JSON.parse(body)
+        ) as { result: T };
+        return msg.result;
+      });
+    }
+
+    async function callGetProfile(
+      legalNotice: LegalRevisionNotice | null,
+      nowMs: number,
+      saasOrigin?: string,
+    ): Promise<Record<string, unknown>> {
+      const result = await callMcp<{ content: Array<{ text: string }>; isError?: boolean }>(
+        "tools/call",
+        { name: "get_profile", arguments: {} },
+        legalNotice,
+        nowMs,
+        saasOrigin,
+      );
+      expect(result.isError).not.toBe(true);
+      return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+    }
+
+    const listResult = await callMcp<{ tools: Array<{ name: string; description?: string }> }>(
+      "tools/list",
+      {},
+      null,
+      Date.parse("2027-01-15T12:00:00+09:00"),
+      "https://gomameshi.app",
+    );
+    const getProfileTool = listResult.tools.find((t) => t.name === "get_profile");
+    expect(getProfileTool?.description).toContain("notice");
+    expect(getProfileTool?.description).toContain("その会話で一度だけ利用者に伝える");
+
+    // 1. Active upcoming notice in saas mode -> includes `notice` alongside targets and notes.
+    const upcoming = await callGetProfile(
+      sampleNotice,
+      Date.parse("2027-01-15T12:00:00+09:00"),
+      "https://gomameshi.app",
+    );
+    expect(upcoming.targets).toBeTruthy();
+    expect(upcoming.notes).toBeTruthy();
+    expect(upcoming.notice).toEqual({
+      effectiveDate: "2027-02-01",
+      phase: "upcoming",
+      summary: sampleNotice.summary,
+      documents: [
+        { label: "利用規約", url: "https://gomameshi.app/terms" },
+        { label: "プライバシーポリシー", url: "https://gomameshi.app/privacy" },
+      ],
+    });
+
+    // 2. Effective phase within the 30-day window -> phase switches to "effective".
+    const effective = await callGetProfile(
+      sampleNotice,
+      Date.parse("2027-03-03T23:59:59+09:00"),
+      "https://gomameshi.app",
+    );
+    expect(effective.notice).toMatchObject({
+      effectiveDate: "2027-02-01",
+      phase: "effective",
+      summary: sampleNotice.summary,
+    });
+
+    // 3. Past the 30-day display window -> `notice` field is omitted.
+    const expired = await callGetProfile(
+      sampleNotice,
+      Date.parse("2027-03-04T00:00:00+09:00"),
+      "https://gomameshi.app",
+    );
+    expect("notice" in expired).toBe(false);
+
+    // 4. Notice cleared (`null`) during active window -> `notice` field is omitted.
+    const cleared = await callGetProfile(
+      null,
+      Date.parse("2027-01-15T12:00:00+09:00"),
+      "https://gomameshi.app",
+    );
+    expect("notice" in cleared).toBe(false);
+
+    // 5. Selfhost mode (no saas origin) -> `notice` is never surfaced because /terms and /privacy do not exist.
+    const selfhost = await callGetProfile(
+      sampleNotice,
+      Date.parse("2027-01-15T12:00:00+09:00"),
+    );
+    expect("notice" in selfhost).toBe(false);
   });
 });

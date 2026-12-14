@@ -16,6 +16,7 @@ import OAuthProvider, {
   type OAuthProviderOptions,
   type OAuthResourceContext,
 } from "@cloudflare/workers-oauth-provider";
+import type { AuthInfo } from "@modelcontextprotocol/server";
 import { env as globalEnv } from "cloudflare:workers";
 import { getAccount, isAccountId, type Account } from "./accounts";
 import { jstDay, recordActivity } from "./activity";
@@ -93,6 +94,22 @@ async function billingGate(
   };
 }
 
+export function mcpAuthInfo(
+  auth: OAuthResourceContext<AuthProps>["auth"],
+  user: { userId: string; saas?: { origin: string } },
+): AuthInfo {
+  return {
+    token: auth.token,
+    clientId: auth.clientId ?? "unknown",
+    scopes: auth.scope,
+    expiresAt: auth.expiresAt,
+    extra: {
+      props: { userId: user.userId } satisfies AuthProps,
+      ...(user.saas ? { siteOrigin: user.saas.origin } : {}),
+    },
+  };
+}
+
 const mcpApi = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { auth, props } = ctx as OAuthResourceContext<AuthProps>;
@@ -121,13 +138,7 @@ const mcpApi = {
       }
     }
     const stub = env.USER_DB.get(env.USER_DB.idFromName(userId));
-    return stub.handleMcp(request, {
-      token: auth.token,
-      clientId: auth.clientId ?? "unknown",
-      scopes: auth.scope,
-      expiresAt: auth.expiresAt,
-      extra: { props: { userId } satisfies AuthProps },
-    });
+    return stub.handleMcp(request, mcpAuthInfo(auth, user));
   },
 };
 

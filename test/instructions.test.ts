@@ -10,12 +10,16 @@ describe("meal-logging rules", () => {
   it("keeps the instructions short, since every MCP session sends them", () => {
     // 1,546 characters before GitHub #22; tool-specific steps live in the
     // tool descriptions instead.
-    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(850);
+    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(900);
   });
 
   it("says when to record at once and when to confirm first (GitHub #20)", () => {
     expect(INSTRUCTIONS).toMatch(/すぐ記録: .*exact か close/);
     expect(INSTRUCTIONS).toMatch(/先に内訳を示して確認: 写真からの推定、weak か none/);
+  });
+
+  it("tells the AI to relay get_profile notice once per conversation", () => {
+    expect(INSTRUCTIONS).toMatch(/notice.*その会話で一度だけ/);
   });
 
   it("never asks for sensitive health information", () => {
