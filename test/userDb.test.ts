@@ -193,6 +193,13 @@ describe("UserDb", () => {
     expect(diffFingerprints(fingerprint(snapshot.tables), fingerprint(copy.tables))).toEqual([]);
     expect(copy.tables).toEqual(snapshot.tables);
 
+    // Streaming round-trip matches exportAll/importSnapshot identically.
+    const stream = await stubOf("export-src").exportJsonStream();
+    const streamSummary = await stubOf("export-stream-dst").importSnapshotStream(stream);
+    expect(streamSummary.rows.meal_logs).toBe(1);
+    const streamCopy = await stubOf("export-stream-dst").exportAll();
+    expect(streamCopy.tables).toEqual(snapshot.tables);
+
     // A non-empty object refuses, and a bad row rolls the whole import back.
     // (Called in the object: errors crossing the test harness's RPC wrapper
     // are reported as unhandled rejections.)

@@ -29,6 +29,16 @@ import { applyUserMigrations, USER_TABLES, type UserTable } from "./userMigratio
 /** The one object a self-hosted deployment uses for its single user. */
 export const SELFHOST_USER = "selfhost";
 
+/** Rows fetched per SQLite page while streaming an export. */
+export const EXPORT_PAGE_SIZE = 500;
+
+export interface ExportOptions {
+  /** Defaults to true. Set false for user-facing /account/export. */
+  includeAuditLogs?: boolean;
+  /** ISO timestamp to embed in the snapshot's createdAt field. */
+  createdAt?: string;
+}
+
 function isSelfhostObject(id: DurableObjectId, env: Env): boolean {
   return id.name != null
     ? id.name === SELFHOST_USER
@@ -64,25 +74,54 @@ export class UserDb extends DurableObject<Env> {
     return this.mcp.fetch(request, { authInfo });
   }
 
-  /** Every row of every user table, for backups and the user's own download. */
-  async exportAll(): Promise<UserSnapshot> {
+  /** Every row of every user table, for small snapshots and tests. */
+  async exportAll(options?: ExportOptions): Promise<UserSnapshot> {
+    const includeAuditLogs = options?.includeAuditLogs ?? true;
+    const createdAt = options?.createdAt ?? new Date().toISOString();
     const tables = emptyTables();
-    for (const t of USER_TABLES) tables[t] = this.rowsOf(t);
-    const sequences: UserSnapshot["sequences"] = {};
-    for (const r of this.ctx.storage.sql
-      .exec<{ name: string; seq: number }>("SELECT name, seq FROM sqlite_sequence")
-      .toArray()) {
-      if ((USER_TABLES as readonly string[]).includes(r.name)) {
-        sequences[r.name as UserTable] = r.seq;
-      }
+    for (const t of USER_TABLES) {
+      if (t === "audit_logs" && !includeAuditLogs) continue;
+      tables[t] = this.rowsOf(t);
     }
     return {
       format: SNAPSHOT_FORMAT,
       version: 1,
-      createdAt: new Date().toISOString(),
+      createdAt,
       tables,
-      sequences,
+      sequences: this.readSequences(includeAuditLogs),
     };
+  }
+
+  /**
+   * Streams the snapshot JSON table-by-table in `EXPORT_PAGE_SIZE` rowid pages,
+   * so exports bypass the Durable Object RPC 32 MiB single-value limit and keep
+   * peak memory bounded in both the DO and the calling Worker.
+   */
+  async exportJsonStream(options?: ExportOptions): Promise<ReadableStream<Uint8Array>> {
+    const iter = this.generateExportChunks(options);
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const next = iter.next();
+        if (next.done) {
+          controller.close();
+        } else {
+          controller.enqueue(next.value);
+        }
+      },
+    });
+  }
+
+  /** Row counts per user table, without transferring row payloads. */
+  async tableCounts(options?: { includeAuditLogs?: boolean }): Promise<Record<UserTable, number>> {
+    const includeAuditLogs = options?.includeAuditLogs ?? true;
+    const counts = {} as Record<UserTable, number>;
+    for (const t of USER_TABLES) {
+      counts[t] =
+        t === "audit_logs" && !includeAuditLogs
+          ? 0
+          : this.ctx.storage.sql.exec<{ n: number }>(`SELECT count(*) AS n FROM "${t}"`).one().n;
+    }
+    return counts;
   }
 
   /**
@@ -95,6 +134,15 @@ export class UserDb extends DurableObject<Env> {
     return this.importSync(snapshot);
   }
 
+  /**
+   * Same as `importSnapshot()`, accepting a JSON byte stream so large
+   * object-to-object copies bypass the DO RPC 32 MiB argument limit.
+   */
+  async importSnapshotStream(stream: ReadableStream<Uint8Array>): Promise<ImportSummary> {
+    const snapshot = (await new Response(stream).json()) as UserSnapshot;
+    return this.importSync(snapshot);
+  }
+
   /** Deletes everything this object stores. Do not call it again afterwards. */
   async purgeAll(): Promise<void> {
     this.purged = true;
@@ -102,6 +150,64 @@ export class UserDb extends DurableObject<Env> {
   }
 
   // ------------------------------------------------------------------ internals
+
+  private readSequences(includeAuditLogs: boolean): UserSnapshot["sequences"] {
+    const sequences: UserSnapshot["sequences"] = {};
+    for (const r of this.ctx.storage.sql
+      .exec<{ name: string; seq: number }>("SELECT name, seq FROM sqlite_sequence")
+      .toArray()) {
+      if (r.name === "audit_logs" && !includeAuditLogs) continue;
+      if ((USER_TABLES as readonly string[]).includes(r.name)) {
+        sequences[r.name as UserTable] = r.seq;
+      }
+    }
+    return sequences;
+  }
+
+  private *generateExportChunks(options?: ExportOptions): Generator<Uint8Array> {
+    const includeAuditLogs = options?.includeAuditLogs ?? true;
+    const createdAt = options?.createdAt ?? new Date().toISOString();
+    const encoder = new TextEncoder();
+
+    yield encoder.encode(
+      `{"format":${JSON.stringify(SNAPSHOT_FORMAT)},"version":1,"createdAt":${JSON.stringify(createdAt)},"tables":{`,
+    );
+
+    for (let i = 0; i < USER_TABLES.length; i++) {
+      const table = USER_TABLES[i]!;
+      const prefix = i === 0 ? "" : ",";
+      if (table === "audit_logs" && !includeAuditLogs) {
+        yield encoder.encode(`${prefix}${JSON.stringify(table)}:[]`);
+        continue;
+      }
+      yield encoder.encode(`${prefix}${JSON.stringify(table)}:[`);
+      let cursor = 0;
+      let firstRow = true;
+      for (;;) {
+        const rows = this.ctx.storage.sql
+          .exec(
+            `SELECT rowid AS __export_rowid, * FROM "${table}" WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+            cursor,
+            EXPORT_PAGE_SIZE,
+          )
+          .toArray() as Array<Row & { __export_rowid: number }>;
+        if (rows.length === 0) break;
+        let chunk = "";
+        for (const row of rows) {
+          const { __export_rowid: rowid, ...rest } = row;
+          chunk += firstRow ? JSON.stringify(rest) : `,${JSON.stringify(rest)}`;
+          firstRow = false;
+          cursor = Number(rowid);
+        }
+        yield encoder.encode(chunk);
+        if (rows.length < EXPORT_PAGE_SIZE) break;
+      }
+      yield encoder.encode("]");
+    }
+
+    const sequences = this.readSequences(includeAuditLogs);
+    yield encoder.encode(`},"sequences":${JSON.stringify(sequences)}}`);
+  }
 
   private rowsOf(table: UserTable): Row[] {
     return this.ctx.storage.sql

@@ -453,16 +453,25 @@ export async function adminImportAccountData(
     return { ok: false, kind: anyRow ? "account_unavailable" : "not_found" };
   }
 
-  const snapshot =
-    source.kind === "snapshot"
-      ? source.snapshot
-      : await users.get(users.idFromName(source.name)).exportAll();
-  const sourceRows = totalRows(snapshot);
-  if (sourceRows === 0) return { ok: false, kind: "source_empty" };
+  const targetStub = users.get(users.idFromName(accountId));
+  let sourceRows: number;
+  if (source.kind === "snapshot") {
+    sourceRows = totalRows(source.snapshot);
+    if (sourceRows === 0) return { ok: false, kind: "source_empty" };
+  } else {
+    const counts = await users.get(users.idFromName(source.name)).tableCounts();
+    sourceRows = Object.values(counts).reduce((n, c) => n + c, 0);
+    if (sourceRows === 0) return { ok: false, kind: "source_empty" };
+  }
 
   let summary: ImportSummary;
   try {
-    summary = await users.get(users.idFromName(accountId)).importSnapshot(snapshot);
+    if (source.kind === "snapshot") {
+      summary = await targetStub.importSnapshot(source.snapshot);
+    } else {
+      const stream = await users.get(users.idFromName(source.name)).exportJsonStream();
+      summary = await targetStub.importSnapshotStream(stream);
+    }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     const kind = /not empty/.test(message)
