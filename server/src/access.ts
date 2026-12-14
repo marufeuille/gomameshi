@@ -5,15 +5,63 @@
 // it by any other route (workers.dev, a misconfigured Access policy) is
 // refused. With ACCESS_TEAM_DOMAIN or ACCESS_AUD unset, every request is
 // refused: the app fails closed until Access is configured.
+//
+// A valid token is not enough on its own. It only says Access let the browser
+// through, and the policy Access checked is a snapshot of the account's
+// Super Administrators taken by scripts/ensure-access.mjs at the last deploy:
+// someone removed from the Cloudflare account keeps passing it until the next
+// one. So the Worker also matches the identity in the token against its own
+// owner allowlist (ACCESS_ALLOWED_SUBS / ACCESS_ALLOWED_EMAILS), which only a
+// deliberate configuration change can widen. An empty allowlist allows nobody.
 
 export interface AccessConfig {
   teamDomain: string; // "<team>.cloudflareaccess.com" or just "<team>"
   aud: string;
+  /** Who may act as the owner. Empty lists refuse everyone. */
+  allowed: AccessAllowlist;
 }
 
 export interface AccessIdentity {
   email: string | null;
   sub: string;
+}
+
+/** The identities that count as the owner, as the Access token names them. */
+export interface AccessAllowlist {
+  /** Access `sub` values (one per identity, stable across email changes). */
+  subs: string[];
+  /** Email addresses, lowercased. */
+  emails: string[];
+}
+
+function splitList(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Reads the owner allowlist from the environment. Unset means nobody. */
+export function accessAllowlist(env: {
+  ACCESS_ALLOWED_SUBS?: string;
+  ACCESS_ALLOWED_EMAILS?: string;
+}): AccessAllowlist {
+  return {
+    subs: splitList(env.ACCESS_ALLOWED_SUBS),
+    emails: splitList(env.ACCESS_ALLOWED_EMAILS).map((s) => s.toLowerCase()),
+  };
+}
+
+function isEmptyAllowlist(allowed: AccessAllowlist): boolean {
+  return allowed.subs.length === 0 && allowed.emails.length === 0;
+}
+
+/** Whether this identity is on the allowlist. Fails closed when it is empty. */
+export function isAllowedIdentity(identity: AccessIdentity, allowed: AccessAllowlist): boolean {
+  if (isEmptyAllowlist(allowed)) return false;
+  if (allowed.subs.includes(identity.sub)) return true;
+  const email = identity.email?.trim().toLowerCase();
+  return !!email && allowed.emails.includes(email);
 }
 
 interface Jwk {
@@ -79,7 +127,8 @@ function decodeJson(part: string): Record<string, unknown> {
 
 /**
  * Returns the identity in a valid Access token, or null when the token
- * is missing, malformed, expired, for another app, or badly signed.
+ * is missing, malformed, expired, for another app, badly signed, or for
+ * someone who is not on the owner allowlist.
  */
 export async function verifyAccessJwt(
   token: string | null | undefined,
@@ -88,6 +137,8 @@ export async function verifyAccessJwt(
   nowSec: number = Math.floor(Date.now() / 1000),
 ): Promise<AccessIdentity | null> {
   if (!token || !config.teamDomain || !config.aud) return null;
+  // No allowlist, no owner: refuse before fetching anything.
+  if (isEmptyAllowlist(config.allowed)) return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [h, p, sig] = parts as [string, string, string];
@@ -129,10 +180,14 @@ export async function verifyAccessJwt(
   if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) return null;
   if (typeof payload.sub !== "string") return null;
 
-  return {
+  const identity: AccessIdentity = {
     sub: payload.sub,
     email: typeof payload.email === "string" ? payload.email : null,
   };
+  // Access vouches for who this is; the allowlist decides whether they are
+  // the owner. A stale Access policy alone is not authorization.
+  if (!isAllowedIdentity(identity, config.allowed)) return null;
+  return identity;
 }
 
 /** Test hook: forget cached signing keys. */

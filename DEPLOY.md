@@ -90,11 +90,31 @@ API トークンの権限:
 
 | 対象 | 守るもの |
 | --- | --- |
-| production（selfhost） | `<MCP のホスト>/authorize` だけ。同意画面の本人確認。Worker 側も Access の JWT を検証する（`server/src/access.ts`） |
+| production（selfhost） | `<MCP のホスト>/authorize` だけ。同意画面の本人確認。Worker 側も Access の JWT を検証し、下の owner allowlist と突き合わせる（`server/src/access.ts`） |
 | production（saas） | なし。Google でサインインするので、`/authorize` を Access に入れると全利用者が締め出される |
 | dev | ホスト全体。ただし機械が叩くパスは bypass で開ける |
 
 Zero Trust の初期設定（チーム名の作成）だけはダッシュボードで1回必要。selfhost でそれが無いあいだは同意画面が全員を拒否する（どの AI も接続できない）。できた Access のチーム名と AUD は `wrangler deploy --var` で Worker に渡す（selfhost でのみ使う）。
+
+#### owner allowlist（selfhost のみ・必須）
+
+Access ポリシーの include リストは**デプロイ時点のスナップショット**で、`scripts/ensure-access.mjs` が実行されたときの Super Administrator のメールアドレスを並べたもの。定期的に引き直さないので、Cloudflare 側でメンバーを外しても**次のデプロイまではそのポリシーで Access を通れてしまう**。
+
+そこで Worker 側は、Access の JWT の署名・AUD・期限を確かめたうえで、**その人が owner 本人かどうか**を自前の allowlist で突き合わせる（`server/src/access.ts`）。ポリシーが古くても、allowlist に無い identity は同意画面に入れない。
+
+| 名前 | 中身 |
+|---|---|
+| `ACCESS_ALLOWED_EMAILS` | owner のメールアドレス。カンマ区切り。大文字小文字は無視する |
+| `ACCESS_ALLOWED_SUBS` | owner の Access `sub`（identity ごとの不変 ID）。カンマ区切り。完全一致 |
+
+```sh
+bunx wrangler secret put ACCESS_ALLOWED_EMAILS
+```
+
+- **どちらも未設定のあいだ、同意画面は全員を拒否する**（fail closed）。Access を通っていても、新しいクライアントは1つも認可できない。
+- `wrangler.jsonc` に直書きしない（公開リポジトリにメールアドレスを置かない）。シークレットとして入れる。
+- Access ポリシーと違って自動では更新されない。**これは意図的**で、自動で引き直すとポリシーと同じスナップショットになり、二重のゲートにならない。メールアドレスを変えたときだけ入れ直す。
+- メールは `sub` より読みやすいが、Access 側でメールが変わると通らなくなる。長く使うなら `ACCESS_ALLOWED_SUBS`（JWT の `sub`）のほうが安定する。
 
 **Access に入れてはいけないパス**: `/mcp`・`/token`・`/register`・`/.well-known/*`・`/webhooks/stripe`。AI クライアントのサーバーと Stripe がブラウザなしで叩くので、入れると OAuth と Webhook が通らない。
 
@@ -106,7 +126,7 @@ Zero Trust の初期設定（チーム名の作成）だけはダッシュボー
 
 Worker 単位の Access（`destinations` の `type: "worker"`）は使わない。`/mcp` ごと塞がるうえ、Worker 単位のポリシーは WebSocket を 403 にする。
 
-CI では `deploy-dev` ジョブの `Ensure Cloudflare Access protects dev` が実行する。`continue-on-error: true` なのでデプロイ自体は止まらないが、**初回は必ずジョブの注釈（`::error::`）を確認すること**。ここが黙って失敗していると、守れているつもりで dev が公開されたままになる。API トークンに Zero Trust（Access）の権限が要る。
+CI では `deploy-dev` ジョブの `Ensure Cloudflare Access protects dev` が実行する。dev は saas モードで Worker 自身は Access の JWT を見ないので、**この Access アプリケーションだけが唯一のゲート**。だからこのステップが失敗したらデプロイもしない（`continue-on-error` は付けていない）。API トークンに Zero Trust（Access）の権限が要る。
 
 補助として dev だけ `X-Robots-Tag: noindex, nofollow` を返す（`env.dev.vars` の `SITE_NOINDEX`）。本番の vars には置かないので本番には付かない。
 
