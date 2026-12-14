@@ -80,7 +80,7 @@ export function saasLanding(env: AppEnv): Response {
       <span class="hero-h1-line">AI に話しかけるだけの、</span>
       <span class="hero-h1-line">PFC 食事ログ。</span>
     </h1>
-    <p class="hero-lead">専用のアプリや入力画面はありません。普段使っている Claude や ChatGPT に食事の写真や内容を送るだけで、品目の整理・栄養計算・日ごとの集計まで会話の中で完結します。</p>
+    <p class="hero-lead">専用のアプリや入力画面はありません。普段使っている Claude や ChatGPT に食事の写真や内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。</p>
     <div class="hero-actions">
       <a href="/auth/google?return_to=%2Faccount" class="btn btn-primary">Google で始める（14日間無料）</a>
       <a href="/account" class="btn btn-soft">登録済みの方（アカウント画面）</a>
@@ -149,7 +149,7 @@ export function saasLanding(env: AppEnv): Response {
         </div>
       </div>
       <div class="chat-caption">
-        <span>日本食品標準成分表（八訂）増補2023 に基づきサーバーが計算</span>
+        <span>品目と量は AI の推定、栄養値は日本食品標準成分表（八訂）増補2023年の値から計算しています</span>
         <a href="${GITHUB_REPO_URL}" class="chat-caption-link" rel="noopener noreferrer">
           <span>GitHub</span>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -174,7 +174,7 @@ export function saasLanding(env: AppEnv): Response {
       <span>FEATURES</span>
     </div>
     <h2 class="section-heading">特徴</h2>
-    <p class="section-intro">品目の整理は AI、栄養計算とデータ保管はサーバーが担当します。</p>
+    <p class="section-intro">品目と量を推定するのは AI、栄養の計算とデータの保管はごまめしの役目です。</p>
   </div>
   <div class="features-grid">
     <article class="feature-card">
@@ -184,7 +184,7 @@ export function saasLanding(env: AppEnv): Response {
         <path d="M10 10h4"/>
       </svg>
       <h3 class="feature-title">AI に話しかけるだけ</h3>
-      <p class="feature-body">食事の写真やテキストを送ると、AI が品目と量を整理して記録します。どの対応 AI からつないでも同じ記録を読み書きできます。</p>
+      <p class="feature-body">食事の写真やテキストを送ると、AI が品目と量を推定して記録します。どの対応 AI からつないでも同じ記録を読み書きできます。</p>
     </article>
     <article class="feature-card">
       <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -193,8 +193,8 @@ export function saasLanding(env: AppEnv): Response {
         <line x1="8" y1="13" x2="16" y2="13"/>
         <line x1="8" y1="17" x2="13" y2="17"/>
       </svg>
-      <h3 class="feature-title">公的成分表に基づくサーバー計算</h3>
-      <p class="feature-body">日本食品標準成分表（八訂）増補2023（約2,500品目）を共有マスタとして内蔵し、栄養値はすべてサーバーが計算します。AI は数値を作りません。</p>
+      <h3 class="feature-title">栄養値は AI が作らない</h3>
+      <p class="feature-body">日本食品標準成分表（八訂）増補2023年（約2,500品目）を共有マスタとして内蔵し、栄養値はその値と量から計算します。市販品や外食も、栄養成分表示などをもとに登録すれば同じように扱えます。AI が担うのは品目と量の推定までで、数値そのものを作ることはありません。</p>
     </article>
     <article class="feature-card">
       <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -203,7 +203,7 @@ export function saasLanding(env: AppEnv): Response {
         <line x1="12" y1="15" x2="12" y2="3"/>
       </svg>
       <h3 class="feature-title">データ分離と持ち出し</h3>
-      <p class="feature-body">利用者ごとに独立したデータベース（Cloudflare Durable Objects）で保管します。いつでも全データを JSON で書き出し、即時退会できます。</p>
+      <p class="feature-body">利用者ごとに独立したデータベース（Cloudflare Durable Objects）で保管します。全データはいつでも JSON で書き出せます。退会はその場で反映されます。</p>
     </article>
     <article class="feature-card">
       <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -281,14 +281,14 @@ export function saasLanding(env: AppEnv): Response {
   <div class="pricing-grid">
     <div class="price-card">
       <div class="price-row">
-        <span class="price-plan">クラウド版</span>
+        <span class="price-plan">ホスティング版</span>
         <span class="price-amount">${escapeHtml(price)}</span>
       </div>
       <p class="price-desc"><strong>無料トライアル</strong>: 初回登録から 14 日間無料（クレジットカード登録不要・自動課金なし）。</p>
       <p class="price-desc"><strong>有料プラン</strong>: ${escapeHtml(price)}／毎月自動更新。最低利用期間はなく、アカウント画面からいつでも解約できます。</p>
     </div>
     <div class="pricing-terms">
-      <p><strong>トライアル中の申し込み</strong>: 残り期間が 48 時間以上あれば残りの無料期間を引き継ぎます（終了後に課金開始）。</p>
+      <p><strong>トライアル中の申し込み</strong>: 残り期間が 48 時間以上あれば残りの無料期間を引き継ぎ、トライアル終了時に初回課金が始まります。48 時間未満のときは、お申し込み時に初回課金が始まり、残りの無料期間は終了します。</p>
       <p><strong>終了後のデータ保管</strong>: トライアル終了後は 30 日間、有料プラン解約後は 90 日間保管します。退会時は即時に削除します。</p>
       <p><strong>いつでも書き出し</strong>: アカウント画面から全データを JSON 形式でダウンロードできます。</p>
     </div>
@@ -325,7 +325,7 @@ export function saasLanding(env: AppEnv): Response {
     {
       layout: "landing",
       description:
-        "Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。普段使っている AI に食事の内容を送るだけで、品目の整理・栄養計算・日ごとの集計まで会話の中で完結します。",
+        "Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。普段使っている AI に食事の内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。",
     },
   );
 }
