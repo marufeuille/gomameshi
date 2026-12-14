@@ -14,8 +14,9 @@
 //            sessions, and the account page's fan-out of client-metadata
 //            fetches
 //   does not stop someone farming free trials patiently from many addresses
-//            over days. The trial is keyed by HMAC(Google sub), so that needs
-//            Turnstile or a second fingerprint, not a rate limit (GOMA-230).
+//            over days. The trial is keyed by HMAC(Google sub), which a rate
+//            limit cannot reach; the Turnstile challenge in front of sign-in
+//            is what covers that (server/src/turnstile.ts).
 //
 // Two caveats from the platform, both deliberate:
 //   - Cloudflare counts per location, not globally, so the real ceiling is

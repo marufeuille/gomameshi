@@ -41,7 +41,7 @@ export function saasPage(
   body: string,
   status = 200,
   headers?: HeadersInit,
-  opts?: { wide?: boolean; layout?: PageLayout; description?: string },
+  opts?: { wide?: boolean; layout?: PageLayout; description?: string; csp?: string },
 ): Response {
   return page(title, body, status, headers, {
     wide: opts?.wide,
@@ -49,6 +49,7 @@ export function saasPage(
     header: saasHeader(),
     footer: saasFooter(),
     description: opts?.description,
+    csp: opts?.csp,
   });
 }
 

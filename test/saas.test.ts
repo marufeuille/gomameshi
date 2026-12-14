@@ -1,6 +1,7 @@
 // saas mode: Google sign-in, sessions, the consent page behind a session,
-// and /mcp keyed by account id. Google is replaced by a fake that signs ID
-// tokens with a test key; everything else is the real Worker.
+// and /mcp keyed by account id. Google and Turnstile's siteverify are
+// replaced by fakes (Google signs ID tokens with a test key); everything
+// else is the real Worker.
 
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
@@ -16,6 +17,10 @@ const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
 const CLIENT_ID = "test-client.apps.googleusercontent.com";
 const PEPPER = "p".repeat(48);
 const SESSION_SECRET = "s".repeat(48);
+// Turnstile's published always-passes test pair. siteverify is faked below,
+// so these only have to travel through the config and into the page.
+const SITE_KEY = "1x00000000000000000000AA";
+const TURNSTILE_SECRET = "1x0000000000000000000000000000000AA";
 
 const saasEnv = {
   ...env,
@@ -24,6 +29,8 @@ const saasEnv = {
   GOOGLE_CLIENT_SECRET: "google-secret",
   SESSION_SECRET,
   TRIAL_HASH_PEPPER: PEPPER,
+  TURNSTILE_SITE_KEY: SITE_KEY,
+  TURNSTILE_SECRET_KEY: TURNSTILE_SECRET,
   // Must be ignored in saas mode.
   ACCESS_DEV_BYPASS: "1",
 } as Env;
@@ -77,6 +84,22 @@ async function signIdToken(payload: Record<string, unknown>, privateKey = keys.p
   return `${head}.${body}.${b64url(sig)}`;
 }
 
+// -------------------------------------------------------- fake siteverify
+
+const SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+/** The one token the fake accepts. */
+const GOOD_TOKEN = "turnstile-token-ok";
+
+const passes = (form: URLSearchParams): Response =>
+  Response.json(
+    form.get("secret") === TURNSTILE_SECRET && form.get("response") === GOOD_TOKEN
+      ? { success: true, action: "signin", hostname: new URL(ORIGIN).hostname }
+      : { success: false, "error-codes": ["invalid-input-response"] },
+  );
+
+/** How the fake answers; a test replaces it to make verification fail. */
+let siteverify: (form: URLSearchParams) => Response | Promise<Response> = passes;
+
 const realFetch = globalThis.fetch;
 
 beforeAll(async () => {
@@ -88,6 +111,7 @@ beforeAll(async () => {
   const jwk = (await crypto.subtle.exportKey("jwk", keys.publicKey)) as JsonWebKey;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input instanceof Request ? input.url : input);
+    if (url === SITEVERIFY_URL) return siteverify(new URLSearchParams(String(init?.body)));
     if (url === GOOGLE_CERTS_URL) return Response.json({ keys: [{ ...jwk, kid: "g1" }] });
     if (url === GOOGLE_TOKEN_URL) {
       const form = new URLSearchParams(String(init?.body));
@@ -122,12 +146,47 @@ afterAll(() => {
   vi.restoreAllMocks();
 });
 
-beforeEach(() => clearGoogleKeyCache());
+beforeEach(() => {
+  clearGoogleKeyCache();
+  siteverify = passes;
+});
 
-/** Follows /auth/google to the fake Google and returns its redirect back to us. */
+/**
+ * The Turnstile challenge that stands in front of Google: renders the
+ * widget, then posts its token back. Returns what the POST answered.
+ */
+async function passChallenge(jar: Jar, returnTo = "/account", token: string | null = GOOD_TOKEN): Promise<Response> {
+  const gate = await call(`/auth/google?${new URLSearchParams({ return_to: returnTo })}`, {
+    headers: { cookie: jar.header() },
+  });
+  expect(gate.status).toBe(200);
+  const html = await gate.text();
+  expect(html).toContain(`data-sitekey="${SITE_KEY}"`);
+  expect(html).toContain('data-action="signin"');
+  expect(html).toContain('name="return_to"');
+  // Nothing is started by showing the page: no sign-in state yet.
+  expect(cookiesOf(gate).has("__Host-google-signin")).toBe(false);
+
+  const body = new URLSearchParams({ return_to: returnTo });
+  if (token !== null) body.set("cf-turnstile-response", token);
+  return jar.take(
+    await call("/auth/google", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: jar.header(),
+        origin: ORIGIN,
+        "sec-fetch-site": "same-origin",
+      },
+      body,
+    }),
+  );
+}
+
+/** Solves the challenge, follows on to the fake Google, and returns its redirect back to us. */
 async function startSignIn(jar: Jar, returnTo = "/account") {
-  const start = jar.take(await call(`/auth/google?${new URLSearchParams({ return_to: returnTo })}`, { headers: { cookie: jar.header() } }));
-  expect(start.status).toBe(302);
+  const start = await passChallenge(jar, returnTo);
+  expect(start.status).toBe(303);
   const google = new URL(start.headers.get("location")!);
   expect(`${google.origin}${google.pathname}`).toBe(GOOGLE_AUTH_URL);
   expect(google.searchParams.get("scope")).toBe("openid");
@@ -522,6 +581,157 @@ describe("OAuth + MCP in saas mode", () => {
       body: form,
     });
     expect(cross.status).toBe(403);
+  });
+});
+
+describe("the Turnstile challenge in front of sign-in", () => {
+  /** Posts to /auth/google directly, with whatever headers the test wants. */
+  const post = (body: URLSearchParams, headers: Record<string, string> = {}, withEnv: Env = saasEnv) =>
+    call(
+      "/auth/google",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: ORIGIN,
+          "sec-fetch-site": "same-origin",
+          ...headers,
+        },
+        body,
+      },
+      withEnv,
+    );
+
+  const good = () => new URLSearchParams({ return_to: "/account", "cf-turnstile-response": GOOD_TOKEN });
+
+  it("shows the widget instead of sending anyone to Google, and loosens the policy for it alone", async () => {
+    const res = await call("/auth/google?return_to=%2Faccount");
+    expect(res.status).toBe(200);
+    const csp = res.headers.get("content-security-policy")!;
+    // The widget's own origin, and nothing else, may run script and frame.
+    expect(csp).toContain("script-src https://challenges.cloudflare.com");
+    expect(csp).toContain("frame-src https://challenges.cloudflare.com");
+    expect(csp).toContain("connect-src https://challenges.cloudflare.com");
+    expect(csp).toContain("default-src 'none'");
+    // The widget needs no inline script of ours, so script-src allows none.
+    const scriptSrc = csp.split(";").find((d) => d.trim().startsWith("script-src"))!;
+    expect(scriptSrc).toBe(" script-src https://challenges.cloudflare.com");
+    // Other pages keep the policy that allows no script at all.
+    expect((await call("/")).headers.get("content-security-policy")).not.toContain("challenges.cloudflare.com");
+
+    const html = await res.text();
+    expect(html).toContain('src="https://challenges.cloudflare.com/turnstile/v0/api.js"');
+    expect(html).toContain('action="/auth/google"');
+    expect(html).not.toContain(TURNSTILE_SECRET);
+  });
+
+  it("keeps the return_to across the challenge, including the consent page's query", async () => {
+    const jar = new Jar();
+    const returnTo = "/authorize?response_type=code&client_id=abc&state=xyz";
+    const res = await passChallenge(jar, returnTo);
+    expect(res.status).toBe(303);
+    const google = new URL(res.headers.get("location")!);
+    expect(`${google.origin}${google.pathname}`).toBe(GOOGLE_AUTH_URL);
+    // It travels in the sealed cookie, not in the URL sent to Google.
+    expect(google.search).not.toContain("authorize");
+    expect(jar.cookies.has("__Host-google-signin")).toBe(true);
+  });
+
+  it("starts no sign-in without a token, and tells siteverify who to check", async () => {
+    let seen: URLSearchParams | null = null;
+    siteverify = (form) => {
+      seen = form;
+      return passes(form);
+    };
+
+    const none = await post(new URLSearchParams({ return_to: "/account" }));
+    expect(none.status).toBe(403);
+    expect(cookiesOf(none).has("__Host-google-signin")).toBe(false);
+    expect(await none.text()).toContain("確認できませんでした");
+    // A missing token is refused here, without asking Cloudflare at all.
+    expect(seen).toBeNull();
+
+    const ok = await post(good(), { "cf-connecting-ip": "203.0.113.9" });
+    expect(ok.status).toBe(303);
+    expect(seen!.get("response")).toBe(GOOD_TOKEN);
+    expect(seen!.get("secret")).toBe(TURNSTILE_SECRET);
+    expect(seen!.get("remoteip")).toBe("203.0.113.9");
+  });
+
+  it("refuses a token that is not ours: rejected, wrong action, wrong hostname, or too long", async () => {
+    const hostname = new URL(ORIGIN).hostname;
+    const cases: Array<[string, Response | (() => Response)]> = [
+      ["rejected", Response.json({ success: false, "error-codes": ["timeout-or-duplicate"] })],
+      ["another action", Response.json({ success: true, action: "contact", hostname })],
+      ["another hostname", Response.json({ success: true, action: "signin", hostname: "evil.example" })],
+      ["no hostname at all", Response.json({ success: true, action: "signin" })],
+    ];
+    for (const [label, answer] of cases) {
+      siteverify = () => (typeof answer === "function" ? answer() : answer.clone());
+      const res = await post(good());
+      expect(res.status, label).toBe(403);
+      expect(cookiesOf(res).has("__Host-google-signin"), label).toBe(false);
+    }
+
+    // A token longer than any real one never reaches siteverify.
+    siteverify = () => {
+      throw new Error("siteverify should not have been called");
+    };
+    const long = await post(new URLSearchParams({ return_to: "/account", "cf-turnstile-response": "x".repeat(2049) }));
+    expect(long.status).toBe(403);
+  });
+
+  it("fails closed when siteverify cannot be reached or answers nonsense", async () => {
+    for (const answer of [
+      () => {
+        throw new TypeError("network");
+      },
+      () => new Response("", { status: 503 }),
+      () => new Response("<html>not json</html>", { headers: { "content-type": "text/html" } }),
+    ]) {
+      siteverify = answer;
+      const res = await post(good());
+      expect(res.status).toBe(403);
+      expect(cookiesOf(res).has("__Host-google-signin")).toBe(false);
+    }
+  });
+
+  it("refuses a post from another site", async () => {
+    const res = await post(good(), { origin: "https://evil.example", "sec-fetch-site": "cross-site" });
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain("不正なリクエストです");
+    expect(cookiesOf(res).has("__Host-google-signin")).toBe(false);
+  });
+
+  it("does not challenge a browser that is already signed in", async () => {
+    const jar = new Jar();
+    await signIn(jar, "google-sub-turnstile-return");
+    const res = await call("/auth/google?return_to=%2Faccount", { headers: { cookie: jar.header() } });
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/account");
+
+    siteverify = () => {
+      throw new Error("siteverify should not have been called");
+    };
+    const posted = await post(good(), { cookie: jar.header() });
+    expect(posted.status).toBe(303);
+    expect(posted.headers.get("location")).toBe("/account");
+  });
+
+  it("refuses to sign anyone in while its settings are missing, rather than skip the check", async () => {
+    for (const env2 of [
+      { ...saasEnv, TURNSTILE_SITE_KEY: undefined },
+      { ...saasEnv, TURNSTILE_SECRET_KEY: "  " },
+    ] as unknown as Env[]) {
+      expect((await call("/auth/google?return_to=%2Faccount", {}, env2)).status).toBe(503);
+      const res = await post(good(), {}, env2);
+      expect(res.status).toBe(503);
+      expect(cookiesOf(res).has("__Host-google-signin")).toBe(false);
+    }
+    // The rest of the deployment keeps working: only sign-in is held back.
+    const noTurnstile = { ...saasEnv, TURNSTILE_SECRET_KEY: undefined } as unknown as Env;
+    expect((await call("/", {}, noTurnstile)).status).toBe(200);
+    expect((await call("/account", {}, noTurnstile)).status).toBe(302);
   });
 });
 

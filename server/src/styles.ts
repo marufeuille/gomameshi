@@ -394,6 +394,12 @@ button.deny:hover {
   margin: 16px 0;
 }
 
+/* Turnstile draws its own box inside this div; just give it room. */
+.cf-turnstile {
+  margin: 16px 0 0;
+  min-height: 65px;
+}
+
 /* Landing Hero */
 .hero {
   max-width: 1052px;
