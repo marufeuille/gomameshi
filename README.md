@@ -18,7 +18,7 @@ PFC（たんぱく質・脂質・炭水化物）を軸に毎日の食事を記�
 Google アカウントでサインインするだけで使えるホスティング版を準備しています（公開準備中。本番 URL は公開切り替え時にここへ案内します）。
 
 - 初回 14 日間無料トライアル（クレジットカード登録不要）、以降は月額制（いつでも解約・JSON 書き出し・退会が可能）
-- サインイン後、アカウント画面に表示される MCP URL を Claude・ChatGPT などの AI クライアントへ登録して使います
+- MCP サーバーの URL は全利用者で共通の 1 つです（アカウント画面にも表示されます）。Claude・ChatGPT などの AI クライアントにこの URL を登録し、画面の案内に沿ってサインインして許可すると使えます
 
 ### 自分で動かす（セルフホスト）
 
@@ -44,7 +44,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 
 | 種類 | ツール |
 |---|---|
-| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標と利用者のメモ）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
+| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標と利用者のメモ）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
 | 記録 | `log_meal`（食品×量／レシピ×人前／複合料理の構成要素）、`update_meal_log`、`delete_meal_log` |
 | マスタ | `create_food`、`update_food`、`delete_food`、`create_blend_food`、`create_recipe`、`update_recipe`、`delete_recipe` |
 | 目標など | `set_target`、`delete_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |
@@ -130,7 +130,7 @@ Google でのサインインと Stripe（テストモード）の課金を、手
 
 ## デプロイ
 
-`main` に入ると GitHub Actions が `wrangler deploy` する（UserDb のスキーマは起動時に自動で当たる）。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
+`main` にマージすると GitHub Actions が dev（Worker `gomameshi-dev`）へ自動でデプロイする。本番（Worker `gomameshi`）へは Actions の手動実行（`target: production`）でだけ出す。UserDb のスキーマは起動時に自動で当たる。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
 
 ## データについて
 

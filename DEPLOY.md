@@ -478,7 +478,7 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 
 ## AI からつなぐ
 
-MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI のコネクタ設定にこの URL を入れると、同意画面（Access でサインイン）を経て接続される。
+MCP サーバーの URL は `wrangler.jsonc` の `MCP_RESOURCE_URL`。各 AI のコネクタ設定にこの URL を入れると、同意画面を経て接続される。同意画面の本人確認は `APP_MODE` で違い、selfhost は Cloudflare Access、saas は Google でサインイン（ブラウザのセッション）。
 
 認可コードを返せる戻り先は次の3通り。
 

@@ -176,7 +176,7 @@
       "vars": {
         "APP_MODE": "saas",
         "MCP_RESOURCE_URL": "https://dev.gomameshi.app/mcp",
-        // dev だけ検索エンジンに載せない（X-Robots-Tag と /robots.txt）。本番には付けない。
+        // dev だけ検索エンジンに載せない（HTML 応答の X-Robots-Tag）。本番には付けない。
         "SITE_NOINDEX": "1",
         "ACCESS_TEAM_DOMAIN": "",
         "ACCESS_AUD": "",
