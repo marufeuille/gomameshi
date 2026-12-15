@@ -429,6 +429,39 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 
 通知先は外部サービスなので、`second_live_subscription` にはアカウント ID（`/account` の「お問い合わせ用 ID」と同じ値）が入る。手で解約する先を特定するのに要るため。送り先は自分だけが読めるチャンネルにすること。
 
+#### インフラ側の通知（Cloudflare と Stripe のダッシュボード）
+
+`ALERT_WEBHOOK_URL` はアプリが自分で気づける失敗だけを送る。攻撃・使いすぎによる課金（DoW）・決済の不正は、アプリの外で起きるので Cloudflare と Stripe の通知で拾う。どれもダッシュボードの設定だけで済み、コードは要らない。
+
+送り先は `ALERT_WEBHOOK_URL` と同じチャンネルでよいが、**Webhook の URL は別に発行する**（片方が漏れたり失効したりしたとき、もう片方を止めずに作り直せるように）。URL はシークレットなので、このリポジトリには書かない。
+
+**Cloudflare（Observability → Alerts）**
+
+1. Destinations → Webhooks で Discord か Slack の Incoming Webhook を登録し、**Save and Test** で1通届くのを確かめる。Webhook の送り先は Free プランでも使える（2026-10 から）。Discord・Slack は URL を入れるだけでよい
+2. Platform Notifications で次を追加し、1. の Webhook とメールを送り先にする
+
+   | 通知 | 何に気づくか | プラン |
+   | --- | --- | --- |
+   | HTTP DDoS Attack Alert | 100 rps を超える HTTP の攻撃を Cloudflare が止めた | すべて |
+   | Universal SSL Alert | 証明書の発行・更新の失敗や期限切れ | すべて |
+   | Budget Alert | アカウント全体の従量課金が閾値を超えそう（1日遅れで判定） | 従量課金のあるアカウント |
+   | Incident Alerts（任意） | Cloudflare 自体の障害 | すべて |
+
+3. Billing → Spend limits で Workers と Durable Objects に上限と警告を設定する（Workers Paid の場合）
+   - **警告（メール）**: 普段の月額の数倍程度に置く。例: 上限の 50% と 90%
+   - **上限（Block usage）**: 入れるなら普段の利用から十分に離す。上限に届くと**アカウントのすべての Worker の新しい呼び出しが止まる**。`/mcp` だけでなく Stripe の Webhook と日次 Cron も止まるので、「課金が膨らむよりサービス停止を選ぶ」額にする
+   - Spend limits の対象は Workers のリクエスト・CPU と Durable Objects だけ。**Observability（Logs / Traces）の従量課金は止めない**。そちらは Budget Alert で気づく
+4. Workers Observability（Logs / Traces）は 2026-12-01 から取り込み量で課金される。Free は 1日 0.5 GB を超えると取り込みが止まる（課金はされないが、その日のログが見えなくなる）。Paid は月 50 GB を超えた分が $0.25/GB。`wrangler.jsonc` はトレースを全件（`head_sampling_rate` 既定 1）で取っているので、Billable Usage で量を見て、膨らむようなら `observability.traces.head_sampling_rate` を下げる
+
+**Stripe（ダッシュボード）**
+
+1. ダッシュボードのメール通知の設定で、紛争（Dispute）・早期不正警告（Early fraud warning）・決済の失敗を受け取る設定にする。紛争には回答期限があり、見落とすと負けが確定する
+2. **Radar → リスクコントロール**で、既定のリスクコントロール（高リスクの決済のブロック）が有効なことを確かめる。高リスク（`highest`）の決済をブロックする既定のルールを無効にしない
+3. 早期不正警告をチャンネルに流したい場合は、Stripe の **Workflows**（トリガー: Early fraud warning created、アクション: Slack かメール）で作れる。アプリの Webhook（`/webhooks/stripe`）には `radar.early_fraud_warning.*` と `charge.dispute.*` を足さない（アプリはこれらを処理しないので、受け取っても意味がない）
+4. 異常な不正パターンは Stripe が自動で検知してメールする（Transaction fraud alerts）。設定は要らない
+
+設定したら、Cloudflare は Destinations の **Save and Test** で届くことを確かめる。Stripe はテストモードで紛争になるテストカード（`4000 0000 0000 0259`）で決済すると紛争が作られるので、ダッシュボードと Workflows の通知が動くかを見られる。
+
 ### 決済に失敗したあとの扱い（`past_due`）
 
 更新の決済が失敗すると Stripe はサブスクリプションを `past_due` にし、再試行する。ごまめしは **`past_due` の間も `/mcp` を使えるままにしている**。Stripe 自身もこの運用を勧めている（"revoke access for `unpaid` or `canceled` subscriptions and allow a grace period for `past_due` subscriptions"）。カードの期限切れのような直る理由で、記録の途中に締め出されないため。規約 第4条第5項に記載済み。
