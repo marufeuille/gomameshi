@@ -19,7 +19,7 @@
     "@modelcontextprotocol/server": "2.4.0",
     "drizzle-orm": "0.45.2",
     "hono": "^4.13.24",
-    "zod": "4.4.3"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.11.3",
