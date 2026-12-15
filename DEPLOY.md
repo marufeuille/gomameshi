@@ -443,7 +443,7 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
    | 通知 | 何に気づくか | プラン |
    | --- | --- | --- |
    | HTTP DDoS Attack Alert | 100 rps を超える HTTP の攻撃を Cloudflare が止めた | すべて |
-   | Universal SSL Alert | 証明書の発行・更新の失敗や期限切れ | すべて |
+   | Universal SSL Alert | 証明書の発行・更新の失敗や期限切れ | すべて（ダッシュボードの一覧に出ないアカウントもある。出なければ飛ばす） |
    | Budget Alert | アカウント全体の従量課金が閾値を超えそう（1日遅れで判定） | 従量課金のあるアカウント |
    | Incident Alerts（任意） | Cloudflare 自体の障害 | すべて |
 
@@ -455,9 +455,14 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 
 **Stripe（ダッシュボード）**
 
-1. ダッシュボードのメール通知の設定で、紛争（Dispute）・早期不正警告（Early fraud warning）・決済の失敗を受け取る設定にする。紛争には回答期限があり、見落とすと負けが確定する
+1. **設定 → コミュニケーション設定 → Transactions and Balances** で、次のメールを ON にする。紛争には回答期限があり、見落とすと負けが確定する
+   - Payment disputes or resolutions（紛争）
+   - Radar fraud detection（早期不正警告など）
+   - Payments with elevated risk (by Stripe or custom rules)
+   - 「Failed payments」はメールでは選べない。決済の失敗を通知したい場合は 3. の Workflows で作る
 2. **Radar → リスクコントロール**で、既定のリスクコントロール（高リスクの決済のブロック）が有効なことを確かめる。高リスク（`highest`）の決済をブロックする既定のルールを無効にしない
-3. 早期不正警告をチャンネルに流したい場合は、Stripe の **Workflows**（トリガー: Early fraud warning created、アクション: Slack かメール）で作れる。アプリの Webhook（`/webhooks/stripe`）には `radar.early_fraud_warning.*` と `charge.dispute.*` を足さない（アプリはこれらを処理しないので、受け取っても意味がない）
+   - この画面に「Radar は有効ではありません」と出るアカウントは Radar Lite で、リスクコントロールとルールは触れない（Stripe 側の基本の検査だけが掛かる）。Radar を有効にするかは、画面に出る取引あたりの料金を見て決める
+3. 早期不正警告や決済の失敗をチャンネルに流したい場合は、Stripe の **Workflows**（トリガー: Early fraud warning created など、アクション: Slack かメール）で作れる。アプリの Webhook（`/webhooks/stripe`）には `radar.early_fraud_warning.*` と `charge.dispute.*` を足さない（アプリはこれらを処理しないので、受け取っても意味がない）
 4. 異常な不正パターンは Stripe が自動で検知してメールする（Transaction fraud alerts）。設定は要らない
 
 設定したら、Cloudflare は Destinations の **Save and Test** で届くことを確かめる。Stripe はテストモードで紛争になるテストカード（`4000 0000 0000 0259`）で決済すると紛争が作られるので、ダッシュボードと Workflows の通知が動くかを見られる。
