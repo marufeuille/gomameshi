@@ -6,3 +6,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # bun.lock の依存（推移的依存を含む）。セキュリティ更新は Dependabot security updates が
+  # 別途 PR を出す。こちらは定期の版上げで、minor / patch は 1 本の PR にまとめる。
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]

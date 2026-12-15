@@ -1,0 +1,28 @@
+name: Security audit
+
+# bun.lock の推移的依存まで含めて既知の脆弱性を調べる。GitHub の Dependency Graph は
+# bun.lock の推移的依存を拾いきれないため、Dependabot alerts とは別に bun audit で見る。
+# 定期実行で失敗すると、GitHub がスケジュールの持ち主へ失敗通知を送る。
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # 毎日 00:17 UTC（09:17 JST）。毎時 0 分は混むのでずらす。
+    - cron: "17 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      # bun audit は bun.lock を読むだけなので install は不要。
+      - name: bun audit
+        run: bun audit --audit-level=high
