@@ -1,13 +1,26 @@
-// Public pages for saas mode: the landing page (/), terms of service (/terms),
-// privacy policy (/privacy), and Specified Commercial Transactions Act notice
-// (/tokushoho). In selfhost mode the legal routes answer 404 and / keeps its
-// plain text message.
+// Public pages for saas mode: the landing page (/), release history (/updates),
+// terms of service (/terms), privacy policy (/privacy), and Specified Commercial
+// Transactions Act notice (/tokushoho). In selfhost mode these routes answer 404
+// and / keeps its plain text message.
 
 import type { Context, Hono } from "hono";
 import { appMode, publicSiteConfig, type AppEnv, type PublicSiteConfig } from "./config";
 import { BRAND_MARK_SVG } from "./heroImageData";
 import { escapeHtml, page, type PageLayout } from "./html";
-import { LEGAL_REVISION_NOTICE, activeLegalNotice, type LegalRevisionNotice } from "./legalNotice";
+import {
+  LEGAL_REVISION_NOTICE,
+  activeLegalNotice,
+  formatJapaneseDate,
+  type LegalRevisionNotice,
+} from "./legalNotice";
+import {
+  RELEASE_ITEM_KIND_LABELS,
+  RELEASE_NOTES,
+  dateOfReleaseId,
+  releasesForMode,
+  type ReleaseItem,
+  type ReleaseNote,
+} from "./releaseNotes";
 
 type PublicEnv = { Bindings: AppEnv };
 type C = Context<PublicEnv>;
@@ -92,11 +105,77 @@ export function saasHeader(): string {
 export function saasFooter(): string {
   return `<footer class="site-footer"><nav aria-label="フッター">
 <a href="/">トップ</a>
+<a href="/updates">更新履歴</a>
 <a href="/terms">利用規約</a>
 <a href="/privacy">プライバシーポリシー</a>
 <a href="/tokushoho">特定商取引法に基づく表記</a>
 <a href="${GITHUB_REPO_URL}" rel="noopener noreferrer">GitHub</a>
 </nav></footer>`;
+}
+
+function renderReleaseItems(items: readonly ReleaseItem[]): string {
+  const rows = items
+    .map(
+      (item) =>
+        `<li class="release-item"><span class="release-kind release-kind--${escapeHtml(item.kind)}">${escapeHtml(RELEASE_ITEM_KIND_LABELS[item.kind])}</span><span>${escapeHtml(item.text)}</span></li>`,
+    )
+    .join("\n");
+  return `<ul class="release-items">\n${rows}\n</ul>`;
+}
+
+/** Public release history page (GET /updates, saas mode only). */
+export function updatesPage(notes: readonly ReleaseNote[] = RELEASE_NOTES): Response {
+  const entries = releasesForMode("saas", notes);
+  const body =
+    entries.length === 0
+      ? '<div class="box"><p class="muted">まだ更新履歴はありません。</p></div>'
+      : `<div class="release-list">\n${entries
+          .map((note) => {
+            const date = dateOfReleaseId(note.id) ?? note.id;
+            const dateLabel = formatJapaneseDate(date);
+            return `<article class="card-surface release-entry" id="${escapeHtml(note.id)}">
+  <div class="release-entry-head">
+    <time class="release-date" datetime="${escapeHtml(date)}">${escapeHtml(dateLabel)}</time>
+    <h2 class="release-title">${escapeHtml(note.title)}</h2>
+  </div>
+  ${renderReleaseItems(note.items)}
+</article>`;
+          })
+          .join("\n")}\n</div>`;
+  return saasPage(
+    "更新履歴 | ごまめし",
+    `${topNav}
+<div class="page-head">
+  <div class="eyebrow"><span class="eyebrow-sq" aria-hidden="true"></span><span>UPDATES</span></div>
+  <h1>更新履歴</h1>
+  <p class="muted">ごまめしの新機能や改善の履歴です。</p>
+</div>
+${body}`,
+    200,
+    undefined,
+    { wide: true },
+  );
+}
+
+/** Renders the latest release note section for `/account`, or `""` when empty. */
+export function latestUpdateSection(notes: readonly ReleaseNote[] = RELEASE_NOTES): string {
+  const latest = releasesForMode("saas", notes)[0];
+  if (!latest) return "";
+  const date = dateOfReleaseId(latest.id) ?? latest.id;
+  const dateLabel = formatJapaneseDate(date);
+  return `<section class="section-block">
+  <div class="section-block-head">
+    <h2>最新の更新</h2>
+    <a class="section-more-link" href="/updates">すべて見る →</a>
+  </div>
+  <article class="box release-entry release-entry--compact">
+    <div class="release-entry-head">
+      <time class="release-date" datetime="${escapeHtml(date)}">${escapeHtml(dateLabel)}</time>
+      <h3 class="release-title">${escapeHtml(latest.title)}</h3>
+    </div>
+    ${renderReleaseItems(latest.items)}
+  </article>
+</section>`;
 }
 
 export function saasPage(
@@ -671,8 +750,11 @@ ${omissionNote}
   );
 }
 
-/** Registers /terms, /privacy and /tokushoho (saas mode only; 404 in selfhost mode). */
-export function registerPublicRoutes(app: Hono<PublicEnv>): void {
+/** Registers /updates, /terms, /privacy and /tokushoho (saas mode only; 404 in selfhost mode). */
+export function registerPublicRoutes(
+  app: Hono<PublicEnv>,
+  opts?: { releaseNotes?: readonly ReleaseNote[] },
+): void {
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     const mode = appMode(c.env);
     if (mode === "selfhost") return c.notFound();
@@ -681,10 +763,12 @@ export function registerPublicRoutes(app: Hono<PublicEnv>): void {
     }
     await next();
   };
+  app.use("/updates", saasOnly);
   app.use("/terms", saasOnly);
   app.use("/privacy", saasOnly);
   app.use("/tokushoho", saasOnly);
 
+  app.get("/updates", () => updatesPage(opts?.releaseNotes));
   app.get("/terms", (c) => termsPage(publicSiteConfig(c.env)));
   app.get("/privacy", (c) => privacyPage(publicSiteConfig(c.env)));
   app.get("/tokushoho", (c) => tokushohoPage(publicSiteConfig(c.env)));

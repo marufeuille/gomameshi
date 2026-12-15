@@ -1,0 +1,281 @@
+// Single source of truth for user-facing release notes.
+//
+// Add user-visible changes here in newest-first order in the same PR as the
+// feature or fix (never internal refactors, environment-specific values, or
+// operator/business details). After editing, run `bun run gen:changelog` so
+// `CHANGELOG.md` stays in sync (`test/releaseNotes.test.ts` checks this).
+//
+// `id` uses `YYYY-MM-DD` (JST release date), or `YYYY-MM-DD-2`, `YYYY-MM-DD-3`,
+// ... when multiple releases ship on the same day.
+
+import { addDays, jstDay } from "./activity";
+import { isValidIsoDay } from "./legalNotice";
+
+export type ReleaseItemKind = "added" | "improved" | "fixed" | "changed";
+export type ReleaseScope = "all" | "saas" | "selfhost";
+export type ReleaseMode = "saas" | "selfhost";
+
+export interface ReleaseItem {
+  readonly kind: ReleaseItemKind;
+  readonly text: string;
+}
+
+export interface ReleaseNote {
+  /** Release identifier (`YYYY-MM-DD` or `YYYY-MM-DD-2`, ...), newest first. */
+  readonly id: string;
+  /** Short plain-text summary heading. */
+  readonly title: string;
+  /** One or more user-visible change items. */
+  readonly items: readonly [ReleaseItem, ...ReleaseItem[]];
+  /** Target deployment mode(s). */
+  readonly scope: ReleaseScope;
+  /** Whether AI clients should proactively mention this release via `get_profile`. */
+  readonly announce: boolean;
+}
+
+export const RELEASE_ANNOUNCE_WINDOW_DAYS = 30;
+export const FALLBACK_SERVER_VERSION = "0.0.0";
+
+export const RELEASE_ITEM_KIND_LABELS: Record<ReleaseItemKind, string> = {
+  added: "追加",
+  improved: "改善",
+  fixed: "修正",
+  changed: "変更",
+};
+
+export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
+  all: "共通",
+  saas: "ホスティング版",
+  selfhost: "セルフホスト",
+};
+
+export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    id: "2026-12-15",
+    title: "ホスティング版（SaaS）を公開しました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "added",
+        text: "Google アカウントでサインインして使えるホスティング版を公開しました（初回 14 日間無料トライアル・月額プラン・JSON 書き出し・即時退会に対応）。",
+      },
+      {
+        kind: "added",
+        text: "更新履歴ページ（/updates）と、AI 経由で未読の更新をお知らせする仕組みを追加しました。",
+      },
+    ],
+  },
+];
+
+export const RELEASE_ID_RE = /^(\d{4}-\d{2}-\d{2})(?:-([2-9]|[1-9]\d+))?$/;
+
+export interface ParsedReleaseId {
+  readonly date: string;
+  readonly seq: number;
+}
+
+/** Parses `YYYY-MM-DD` (seq 1) or `YYYY-MM-DD-N` (seq >= 2) if valid. */
+export function parseReleaseId(id: string): ParsedReleaseId | null {
+  const m = RELEASE_ID_RE.exec(id);
+  if (!m || !m[1] || !isValidIsoDay(m[1])) return null;
+  return {
+    date: m[1],
+    seq: m[2] ? Number(m[2]) : 1,
+  };
+}
+
+/** Returns true when `id` is a valid release id. */
+export function isValidReleaseId(id: string): boolean {
+  return parseReleaseId(id) !== null;
+}
+
+/** Extracts the calendar date (`YYYY-MM-DD`) from a valid release id, or null. */
+export function dateOfReleaseId(id: string): string | null {
+  return parseReleaseId(id)?.date ?? null;
+}
+
+/**
+ * Compares two valid release ids chronologically: returns negative if `a < b`,
+ * 0 if equal, positive if `a > b`. Numeric suffixes are compared numerically
+ * so `-10` is newer than `-2`.
+ */
+export function compareReleaseIds(a: string, b: string): number {
+  const pa = parseReleaseId(a);
+  const pb = parseReleaseId(b);
+  if (!pa) throw new Error(`Invalid release id: ${a}`);
+  if (!pb) throw new Error(`Invalid release id: ${b}`);
+  if (pa.date !== pb.date) return pa.date < pb.date ? -1 : 1;
+  return pa.seq - pb.seq;
+}
+
+/** Returns human-readable validation problems for a release notes array (empty when valid). */
+export function validateReleaseNotes(notes: readonly ReleaseNote[]): string[] {
+  const problems: string[] = [];
+  const seenIds = new Set<string>();
+  let prevValidId: string | null = null;
+
+  for (let i = 0; i < notes.length; i++) {
+    const note = notes[i]!;
+    const parsed = parseReleaseId(note.id);
+    if (!parsed) {
+      problems.push(`[${i}] invalid release id: ${JSON.stringify(note.id)}`);
+    } else {
+      if (seenIds.has(note.id)) {
+        problems.push(`[${i}] duplicate release id: ${note.id}`);
+      }
+      seenIds.add(note.id);
+      if (prevValidId !== null && compareReleaseIds(prevValidId, note.id) <= 0) {
+        problems.push(`[${i}] release notes must be strictly newest-first (${prevValidId} before ${note.id})`);
+      }
+      prevValidId = note.id;
+    }
+
+    if (note.title.trim() === "") {
+      problems.push(`[${i}] (${note.id}) title must be non-empty`);
+    }
+    if (!Object.hasOwn(RELEASE_SCOPE_LABELS, note.scope)) {
+      problems.push(`[${i}] (${note.id}) invalid scope: ${String(note.scope)}`);
+    }
+    if (typeof note.announce !== "boolean") {
+      problems.push(`[${i}] (${note.id}) announce must be a boolean`);
+    }
+    if (note.items.length === 0) {
+      problems.push(`[${i}] (${note.id}) items must not be empty`);
+    }
+    for (let j = 0; j < note.items.length; j++) {
+      const item = note.items[j]!;
+      if (!Object.hasOwn(RELEASE_ITEM_KIND_LABELS, item.kind)) {
+        problems.push(`[${i}].items[${j}] (${note.id}) invalid kind: ${String(item.kind)}`);
+      }
+      if (item.text.trim() === "") {
+        problems.push(`[${i}].items[${j}] (${note.id}) item text must be non-empty`);
+      }
+    }
+  }
+
+  return problems;
+}
+
+/** Returns the newest release id in `notes`, or `null` when empty. */
+export function latestReleaseId(notes: readonly ReleaseNote[] = RELEASE_NOTES): string | null {
+  return notes[0]?.id ?? null;
+}
+
+/** Returns the version string advertised by MCP `serverInfo`. */
+export function serverVersion(notes: readonly ReleaseNote[] = RELEASE_NOTES): string {
+  return latestReleaseId(notes) ?? FALLBACK_SERVER_VERSION;
+}
+
+/** Returns true when a release scope applies to the given deployment mode. */
+export function matchesScope(scope: ReleaseScope, mode: ReleaseMode): boolean {
+  return scope === "all" || scope === mode;
+}
+
+/** Filters `notes` (preserving newest-first order) to entries relevant for `mode`. */
+export function releasesForMode(
+  mode: ReleaseMode,
+  notes: readonly ReleaseNote[] = RELEASE_NOTES,
+): readonly ReleaseNote[] {
+  return notes.filter((n) => matchesScope(n.scope, mode));
+}
+
+export interface ProfileReleaseUpdate {
+  readonly id: string;
+  readonly date: string;
+  readonly title: string;
+  readonly items: readonly ReleaseItem[];
+  readonly url?: string;
+}
+
+export interface PendingUpdatesOptions {
+  readonly mode: ReleaseMode;
+  readonly lastSeenId: string | null;
+  readonly siteOrigin?: string | null;
+  readonly accountCreatedAt?: number | null;
+  readonly notes?: readonly ReleaseNote[];
+  readonly now?: number;
+}
+
+function httpOrigin(origin: string | null | undefined): string | null {
+  if (!origin) return null;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves unread, announce-eligible release notes for the `get_profile` MCP
+ * response, excluding entries older than `RELEASE_ANNOUNCE_WINDOW_DAYS` (JST)
+ * or strictly older than a new account's creation day when no read cursor has
+ * been recorded yet. Returned entries keep newest-first order.
+ */
+export function pendingProfileUpdates(opts: PendingUpdatesOptions): ProfileReleaseUpdate[] {
+  const notes = opts.notes ?? RELEASE_NOTES;
+  const now = opts.now ?? Date.now();
+  const today = jstDay(now);
+  const base = opts.mode === "saas" ? httpOrigin(opts.siteOrigin) : null;
+
+  const validLastSeen =
+    opts.lastSeenId && isValidReleaseId(opts.lastSeenId) ? opts.lastSeenId : null;
+  const createdDay =
+    validLastSeen === null && opts.accountCreatedAt != null
+      ? jstDay(opts.accountCreatedAt)
+      : null;
+
+  const out: ProfileReleaseUpdate[] = [];
+  for (const note of notes) {
+    if (!note.announce) continue;
+    if (!matchesScope(note.scope, opts.mode)) continue;
+    const date = dateOfReleaseId(note.id);
+    if (!date) continue;
+    if (validLastSeen !== null && compareReleaseIds(note.id, validLastSeen) <= 0) continue;
+    if (createdDay !== null && date < createdDay) continue;
+    const displayUntil = addDays(date, RELEASE_ANNOUNCE_WINDOW_DAYS);
+    if (today > displayUntil) continue;
+
+    out.push({
+      id: note.id,
+      date,
+      title: note.title,
+      items: note.items.map((item) => ({ kind: item.kind, text: item.text })),
+      ...(base ? { url: `${base}/updates#${note.id}` } : {}),
+    });
+  }
+  return out;
+}
+
+/** Renders `CHANGELOG.md` from `notes`. */
+export function renderChangelogMarkdown(notes: readonly ReleaseNote[] = RELEASE_NOTES): string {
+  const lines: string[] = [
+    "# 更新履歴（Changelog）",
+    "",
+    "<!-- server/src/releaseNotes.ts から生成したファイル。直接編集せず、releaseNotes.ts を直して bun run gen:changelog を実行する。 -->",
+    "",
+    "ごまめしの利用者向け変更履歴です。セルフホスト環境を更新する際の確認にも使えます。",
+  ];
+
+  if (notes.length === 0) {
+    lines.push("", "まだ更新履歴はありません。");
+    return `${lines.join("\n")}\n`;
+  }
+
+  for (const note of notes) {
+    const scopeSuffix =
+      note.scope === "all"
+        ? ""
+        : note.scope === "saas"
+          ? " [SaaS]"
+          : " [セルフホスト]";
+    lines.push("", `## ${note.id} — ${note.title}${scopeSuffix}`, "");
+    for (const item of note.items) {
+      lines.push(`- **${RELEASE_ITEM_KIND_LABELS[item.kind]}**: ${item.text}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}

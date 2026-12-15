@@ -3,14 +3,20 @@
 // replaced by fakes (Google signs ID tokens with a test key); everything
 // else is the real Worker.
 
+import OAuthProvider, { type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
+import { drizzle } from "drizzle-orm/durable-sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { subjectHash } from "../server/src/accounts";
 import { clearGoogleKeyCache, GOOGLE_AUTH_URL, GOOGLE_CERTS_URL, GOOGLE_TOKEN_URL, verifyIdToken } from "../server/src/google";
+import { createUserMcpHandler } from "../server/src/mcp";
+import { createAuthApp, createOAuthOptions } from "../server/src/oauth";
+import type { ReleaseNote } from "../server/src/releaseNotes";
+import * as schema from "../server/src/schema";
 import { safeReturnTo } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
-import worker from "../server/src/worker";
+import worker, { mcpAuthInfo } from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
 const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
@@ -980,3 +986,154 @@ describe("counting landing page views and sign-ups per channel", () => {
     expect(dataset.points).toEqual([]);
   });
 });
+
+describe("release cursor initialization on sign-up", () => {
+  it("seeds release_read_state at sign-up without blocking UserDb snapshot import or returning past releases", async () => {
+    const fixture: ReleaseNote[] = [
+      {
+        id: "2026-12-20",
+        title: "サインアップ時点の最新リリース",
+        scope: "saas",
+        announce: true,
+        items: [{ kind: "added", text: "既存機能" }],
+      },
+      {
+        id: "2026-12-15",
+        title: "過去リリース",
+        scope: "all",
+        announce: true,
+        items: [{ kind: "improved", text: "過去の改善" }],
+      },
+    ];
+
+    let options!: OAuthProviderOptions<Env>;
+    const authApp = createAuthApp(() => options, { releaseNotes: fixture });
+    options = createOAuthOptions(
+      authApp,
+      { fetch: async () => new Response("unused", { status: 500 }) },
+      env.MCP_RESOURCE_URL,
+    );
+    const provider = new OAuthProvider(options);
+
+    async function callProvider(path: string, init: RequestInit = {}): Promise<Response> {
+      const ctx = createExecutionContext();
+      const res = await provider.fetch(
+        new Request(`${ORIGIN}${path}`, { redirect: "manual", ...init }) as Request<unknown, IncomingRequestCfProperties>,
+        saasEnv,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      return res;
+    }
+
+    const jar = new Jar();
+    const gate = await callProvider("/auth/google?return_to=%2Faccount");
+    expect(gate.status).toBe(200);
+    const start = jar.take(
+      await callProvider("/auth/google", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: ORIGIN,
+          "sec-fetch-site": "same-origin",
+        },
+        body: new URLSearchParams({ return_to: "/account", "cf-turnstile-response": GOOD_TOKEN }),
+      }),
+    );
+    expect(start.status).toBe(303);
+    const google = new URL(start.headers.get("location")!);
+    const sub = `google-sub-release-${crypto.randomUUID()}`;
+    const code = `code-${crypto.randomUUID()}`;
+    codes.set(code, {
+      sub,
+      nonce: google.searchParams.get("nonce")!,
+      challenge: google.searchParams.get("code_challenge")!,
+    });
+
+    const callback = jar.take(
+      await callProvider(
+        `/auth/google/callback?${new URLSearchParams({ code, state: google.searchParams.get("state")! })}`,
+        { headers: { cookie: jar.header() } },
+      ),
+    );
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("location")).toBe("/account");
+
+    const user = (await userBySub(sub))!;
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user.id));
+
+    // 1. release_read_state is initialized to the fixture's latest release id.
+    const cursorRows = await runInDurableObject(stub, async (_i, state) =>
+      state.storage.sql
+        .exec<{ id: number; last_seen_id: string }>("SELECT id, last_seen_id FROM release_read_state")
+        .toArray(),
+    );
+    expect(cursorRows).toEqual([{ id: 1, last_seen_id: "2026-12-20" }]);
+
+    // 2. exportAll() remains completely empty and importSnapshot() still accepts the new UserDb.
+    const exported = await stub.exportAll();
+    expect(Object.values(exported.tables).every((rows) => rows.length === 0)).toBe(true);
+    const importResult = await stub.importSnapshot(exported);
+    expect(importResult.rows.meal_logs).toBe(0);
+
+    // 3. get_profile omits releases existing at sign-up, and delivers only a newer one once.
+    const callProfile = (notes: readonly ReleaseNote[], nowMs: number) =>
+      runInDurableObject(stub, async (_i, state) => {
+        const db = drizzle(state.storage, { schema });
+        const handler = createUserMcpHandler(db, { releaseNotes: notes, now: () => nowMs });
+        const authInfo = mcpAuthInfo(
+          { token: "tok", clientId: "cli", audience: env.MCP_RESOURCE_URL, scope: ["read"] },
+          { userId: user.id, saas: { origin: ORIGIN, account: { createdAt: Date.parse("2026-12-20T10:00:00+09:00") } } },
+        );
+        const res = await handler.fetch(
+          new Request("https://test.example/mcp", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              "mcp-protocol-version": "2025-06-18",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "get_profile", arguments: {} },
+            }),
+          }),
+          { authInfo },
+        );
+        expect(res.status).toBe(200);
+        const body = await res.text();
+        const msg = (
+          res.headers.get("content-type")?.includes("text/event-stream")
+            ? body
+                .split("\n")
+                .filter((l) => l.startsWith("data:"))
+                .map((l) => JSON.parse(l.slice(5)))
+                .find((m) => "result" in m || "error" in m)
+            : JSON.parse(body)
+        ) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+        expect(msg.result.isError).not.toBe(true);
+        return JSON.parse(msg.result.content[0]!.text) as Record<string, unknown>;
+      });
+
+    const initialProfile = await callProfile(fixture, Date.parse("2026-12-20T12:00:00+09:00"));
+    expect("updates" in initialProfile).toBe(false);
+
+    const nextWave: ReleaseNote[] = [
+      {
+        id: "2026-12-21",
+        title: "登録後の新機能",
+        scope: "saas",
+        announce: true,
+        items: [{ kind: "added", text: "新しい機能" }],
+      },
+      ...fixture,
+    ];
+    const afterUpdate = await callProfile(nextWave, Date.parse("2026-12-21T12:00:00+09:00"));
+    expect((afterUpdate.updates as Array<{ id: string }>).map((u) => u.id)).toEqual(["2026-12-21"]);
+    const afterRead = await callProfile(nextWave, Date.parse("2026-12-21T12:00:00+09:00"));
+    expect("updates" in afterRead).toBe(false);
+  });
+});
+

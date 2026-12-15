@@ -18,8 +18,8 @@ describe("meal-logging rules", () => {
     expect(INSTRUCTIONS).toMatch(/先に内訳を示して確認: 写真からの推定、weak か none/);
   });
 
-  it("tells the AI to relay get_profile notice once per conversation", () => {
-    expect(INSTRUCTIONS).toMatch(/notice.*その会話で一度だけ/);
+  it("tells the AI to relay get_profile notice and updates once per conversation", () => {
+    expect(INSTRUCTIONS).toMatch(/notice.*updates.*その会話で一度だけ/);
   });
 
   it("never asks for sensitive health information", () => {

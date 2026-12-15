@@ -44,7 +44,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 
 | 種類 | ツール |
 |---|---|
-| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標・利用者のメモ・改定のお知らせ）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
+| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標・利用者のメモ・改定のお知らせ・未読の更新）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
 | 記録 | `log_meal`（食品×量／レシピ×人前／複合料理の構成要素）、`update_meal_log`、`delete_meal_log` |
 | マスタ | `create_food`、`update_food`、`delete_food`、`create_blend_food`、`create_recipe`、`update_recipe`、`delete_recipe` |
 | 目標など | `set_target`、`delete_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |
@@ -66,7 +66,8 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `server/src/mcp.ts` | MCP ツール（監査ログ・書き込み制限・日付制限） |
 | `server/src/config.ts` | 動作モード `APP_MODE`（`selfhost` / `saas`）と、saas に要る設定の確認 |
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
-| `server/src/publicPages.ts` | 公開ページ: LP（`/`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）（saas） |
+| `server/src/publicPages.ts` | 公開ページ: LP（`/`）・更新履歴（`/updates`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）（saas） |
+| `server/src/releaseNotes.ts` | リリースノートの正本。公開ページ（`/updates`）・アカウント画面・`get_profile`・`CHANGELOG.md` へ配る |
 | `server/src/legalNotice.ts` | 利用規約・プライバシーポリシーの改定予告設定と掲示期間の判定（saas） |
 | `server/src/access.ts` | Cloudflare Access の JWT 検証と owner allowlist（selfhost の同意画面の本人確認） |
 | `server/src/saasAuth.ts` | Google でサインイン・ログアウト・課金申し込み確認（saas） |
@@ -87,8 +88,10 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `drizzle/` | 単一ユーザー時代の D1 のマイグレーション（移行元。もう増やさない） |
 | `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション・契約・処理済み Webhook・管理監査ログ） |
 | `scripts/admin.ts` | 管理者 CLI（`account` / `comp` / `uncomp` / `ban` / `invite` / `purge` / `audit`） |
+| `scripts/gen-changelog.ts` | `server/src/releaseNotes.ts` から `CHANGELOG.md` を生成（`bun run gen:changelog`） |
 | `scripts/restore-control-sql.ts` | R2 の管理用 D1 JSON バックアップからリストア SQL を生成 |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
+| `CHANGELOG.md` | セルフホスト向けの更新履歴（`server/src/releaseNotes.ts` から `bun run gen:changelog` で生成） |
 | `test/` | Vitest（Workers ランタイム上で Durable Object・OAuth・MCP を通しで動かす） |
 
 ## 開発
@@ -99,6 +102,8 @@ bun run check            # typecheck + test
 printf 'ACCESS_DEV_BYPASS=1\nMCP_RESOURCE_URL=http://localhost:8787/mcp\n' > .dev.vars
 bun run dev              # http://localhost:8787/mcp
 ```
+
+- 利用者から見える変更をした PR では、同じ PR で `server/src/releaseNotes.ts` に追記し、`bun run gen:changelog` で `CHANGELOG.md` を更新する（内部の変更や環境固有・運営に関する情報は書かない）。
 
 ### saas モードを手元で試す
 

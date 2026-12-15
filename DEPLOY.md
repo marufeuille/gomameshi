@@ -307,9 +307,9 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 
 2 のあとで止まった分は、毎日の Cron が仕上げる。残るのはトライアル記録（`sub` のハッシュ）と、個人情報を消した `users` の行（内部 ID・Stripe の顧客 ID・日時）。
 
-### 公開ページと表記（LP・規約・プライバシーポリシー・特商法）
+### 公開ページと表記（LP・更新履歴・規約・プライバシーポリシー・特商法）
 
-`APP_MODE="saas"` のときは、トップページ（`/`、LP）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）を公開し、アカウント画面・同意画面・フッターから相互にリンクする（`selfhost` モードでは `/terms`・`/privacy`・`/tokushoho` は 404）。
+`APP_MODE="saas"` のときは、トップページ（`/`、LP）・更新履歴（`/updates`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）を公開し、アカウント画面・同意画面・フッターから相互にリンクする（`selfhost` モードでは `/updates`・`/terms`・`/privacy`・`/tokushoho` は 404）。
 
 連絡先メールアドレスや運営者情報は公開リポジトリへ直書きせず、環境変数または `wrangler secret put` で注入する（未設定でも動作は止まらない）。
 
@@ -321,6 +321,8 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 | `OPERATOR_PHONE` | 任意。電話番号の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 
 利用規約・プライバシーポリシーの改定を予告するときは `server/src/legalNotice.ts` の `LEGAL_REVISION_NOTICE` を設定する（未設定 `null` のときは何も出ない）。設定中は `/` と `/account` に効力発生日・要点・対象ページへのリンクが表示されるほか、SaaS モードの MCP `get_profile` 応答にも `notice` 欄（効力発生日・要点・対象ページの URL）が含まれるようになり、効力発生日から 30 日（`postEffectiveDays` の既定値）を過ぎると自動的に出なくなる。
+
+リリースノートは `server/src/releaseNotes.ts` を正本とし、`bun run gen:changelog` で `CHANGELOG.md` を生成する（`/updates`・`/account` の最新 1 件・`CHANGELOG.md`・MCP `serverInfo.version` に反映）。`announce: true` の項目は `get_profile` の `updates` として利用者ごとの既読カーソル（`UserDb` の `release_read_state`）より新しいものだけを 1 回だけ返し、公開から 30 日を過ぎたものと新規登録時点で過去だったものは返さない。
 
 ### 管理者用 API・CLI（`/admin/*`）
 

@@ -198,6 +198,19 @@ export const USER_MIGRATIONS: UserMigration[] = [
          AND LOWER(SUBSTR(source_url, 1, 8)) <> 'https://'`,
     ],
   },
+  {
+    // GOMA-271: per-user delivery cursor for release notes (`get_profile.updates`).
+    // Kept outside USER_TABLES so new accounts stay import-eligible (`isEmpty()`)
+    // and `/account/export` contains only user-owned meal data.
+    tag: "0003_release_read_state",
+    statements: [
+      `CREATE TABLE release_read_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_seen_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+    ],
+  },
 ];
 
 /** The tables a user owns, in an order that imports cleanly. */
