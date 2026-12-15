@@ -15,6 +15,7 @@ import {
   serializeAuditJson,
 } from "../server/src/mcp";
 import { createAuthApp, isAllowedRedirect } from "../server/src/oauth";
+import { serverVersion, type ReleaseNote } from "../server/src/releaseNotes";
 import * as schema from "../server/src/schema";
 import { mcpAuthInfo } from "../server/src/worker";
 
@@ -728,7 +729,7 @@ describe("get_profile legal revision notice", () => {
     ).toEqual([{ label: "プライバシーポリシー", url: "https://gomameshi.app/privacy" }]);
   });
 
-  it("carries siteOrigin in mcpAuthInfo only for saas users", () => {
+  it("carries siteOrigin and optional accountCreatedAt in mcpAuthInfo only for saas users", () => {
     const auth = {
       token: "tok",
       clientId: "cli",
@@ -742,9 +743,20 @@ describe("get_profile legal revision notice", () => {
       siteOrigin: "https://gomameshi.app",
     });
 
+    const saasWithAccount = mcpAuthInfo(auth, {
+      userId: "u-1",
+      saas: { origin: "https://gomameshi.app", account: { createdAt: 1_700_000_000_000 } },
+    });
+    expect(saasWithAccount.extra).toEqual({
+      props: { userId: "u-1" },
+      siteOrigin: "https://gomameshi.app",
+      accountCreatedAt: 1_700_000_000_000,
+    });
+
     const selfhostInfo = mcpAuthInfo(auth, { userId: "selfhost" });
     expect(selfhostInfo.extra).toEqual({ props: { userId: "selfhost" } });
     expect("siteOrigin" in (selfhostInfo.extra ?? {})).toBe(false);
+    expect("accountCreatedAt" in (selfhostInfo.extra ?? {})).toBe(false);
   });
 
   it("advertises notice guidance in get_profile tool description and includes/omits notice in response", async () => {
@@ -884,3 +896,397 @@ describe("get_profile legal revision notice", () => {
     expect("notice" in selfhost).toBe(false);
   });
 });
+
+describe("release notes in MCP serverInfo and get_profile", () => {
+  async function invokeMcp<T = Record<string, unknown>>(
+    userName: string,
+    method: string,
+    params: unknown,
+    opts: {
+      releaseNotes?: readonly ReleaseNote[];
+      nowMs?: number;
+      saasOrigin?: string;
+      accountCreatedAt?: number | null;
+      scopes?: string[];
+    } = {},
+  ): Promise<T> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db, {
+        ...(opts.releaseNotes !== undefined ? { releaseNotes: opts.releaseNotes } : {}),
+        ...(opts.nowMs !== undefined ? { now: () => opts.nowMs! } : {}),
+        ...(opts.accountCreatedAt !== undefined ? { accountCreatedAt: opts.accountCreatedAt } : {}),
+      });
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "cli",
+          audience: "https://gomameshi.app/mcp",
+          scope: opts.scopes ?? ["read"],
+        },
+        opts.saasOrigin
+          ? {
+              userId: userName,
+              saas: {
+                origin: opts.saasOrigin,
+                ...(opts.accountCreatedAt != null ? { account: { createdAt: opts.accountCreatedAt } } : {}),
+              },
+            }
+          : { userId: "selfhost" },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method,
+            params,
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const msg = (
+        res.headers.get("content-type")?.includes("text/event-stream")
+          ? body
+              .split("\n")
+              .filter((l) => l.startsWith("data:"))
+              .map((l) => JSON.parse(l.slice(5)))
+              .find((m) => "result" in m || "error" in m)
+          : JSON.parse(body)
+      ) as { result: T };
+      return msg.result;
+    });
+  }
+
+  async function callProfile(
+    userName: string,
+    opts: {
+      releaseNotes?: readonly ReleaseNote[];
+      nowMs?: number;
+      saasOrigin?: string;
+      accountCreatedAt?: number | null;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    const result = await invokeMcp<{ content: Array<{ text: string }>; isError?: boolean }>(
+      userName,
+      "tools/call",
+      { name: "get_profile", arguments: {} },
+      opts,
+    );
+    expect(result.isError).not.toBe(true);
+    return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+  }
+
+  it("advertises latest release id in serverInfo.version and readOnlyHint + updates guidance on get_profile", async () => {
+    const user = `rel-meta-${crypto.randomUUID()}`;
+    const initDefault = await invokeMcp<{ serverInfo: { name: string; version: string } }>(
+      user,
+      "initialize",
+      { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+      { saasOrigin: "https://gomameshi.app" },
+    );
+    expect(initDefault.serverInfo).toEqual({
+      name: "gomameshi",
+      version: serverVersion(),
+    });
+
+    const fixture: ReleaseNote[] = [
+      {
+        id: "2026-12-22-2",
+        title: "2件目",
+        scope: "all",
+        announce: true,
+        items: [{ kind: "added", text: "追加" }],
+      },
+    ];
+    const initFixture = await invokeMcp<{ serverInfo: { name: string; version: string } }>(
+      user,
+      "initialize",
+      { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+      { releaseNotes: fixture, saasOrigin: "https://gomameshi.app" },
+    );
+    expect(initFixture.serverInfo.version).toBe("2026-12-22-2");
+
+    const initEmpty = await invokeMcp<{ serverInfo: { name: string; version: string } }>(
+      user,
+      "initialize",
+      { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+      { releaseNotes: [], saasOrigin: "https://gomameshi.app" },
+    );
+    expect(initEmpty.serverInfo.version).toBe("0.0.0");
+
+    const listResult = await invokeMcp<{
+      tools: Array<{
+        name: string;
+        description?: string;
+        annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean };
+      }>;
+    }>(user, "tools/list", {}, { saasOrigin: "https://gomameshi.app" });
+    const getProfileTool = listResult.tools.find((t) => t.name === "get_profile");
+    expect(getProfileTool?.description).toContain("updates があれば、その会話で一度だけ短く伝える");
+    expect(getProfileTool?.annotations).toMatchObject({
+      readOnlyHint: true,
+      openWorldHint: false,
+    });
+  });
+
+  it("delivers unread announce updates once per user with read-only scope and advances cursor on newer releases", async () => {
+    const user = `rel-once-${crypto.randomUUID()}`;
+    const wave1: ReleaseNote[] = [
+      {
+        id: "2026-12-20",
+        title: "検索機能の改善",
+        scope: "all",
+        announce: true,
+        items: [{ kind: "improved", text: "検索候補の並び順を改善しました。" }],
+      },
+      {
+        id: "2026-12-19",
+        title: "セルフホスト専用",
+        scope: "selfhost",
+        announce: true,
+        items: [{ kind: "changed", text: "セルフホスト側の変更" }],
+      },
+      {
+        id: "2026-12-18",
+        title: "サイレント修正",
+        scope: "saas",
+        announce: false,
+        items: [{ kind: "fixed", text: "文言修正" }],
+      },
+      {
+        id: "2026-12-15",
+        title: "SaaS 機能追加",
+        scope: "saas",
+        announce: true,
+        items: [{ kind: "added", text: "更新履歴ページを追加しました。" }],
+      },
+    ];
+    const nowMs = Date.parse("2026-12-21T12:00:00+09:00");
+
+    // 1. First call with read scope only returns unread announce:true (all|saas) updates.
+    const first = await callProfile(user, {
+      releaseNotes: wave1,
+      nowMs,
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect(first.updates).toEqual([
+      {
+        id: "2026-12-20",
+        date: "2026-12-20",
+        title: "検索機能の改善",
+        items: [{ kind: "improved", text: "検索候補の並び順を改善しました。" }],
+        url: "https://gomameshi.app/updates#2026-12-20",
+      },
+      {
+        id: "2026-12-15",
+        date: "2026-12-15",
+        title: "SaaS 機能追加",
+        items: [{ kind: "added", text: "更新履歴ページを追加しました。" }],
+        url: "https://gomameshi.app/updates#2026-12-15",
+      },
+    ]);
+
+    // Cursor advance does not write to audit_logs.
+    const auditRows = await runInDurableObject(
+      env.USER_DB.get(env.USER_DB.idFromName(user)),
+      async (_i, state) => state.storage.sql.exec("SELECT id FROM audit_logs").toArray(),
+    );
+    expect(auditRows).toEqual([]);
+
+    // 2. Second call returns no updates.
+    const second = await callProfile(user, {
+      releaseNotes: wave1,
+      nowMs,
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect("updates" in second).toBe(false);
+
+    // 3. Same-day -2 release is delivered once, then marked read.
+    const wave2: ReleaseNote[] = [
+      {
+        id: "2026-12-20-2",
+        title: "同日追加リリース",
+        scope: "saas",
+        announce: true,
+        items: [{ kind: "added", text: "同日2件目の機能を追加しました。" }],
+      },
+      ...wave1,
+    ];
+    const third = await callProfile(user, {
+      releaseNotes: wave2,
+      nowMs,
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect(third.updates).toEqual([
+      {
+        id: "2026-12-20-2",
+        date: "2026-12-20",
+        title: "同日追加リリース",
+        items: [{ kind: "added", text: "同日2件目の機能を追加しました。" }],
+        url: "https://gomameshi.app/updates#2026-12-20-2",
+      },
+    ]);
+
+    const fourth = await callProfile(user, {
+      releaseNotes: wave2,
+      nowMs,
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect("updates" in fourth).toBe(false);
+  });
+
+  it("drops releases older than 30 days JST and avoids announcing past releases to new users", async () => {
+    const expiredOnly: ReleaseNote[] = [
+      {
+        id: "2026-11-01",
+        title: "古い機能追加",
+        scope: "all",
+        announce: true,
+        items: [{ kind: "added", text: "30日以上前の変更" }],
+      },
+    ];
+    const mixed: ReleaseNote[] = [
+      {
+        id: "2026-12-10",
+        title: "最近の機能追加",
+        scope: "all",
+        announce: true,
+        items: [{ kind: "added", text: "直近30日以内の変更" }],
+      },
+      ...expiredOnly,
+    ];
+    const nowMs = Date.parse("2026-12-20T12:00:00+09:00");
+
+    // 1. Expired-only release is not returned.
+    const expiredUser = `rel-exp-${crypto.randomUUID()}`;
+    const resExpired = await callProfile(expiredUser, {
+      releaseNotes: expiredOnly,
+      nowMs,
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect("updates" in resExpired).toBe(false);
+
+    // 2. Mixed expired + active returns only the active one.
+    const mixedUser = `rel-mix-${crypto.randomUUID()}`;
+    const resMixed = await callProfile(mixedUser, {
+      releaseNotes: mixed,
+      nowMs,
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect((resMixed.updates as Array<{ id: string }>).map((u) => u.id)).toEqual(["2026-12-10"]);
+
+    // 3. New user initialized via initReleaseCursor skips existing releases, gets subsequent ones once.
+    const cursorUser = `rel-new-${crypto.randomUUID()}`;
+    await env.USER_DB.get(env.USER_DB.idFromName(cursorUser)).initReleaseCursor("2026-12-10");
+    const firstVisit = await callProfile(cursorUser, {
+      releaseNotes: mixed,
+      nowMs,
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect("updates" in firstVisit).toBe(false);
+
+    const afterLaunch: ReleaseNote[] = [
+      {
+        id: "2026-12-21",
+        title: "登録後のアップデート",
+        scope: "saas",
+        announce: true,
+        items: [{ kind: "improved", text: "登録後の改善" }],
+      },
+      ...mixed,
+    ];
+    const secondVisit = await callProfile(cursorUser, {
+      releaseNotes: afterLaunch,
+      nowMs: Date.parse("2026-12-21T12:00:00+09:00"),
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect((secondVisit.updates as Array<{ id: string }>).map((u) => u.id)).toEqual(["2026-12-21"]);
+    const thirdVisit = await callProfile(cursorUser, {
+      releaseNotes: afterLaunch,
+      nowMs: Date.parse("2026-12-21T12:00:00+09:00"),
+      saasOrigin: "https://gomameshi.app",
+    });
+    expect("updates" in thirdVisit).toBe(false);
+
+    // 4. accountCreatedAt fallback (without initReleaseCursor) skips releases dated before signup day.
+    const fallbackUser = `rel-fallback-${crypto.randomUUID()}`;
+    const fallbackRes = await callProfile(fallbackUser, {
+      releaseNotes: afterLaunch,
+      nowMs: Date.parse("2026-12-21T12:00:00+09:00"),
+      saasOrigin: "https://gomameshi.app",
+      accountCreatedAt: Date.parse("2026-12-15T09:00:00+09:00"),
+    });
+    expect((fallbackRes.updates as Array<{ id: string }>).map((u) => u.id)).toEqual(["2026-12-21"]);
+  });
+
+  it("preserves selfhost get_profile response without updates on default RELEASE_NOTES and respects selfhost scope", async () => {
+    const defaultSelfhost = `rel-sh-def-${crypto.randomUUID()}`;
+    const resDefault = await callProfile(defaultSelfhost, {
+      nowMs: Date.parse("2026-12-16T12:00:00+09:00"),
+    });
+    expect(resDefault.targets).toBeTruthy();
+    expect(resDefault.notes).toBeTruthy();
+    expect("notice" in resDefault).toBe(false);
+    expect("updates" in resDefault).toBe(false);
+
+    const fixture: ReleaseNote[] = [
+      {
+        id: "2026-12-20",
+        title: "SaaS 専用更新",
+        scope: "saas",
+        announce: true,
+        items: [{ kind: "added", text: "SaaS のみ" }],
+      },
+      {
+        id: "2026-12-19",
+        title: "セルフホストと共通の更新",
+        scope: "selfhost",
+        announce: true,
+        items: [{ kind: "improved", text: "セルフホスト改善" }],
+      },
+      {
+        id: "2026-12-18",
+        title: "全モード共通更新",
+        scope: "all",
+        announce: true,
+        items: [{ kind: "added", text: "全モード共通" }],
+      },
+    ];
+    const selfhostUser = `rel-sh-${crypto.randomUUID()}`;
+    const first = await callProfile(selfhostUser, {
+      releaseNotes: fixture,
+      nowMs: Date.parse("2026-12-21T12:00:00+09:00"),
+    });
+    expect(first.updates).toEqual([
+      {
+        id: "2026-12-19",
+        date: "2026-12-19",
+        title: "セルフホストと共通の更新",
+        items: [{ kind: "improved", text: "セルフホスト改善" }],
+      },
+      {
+        id: "2026-12-18",
+        date: "2026-12-18",
+        title: "全モード共通更新",
+        items: [{ kind: "added", text: "全モード共通" }],
+      },
+    ]);
+
+    const second = await callProfile(selfhostUser, {
+      releaseNotes: fixture,
+      nowMs: Date.parse("2026-12-21T12:00:00+09:00"),
+    });
+    expect("updates" in second).toBe(false);
+  });
+});
+

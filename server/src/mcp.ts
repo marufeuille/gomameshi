@@ -25,6 +25,13 @@ import {
   profileLegalNotice,
   type LegalRevisionNotice,
 } from "./legalNotice";
+import {
+  RELEASE_NOTES,
+  pendingProfileUpdates,
+  serverVersion,
+  type ReleaseMode,
+  type ReleaseNote,
+} from "./releaseNotes";
 import { createCtx, runAction } from "./runtime";
 import * as schema from "./schema";
 
@@ -142,18 +149,28 @@ function round(n: number, digits: number): number {
 }
 
 export interface McpServerOptions {
-  /** Site origin for legal notice URLs (saas mode only; omit/null in selfhost). */
+  /** Site origin for legal notice and release note URLs (saas mode only; omit/null in selfhost). */
   siteOrigin?: string | null;
+  /** Account creation epoch ms (saas mode fallback to avoid announcing pre-signup releases). */
+  accountCreatedAt?: number | null;
   /** Override for LEGAL_REVISION_NOTICE (tests). */
   legalNotice?: LegalRevisionNotice | null;
+  /** Override for RELEASE_NOTES (tests). */
+  releaseNotes?: readonly ReleaseNote[];
   /** Clock override in ms since epoch (tests). */
   now?: () => number;
 }
 
 export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOptions): McpServer {
   const legalNotice = opts && "legalNotice" in opts ? opts.legalNotice : LEGAL_REVISION_NOTICE;
+  const releaseNotes =
+    opts && "releaseNotes" in opts && opts.releaseNotes !== undefined
+      ? opts.releaseNotes
+      : RELEASE_NOTES;
   const clock = opts?.now ?? Date.now;
   const siteOrigin = opts?.siteOrigin ?? null;
+  const accountCreatedAt = opts?.accountCreatedAt ?? null;
+  const mode: ReleaseMode = siteOrigin ? "saas" : "selfhost";
   const ctx = createCtx(db as DrizzleSqliteDODatabase<Record<string, unknown>>);
 
   async function call<K extends ActionName>(
@@ -312,7 +329,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
   }
 
   const server = new McpServer(
-    { name: "gomameshi", version: "1.0.0" },
+    { name: "gomameshi", version: serverVersion(releaseNotes) },
     { instructions: INSTRUCTIONS },
   );
 
@@ -476,23 +493,64 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     () => read(() => call("listConsumptionGroups", {})),
   );
 
+  // `get_profile` keeps `readOnlyHint: true` because it runs at the start of every
+  // conversation with only `read` scope; advancing `release_read_state` updates
+  // an internal delivery cursor (excluded from USER_TABLES, exports, and audit
+  // logs) without mutating any user-owned nutrition data.
   server.registerTool(
     "get_profile",
     {
       title: "利用者のプロフィール",
       description:
-        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・量の既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。利用規約・プライバシーポリシーの改定のお知らせがあるあいだは notice（効力発生日・要点・対象ページの URL）も返す。notice があるときは、その会話で一度だけ利用者に伝える。",
+        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・量の既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。利用規約・プライバシーポリシーの改定のお知らせがあるあいだは notice（効力発生日・要点・対象ページの URL）も返す。notice があるときは、その会話で一度だけ利用者に伝える。まだ伝えていない新機能や変更があるときは updates も返す（返した時点で既読になり次回以降は返らない）。updates があれば、その会話で一度だけ短く伝える。",
       inputSchema: z.object({}),
       annotations: readOnly,
     },
     () =>
       read(async () => {
-        const [targets, { notes }] = await Promise.all([
+        const [targets, { notes }, readRows] = await Promise.all([
           call("getSettings", {}),
           call("listUserNotes", {}),
+          db
+            .select({ lastSeenId: schema.releaseReadState.lastSeenId })
+            .from(schema.releaseReadState)
+            .where(eq(schema.releaseReadState.id, 1))
+            .limit(1),
         ]);
-        const notice = profileLegalNotice(siteOrigin, legalNotice, clock());
-        return notice ? { targets, notes, notice } : { targets, notes };
+        const now = clock();
+        const notice = profileLegalNotice(siteOrigin, legalNotice, now);
+        const lastSeenId = readRows[0]?.lastSeenId ?? null;
+        const updates = pendingProfileUpdates({
+          mode,
+          lastSeenId,
+          siteOrigin,
+          accountCreatedAt,
+          notes: releaseNotes,
+          now,
+        });
+        if (updates.length > 0) {
+          const newestId = updates[0]!.id;
+          await db
+            .insert(schema.releaseReadState)
+            .values({
+              id: 1,
+              lastSeenId: newestId,
+              updatedAt: new Date(now),
+            })
+            .onConflictDoUpdate({
+              target: schema.releaseReadState.id,
+              set: {
+                lastSeenId: newestId,
+                updatedAt: new Date(now),
+              },
+            });
+        }
+        return {
+          targets,
+          notes,
+          ...(notice ? { notice } : {}),
+          ...(updates.length > 0 ? { updates } : {}),
+        };
       }),
   );
 
@@ -959,12 +1017,21 @@ function siteOriginOf(authInfo: AuthInfo | undefined): string | null {
   return typeof origin === "string" ? origin : null;
 }
 
+function accountCreatedAtOf(authInfo: AuthInfo | undefined): number | null {
+  const createdAt = authInfo?.extra?.accountCreatedAt;
+  return typeof createdAt === "number" && Number.isFinite(createdAt) ? createdAt : null;
+}
+
 /** The MCP endpoint over one user's database. */
 export function createUserMcpHandler(db: UserDatabase, opts?: McpServerOptions) {
   return createMcpHandler((ctx) =>
     buildServer(grantOf(ctx.authInfo), db, {
       ...opts,
       siteOrigin: opts && "siteOrigin" in opts ? opts.siteOrigin : siteOriginOf(ctx.authInfo),
+      accountCreatedAt:
+        opts && "accountCreatedAt" in opts
+          ? opts.accountCreatedAt
+          : accountCreatedAtOf(ctx.authInfo),
     }),
   );
 }

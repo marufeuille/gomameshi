@@ -96,7 +96,7 @@ async function billingGate(
 
 export function mcpAuthInfo(
   auth: OAuthResourceContext<AuthProps>["auth"],
-  user: { userId: string; saas?: { origin: string } },
+  user: { userId: string; saas?: { origin: string; account?: Pick<Account, "createdAt"> } },
 ): AuthInfo {
   return {
     token: auth.token,
@@ -106,6 +106,7 @@ export function mcpAuthInfo(
     extra: {
       props: { userId: user.userId } satisfies AuthProps,
       ...(user.saas ? { siteOrigin: user.saas.origin } : {}),
+      ...(user.saas?.account ? { accountCreatedAt: user.saas.account.createdAt } : {}),
     },
   };
 }

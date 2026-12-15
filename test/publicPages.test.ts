@@ -23,6 +23,7 @@ import {
   TERMS_REVISED_DATE,
   TERMS_REVISIONS,
 } from "../server/src/publicPages";
+import { RELEASE_NOTES, type ReleaseNote } from "../server/src/releaseNotes";
 import { createSession } from "../server/src/session";
 import { b64url, sha256B64url } from "../server/src/tokens";
 import worker from "../server/src/worker";
@@ -68,6 +69,7 @@ function expectSecurityHeaders(res: Response): void {
 
 function expectFooterLinks(html: string): void {
   expect(html).toContain('href="/"');
+  expect(html).toContain('href="/updates"');
   expect(html).toContain('href="/terms"');
   expect(html).toContain('href="/privacy"');
   expect(html).toContain('href="/tokushoho"');
@@ -363,23 +365,24 @@ describe("checkout confirmation, cross-links and mode gating", () => {
     const selfhostConsent = await call(`/authorize?${query}`, {}, { ...env, ACCESS_DEV_BYPASS: "1" } as Env);
     expect(selfhostConsent.status).toBe(200);
     const selfhostHtml = await selfhostConsent.text();
+    expect(selfhostHtml).not.toContain('href="/updates"');
     expect(selfhostHtml).not.toContain('href="/terms"');
     expect(selfhostHtml).not.toContain('href="/privacy"');
     expect(selfhostHtml).not.toContain('href="/tokushoho"');
   });
 
-  it("keeps legal pages 404 and / plain text in selfhost mode, and fails closed on unknown APP_MODE", async () => {
+  it("keeps legal and updates pages 404 and / plain text in selfhost mode, and fails closed on unknown APP_MODE", async () => {
     const home = await call("/", {}, env);
     expect(home.status).toBe(200);
     expect(home.headers.get("content-type")).toContain("text/plain");
     expect(await home.text()).toContain("ごまめし MCP サーバー");
 
-    for (const path of ["/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect((await call(path, {}, env)).status, path).toBe(404);
     }
 
     const badMode = { ...env, APP_MODE: "invalid" } as Env;
-    for (const path of ["/", "/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/", "/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect((await call(path, {}, badMode)).status, path).toBe(503);
     }
   });
@@ -388,6 +391,17 @@ describe("checkout confirmation, cross-links and mode gating", () => {
 function createProviderWithNotice(notice: LegalRevisionNotice | null, nowMs: () => number): OAuthProvider<Env> {
   let options!: OAuthProviderOptions<Env>;
   const authApp = createAuthApp(() => options, { legalNotice: notice, now: nowMs });
+  options = createOAuthOptions(
+    authApp,
+    { fetch: async () => new Response("unused", { status: 500 }) },
+    env.MCP_RESOURCE_URL,
+  );
+  return new OAuthProvider(options);
+}
+
+function createProviderWithReleaseNotes(releaseNotes: readonly ReleaseNote[]): OAuthProvider<Env> {
+  let options!: OAuthProviderOptions<Env>;
+  const authApp = createAuthApp(() => options, { releaseNotes });
   options = createOAuthOptions(
     authApp,
     { fetch: async () => new Response("unused", { status: 500 }) },
@@ -567,3 +581,82 @@ describe("legal revision notice", () => {
     expect(await selfhostRes.text()).toContain("ごまめし MCP サーバー");
   });
 });
+
+describe("release history (/updates and /account summary)", () => {
+  it("serves /updates in saas mode with security headers, footer links, and default release notes", async () => {
+    const res = await call("/updates");
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    const html = await res.text();
+    expect(html).toContain("更新履歴");
+    expect(html).toContain("2026年12月15日");
+    expect(html).toContain(RELEASE_NOTES[0]!.title);
+    expect(html).not.toContain("<script");
+    expectFooterLinks(html);
+  });
+
+  it("filters selfhost entries, escapes HTML, and handles empty lists on /updates and /account", async () => {
+    const fixture: ReleaseNote[] = [
+      {
+        id: "2026-12-22",
+        title: "セルフホスト専用",
+        scope: "selfhost",
+        announce: true,
+        items: [{ kind: "changed", text: "selfhost only change" }],
+      },
+      {
+        id: "2026-12-20",
+        title: "新しい検索機能 <script>alert(1)</script>",
+        scope: "all",
+        announce: true,
+        items: [{ kind: "added", text: "あいまい検索を追加 <img src=x onerror=alert(1)>" }],
+      },
+      {
+        id: "2026-12-15",
+        title: "ホスティング版公開",
+        scope: "saas",
+        announce: false,
+        items: [{ kind: "improved", text: "初回リリースノート" }],
+      },
+    ];
+    const provider = createProviderWithReleaseNotes(fixture);
+
+    const updatesHtml = await (await callProvider(provider, "/updates")).text();
+    expect(updatesHtml).toContain('id="2026-12-20"');
+    expect(updatesHtml).toContain('id="2026-12-15"');
+    expect(updatesHtml).toContain("2026年12月20日");
+    expect(updatesHtml).toContain("新しい検索機能 &lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(updatesHtml).toContain("あいまい検索を追加 &lt;img src=x onerror=alert(1)&gt;");
+    expect(updatesHtml).toContain("ホスティング版公開");
+    expect(updatesHtml).not.toContain("<script>alert(1)</script>");
+    expect(updatesHtml).not.toContain("セルフホスト専用");
+    expect(updatesHtml).not.toContain("selfhost only change");
+
+    const r = await signInWithGoogle(env.DB, PEPPER, `updates-acc-${crypto.randomUUID()}`);
+    if (r.kind !== "signed_in") throw new Error("sign-in failed");
+    const { setCookie } = await createSession(env.DB, r.account.id);
+    const cookie = setCookie.split(";")[0]!;
+
+    // /account renders ONLY the latest 1 SaaS-visible entry and the link to /updates.
+    const accountHtml = await (await callProvider(provider, "/account", { headers: { cookie } })).text();
+    expect(accountHtml).toContain("最新の更新");
+    expect(accountHtml).toContain('<a class="section-more-link" href="/updates">すべて見る →</a>');
+    expect(accountHtml).toContain("新しい検索機能 &lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(accountHtml).not.toContain("ホスティング版公開");
+    expect(accountHtml).not.toContain("初回リリースノート");
+    expect(accountHtml).not.toContain("セルフホスト専用");
+
+    // Empty / selfhost-only list renders fallback message on /updates and omits section on /account.
+    const selfhostOnlyProvider = createProviderWithReleaseNotes([fixture[0]!]);
+    const emptyUpdatesHtml = await (await callProvider(selfhostOnlyProvider, "/updates")).text();
+    expect(emptyUpdatesHtml).toContain("まだ更新履歴はありません。");
+    expect(emptyUpdatesHtml).not.toContain("セルフホスト専用");
+
+    const emptyAccountHtml = await (
+      await callProvider(selfhostOnlyProvider, "/account", { headers: { cookie } })
+    ).text();
+    expect(emptyAccountHtml).not.toContain("最新の更新");
+    expect(emptyAccountHtml).not.toContain("すべて見る");
+  });
+});
+

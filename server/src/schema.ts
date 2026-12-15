@@ -264,3 +264,13 @@ export const userNotes = sqliteTable("user_notes", {
     .$defaultFn(() => new Date()),
   deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
 });
+
+// release_read_state: single-row internal cursor recording the newest
+// release-note id delivered to this user via `get_profile.updates`.
+// Intentionally excluded from USER_TABLES so it is not exported in
+// snapshots and does not block `isEmpty()` for snapshot imports.
+export const releaseReadState = sqliteTable("release_read_state", {
+  id: integer("id").primaryKey(),
+  lastSeenId: text("last_seen_id").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});

@@ -162,6 +162,19 @@ export class UserDb extends DurableObject<Env> {
     await this.ctx.storage.deleteAll();
   }
 
+  /**
+   * Initializes the release-note read cursor for a brand-new account so past
+   * releases are not announced when the user connects for the first time.
+   */
+  async initReleaseCursor(latestId: string): Promise<void> {
+    if (this.purged || !latestId) return;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO release_read_state (id, last_seen_id, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO NOTHING",
+      latestId,
+      Date.now(),
+    );
+  }
+
   // ------------------------------------------------------------------ internals
 
   private readSequences(includeAuditLogs: boolean): UserSnapshot["sequences"] {

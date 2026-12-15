@@ -1138,6 +1138,120 @@ button.deny:hover {
   color: var(--ink-secondary);
 }
 
+.section-block-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.section-block-head h2 {
+  margin: 0;
+}
+
+.section-more-link {
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.section-more-link:hover {
+  text-decoration: underline;
+}
+
+.release-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.release-list .release-entry {
+  margin: 0;
+}
+
+.release-entry-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.release-date {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.release-title {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.4;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.release-entry--compact .release-title {
+  font-size: 15px;
+}
+
+.release-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.release-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+}
+
+.release-kind {
+  flex-shrink: 0;
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-badge);
+  background-color: var(--bg-soft);
+  font-size: 11px;
+  line-height: 1.5;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.release-kind--added {
+  border-color: var(--border-notice);
+  background-color: var(--bg-notice);
+  color: var(--accent);
+}
+
+.release-kind--improved {
+  border-color: var(--border-card);
+  background-color: var(--bg-tile);
+  color: var(--ink-primary);
+}
+
+.release-kind--fixed {
+  border-color: var(--border-warn);
+  background-color: var(--bg-warn);
+  color: var(--warn);
+}
+
+.release-kind--changed {
+  border-color: var(--border-soft);
+  background-color: var(--bg-soft);
+  color: var(--ink-secondary);
+}
+
 .status-header {
   display: flex;
   align-items: center;

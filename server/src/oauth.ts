@@ -35,6 +35,7 @@ import { escapeHtml, page, redirect } from "./html";
 import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
 import { SCOPES } from "./mcp";
 import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
+import { RELEASE_NOTES, type ReleaseNote } from "./releaseNotes";
 import {
   misconfigured,
   registerSaasRoutes,
@@ -257,6 +258,7 @@ async function parseRequest(
 
 export interface AuthAppOptions {
   legalNotice?: LegalRevisionNotice | null;
+  releaseNotes?: readonly ReleaseNote[];
   now?: () => number;
 }
 
@@ -270,6 +272,10 @@ export function createAuthApp(
   opts?: AuthAppOptions,
 ): Hono<HonoEnv> {
   const legalNotice = opts && "legalNotice" in opts ? opts.legalNotice : LEGAL_REVISION_NOTICE;
+  const releaseNotes =
+    opts && "releaseNotes" in opts && opts.releaseNotes !== undefined
+      ? opts.releaseNotes
+      : RELEASE_NOTES;
   const clock = opts?.now ?? Date.now;
   const app = new Hono<HonoEnv>();
 
@@ -323,9 +329,9 @@ export function createAuthApp(
     return c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。");
   });
 
-  registerPublicRoutes(app);
-  registerSaasRoutes(app);
-  registerAccountRoutes(app, getOptions, { legalNotice, now: clock });
+  registerPublicRoutes(app, { releaseNotes });
+  registerSaasRoutes(app, { releaseNotes });
+  registerAccountRoutes(app, getOptions, { legalNotice, releaseNotes, now: clock });
   registerBillingRoutes(app);
   registerAdminRoutes(app, getOptions);
 
