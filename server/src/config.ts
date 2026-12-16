@@ -150,6 +150,16 @@ const trimmed = (value: string | undefined): string | null => {
   return s ? s : null;
 };
 
+/** Deployment origin derived from MCP_RESOURCE_URL, or null when unset/invalid. */
+export function siteOrigin(env: { MCP_RESOURCE_URL?: string }): string | null {
+  try {
+    const origin = new URL(env.MCP_RESOURCE_URL ?? "").origin;
+    return origin === "null" ? null : origin;
+  } catch {
+    return null;
+  }
+}
+
 /** Optional settings shown on public saas pages (/ , /terms, /privacy, /tokushoho). */
 export function publicSiteConfig(env: AppEnv): PublicSiteConfig {
   return {
