@@ -28,12 +28,30 @@ export const escapeHtml = (s: string) =>
 
 export type PageLayout = "landing" | "wide" | "narrow";
 
+export interface OpenGraphMeta {
+  /** Canonical absolute URL for the page (without tracking query params). */
+  url?: string;
+  /** Open Graph type (defaults to "website"). */
+  type?: string;
+  /** Site name (e.g. "ごまめし"). */
+  siteName?: string;
+  /** Absolute URL of the preview image. */
+  image?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  imageType?: string;
+  imageAlt?: string;
+  /** Twitter card type (defaults to "summary_large_image" when image is set, else "summary"). */
+  twitterCard?: "summary" | "summary_large_image";
+}
+
 export interface PageOptions {
   wide?: boolean;
   layout?: PageLayout;
   header?: string;
   footer?: string;
   description?: string;
+  og?: OpenGraphMeta;
   /**
    * Replaces the default Content-Security-Policy. Only the sign-in
    * challenge page uses it, to let Turnstile's own origin load
@@ -41,6 +59,31 @@ export interface PageOptions {
    * allows no script at all.
    */
   csp?: string;
+}
+
+function renderOpenGraphTags(title: string, description: string | undefined, og: OpenGraphMeta): string {
+  const tags: string[] = [
+    `<meta property="og:type" content="${escapeHtml(og.type ?? "website")}">`,
+    ...(og.siteName ? [`<meta property="og:site_name" content="${escapeHtml(og.siteName)}">`] : []),
+    `<meta property="og:locale" content="ja_JP">`,
+    `<meta property="og:title" content="${escapeHtml(title)}">`,
+    ...(description ? [`<meta property="og:description" content="${escapeHtml(description)}">`] : []),
+    ...(og.url ? [`<meta property="og:url" content="${escapeHtml(og.url)}">`] : []),
+    ...(og.image
+      ? [
+          `<meta property="og:image" content="${escapeHtml(og.image)}">`,
+          ...(og.imageWidth != null ? [`<meta property="og:image:width" content="${og.imageWidth}">`] : []),
+          ...(og.imageHeight != null ? [`<meta property="og:image:height" content="${og.imageHeight}">`] : []),
+          ...(og.imageType ? [`<meta property="og:image:type" content="${escapeHtml(og.imageType)}">`] : []),
+          ...(og.imageAlt ? [`<meta property="og:image:alt" content="${escapeHtml(og.imageAlt)}">`] : []),
+        ]
+      : []),
+    `<meta name="twitter:card" content="${escapeHtml(og.twitterCard ?? (og.image ? "summary_large_image" : "summary"))}">`,
+    `<meta name="twitter:title" content="${escapeHtml(title)}">`,
+    ...(description ? [`<meta name="twitter:description" content="${escapeHtml(description)}">`] : []),
+    ...(og.image ? [`<meta name="twitter:image" content="${escapeHtml(og.image)}">`] : []),
+  ];
+  return tags.join("");
 }
 
 export function page(
@@ -68,10 +111,11 @@ export function page(
   const descTag = options.description
     ? `<meta name="description" content="${escapeHtml(options.description)}">`
     : "";
+  const ogTags = options.og ? renderOpenGraphTags(title, options.description, options.og) : "";
   const content = layout === "landing" ? body : `<div class="page-shell">${body}</div>`;
 
   return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>${descTag}<link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>${SITE_CSS}</style></head><body class="layout-${layout}">${options.header ?? ""}<main class="page-main">${content}</main>${options.footer ?? ""}</body></html>`,
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>${descTag}${ogTags}<link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>${SITE_CSS}</style></head><body class="layout-${layout}">${options.header ?? ""}<main class="page-main">${content}</main>${options.footer ?? ""}</body></html>`,
     { status, headers: h },
   );
 }

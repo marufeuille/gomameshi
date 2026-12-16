@@ -135,6 +135,23 @@ describe("public pages in saas mode", () => {
     expect(noPriceHtml).not.toContain("月額290円");
   });
 
+  it("includes Open Graph and Twitter Card metadata on / without leaking ref query into og:url", async () => {
+    const html = await (await call("/?ref=note-launch")).text();
+    expect(html).toContain('<meta property="og:type" content="website">');
+    expect(html).toContain('<meta property="og:site_name" content="ごまめし">');
+    expect(html).toContain('<meta property="og:locale" content="ja_JP">');
+    expect(html).toContain('<meta property="og:title" content="ごまめし — AI から使う PFC 食事ログ MCP サーバー">');
+    expect(html).toContain('<meta property="og:description" content="Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。');
+    expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/">`);
+    expect(html).not.toContain("?ref=note-launch");
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain('<meta property="og:image:width" content="1536">');
+    expect(html).toContain('<meta property="og:image:height" content="861">');
+    expect(html).toContain('<meta property="og:image:type" content="image/jpeg">');
+    expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
+    expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}/assets/hero.jpg">`);
+  });
+
   it("keeps the landing page concise on client plans and leaves the account-loss warning to /terms", async () => {
     const html = await (await call("/")).text();
     expect(html).toContain("お使いの AI サービスのプランや仕様によります");
@@ -591,6 +608,8 @@ describe("release history (/updates and /account summary)", () => {
     expect(html).toContain("更新履歴");
     expect(html).toContain("2026年12月15日");
     expect(html).toContain(RELEASE_NOTES[0]!.title);
+    expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/updates">`);
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
     expect(html).not.toContain("<script");
     expectFooterLinks(html);
   });

@@ -4,9 +4,9 @@
 // and / keeps its plain text message.
 
 import type { Context, Hono } from "hono";
-import { appMode, publicSiteConfig, type AppEnv, type PublicSiteConfig } from "./config";
+import { appMode, publicSiteConfig, siteOrigin, type AppEnv, type PublicSiteConfig } from "./config";
 import { BRAND_MARK_SVG } from "./heroImageData";
-import { escapeHtml, page, type PageLayout } from "./html";
+import { escapeHtml, page, type OpenGraphMeta, type PageLayout } from "./html";
 import {
   LEGAL_REVISION_NOTICE,
   activeLegalNotice,
@@ -124,7 +124,7 @@ function renderReleaseItems(items: readonly ReleaseItem[]): string {
 }
 
 /** Public release history page (GET /updates, saas mode only). */
-export function updatesPage(notes: readonly ReleaseNote[] = RELEASE_NOTES): Response {
+export function updatesPage(notes: readonly ReleaseNote[] = RELEASE_NOTES, origin: string | null = null): Response {
   const entries = releasesForMode("saas", notes);
   const body =
     entries.length === 0
@@ -153,7 +153,11 @@ export function updatesPage(notes: readonly ReleaseNote[] = RELEASE_NOTES): Resp
 ${body}`,
     200,
     undefined,
-    { wide: true },
+    {
+      wide: true,
+      description: "ごまめしの新機能や改善の履歴です。",
+      og: publicOg(origin, "/updates"),
+    },
   );
 }
 
@@ -178,12 +182,29 @@ export function latestUpdateSection(notes: readonly ReleaseNote[] = RELEASE_NOTE
 </section>`;
 }
 
+function publicOg(origin: string | null, path: string): OpenGraphMeta {
+  return {
+    type: "website",
+    siteName: "ごまめし",
+    ...(origin
+      ? {
+          url: `${origin}${path}`,
+          image: `${origin}/assets/hero.jpg`,
+          imageWidth: 1536,
+          imageHeight: 861,
+          imageType: "image/jpeg",
+          imageAlt: "ごまめしのイラスト",
+        }
+      : {}),
+  };
+}
+
 export function saasPage(
   title: string,
   body: string,
   status = 200,
   headers?: HeadersInit,
-  opts?: { wide?: boolean; layout?: PageLayout; description?: string; csp?: string },
+  opts?: { wide?: boolean; layout?: PageLayout; description?: string; og?: OpenGraphMeta; csp?: string },
 ): Response {
   return page(title, body, status, headers, {
     wide: opts?.wide,
@@ -191,6 +212,7 @@ export function saasPage(
     header: saasHeader(),
     footer: saasFooter(),
     description: opts?.description,
+    og: opts?.og,
     csp: opts?.csp,
   });
 }
@@ -231,6 +253,7 @@ export function saasLanding(
   opts?: { notice?: LegalRevisionNotice | null; now?: number },
 ): Response {
   const cfg = publicSiteConfig(env);
+  const origin = siteOrigin(env);
   const signUpQuery = new URLSearchParams({ return_to: "/account" });
   if (channel) signUpQuery.set("ref", channel);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
@@ -468,6 +491,7 @@ export function saasLanding(
       layout: "landing",
       description:
         "Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。普段使っている AI に食事の内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。",
+      og: publicOg(origin, "/"),
     },
   );
 }
@@ -768,7 +792,7 @@ export function registerPublicRoutes(
   app.use("/privacy", saasOnly);
   app.use("/tokushoho", saasOnly);
 
-  app.get("/updates", () => updatesPage(opts?.releaseNotes));
+  app.get("/updates", (c) => updatesPage(opts?.releaseNotes, siteOrigin(c.env)));
   app.get("/terms", (c) => termsPage(publicSiteConfig(c.env)));
   app.get("/privacy", (c) => privacyPage(publicSiteConfig(c.env)));
   app.get("/tokushoho", (c) => tokushohoPage(publicSiteConfig(c.env)));
