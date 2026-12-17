@@ -42,6 +42,20 @@ export const foods = sqliteTable("foods", {
   vitaminB12Mcg: real("vitamin_b12_mcg"),
   folateMcg: real("folate_mcg"),
   vitaminCMg: real("vitamin_c_mg"),
+  vitaminAMcg: real("vitamin_a_mcg"),
+  vitaminEMg: real("vitamin_e_mg"),
+  vitaminKMcg: real("vitamin_k_mcg"),
+  niacinMg: real("niacin_mg"),
+  cholesterolMg: real("cholesterol_mg"),
+  zincMg: real("zinc_mg"),
+  phosphorusMg: real("phosphorus_mg"),
+  copperMg: real("copper_mg"),
+  saturatedFatG: real("saturated_fat_g"),
+  n3FatG: real("n3_fat_g"),
+  // Which of the values above are estimates rather than measured or
+  // printed values: a JSON array of nutrient keys (saltG or a micronutrient
+  // key). Set for blends whose parts carry estimates; null means none.
+  estimatedNutrients: text("estimated_nutrients"),
   source: text("source", {
     enum: ["table", "label", "manual", "ai", "blend"],
   }).notNull(),
@@ -105,6 +119,16 @@ export const mealLogs = sqliteTable("meal_logs", {
   vitaminB12Mcg: real("vitamin_b12_mcg"),
   folateMcg: real("folate_mcg"),
   vitaminCMg: real("vitamin_c_mg"),
+  vitaminAMcg: real("vitamin_a_mcg"),
+  vitaminEMg: real("vitamin_e_mg"),
+  vitaminKMcg: real("vitamin_k_mcg"),
+  niacinMg: real("niacin_mg"),
+  cholesterolMg: real("cholesterol_mg"),
+  zincMg: real("zinc_mg"),
+  phosphorusMg: real("phosphorus_mg"),
+  copperMg: real("copper_mg"),
+  saturatedFatG: real("saturated_fat_g"),
+  n3FatG: real("n3_fat_g"),
   // 外食フラグ： 1 when this entry was eaten out. The flag marks the day as
   // containing an estimated meal (public nutrition labels on chains are
   // close, but the record is still an outside meal) so the dashboard can
@@ -118,6 +142,14 @@ export const mealLogs = sqliteTable("meal_logs", {
   // nutrient snapshot above always comes from the base food's master
   // values; the note only explains the conversion. Null for normal logs.
   assistNote: text("assist_note"),
+  // Where the nutrient snapshot came from （値の出どころ）, as JSON:
+  // { source, estimated, decomposed, decomposition? } — the basis the entry
+  // was logged from (label, table, ai, manual, blend, recipe, dish), which
+  // nutrient keys are estimates, which were filled by decomposing the item
+  // into composition-table foods, and that decomposition itself (parts,
+  // grams, rationale, and the check against the label values). Null for
+  // entries logged before this column existed.
+  nutrientBasis: text("nutrient_basis"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -191,6 +223,16 @@ export const recipes = sqliteTable("recipes", {
   totalsVitaminB12Mcg: real("totals_vitamin_b12_mcg"),
   totalsFolateMcg: real("totals_folate_mcg"),
   totalsVitaminCMg: real("totals_vitamin_c_mg"),
+  totalsVitaminAMcg: real("totals_vitamin_a_mcg"),
+  totalsVitaminEMg: real("totals_vitamin_e_mg"),
+  totalsVitaminKMcg: real("totals_vitamin_k_mcg"),
+  totalsNiacinMg: real("totals_niacin_mg"),
+  totalsCholesterolMg: real("totals_cholesterol_mg"),
+  totalsZincMg: real("totals_zinc_mg"),
+  totalsPhosphorusMg: real("totals_phosphorus_mg"),
+  totalsCopperMg: real("totals_copper_mg"),
+  totalsSaturatedFatG: real("totals_saturated_fat_g"),
+  totalsN3FatG: real("totals_n3_fat_g"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

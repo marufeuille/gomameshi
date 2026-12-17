@@ -3,9 +3,11 @@
 // Durable Object RPC 32 MiB single-value ceiling.
 //
 // Measured at the time of writing: a meal_logs row costs about 505 bytes of
-// JSON and about 444 bytes serialized for RPC. This test still watches per-row
-// growth so schema bloat stays visible, and verifies `exportJsonStream()`
-// against `exportAll()` across multiple `EXPORT_PAGE_SIZE` pages.
+// JSON and about 444 bytes serialized for RPC. GOMA-284 added ten nutrient
+// columns and nutrient_basis, which brought the same row (all of them
+// empty) to about 720 bytes. This test still watches per-row growth so
+// schema bloat stays visible, and verifies `exportJsonStream()` against
+// `exportAll()` across multiple `EXPORT_PAGE_SIZE` pages.
 
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
@@ -13,8 +15,8 @@ import { describe, expect, it } from "vitest";
 import { EXPORT_PAGE_SIZE } from "../server/src/userDb";
 import type { UserSnapshot } from "../server/src/userData";
 
-/** Comfortably above today's 505, so ordinary schema work does not trip it. */
-const MAX_BYTES_PER_ROW = 700;
+/** Above today's ~720, so ordinary schema work does not trip it. */
+const MAX_BYTES_PER_ROW = 800;
 const ROWS = 2_000;
 
 describe("snapshot size and streaming export", () => {

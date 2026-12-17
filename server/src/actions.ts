@@ -20,6 +20,17 @@ import {
   type FoodRow,
 } from "./catalog";
 import {
+  MICRO_KEYS,
+  MICRO_MAX,
+  MICRO_ROUND,
+  TRACKED_KEYS,
+  isTrackedKey,
+  sugarOf,
+  type MicroKey,
+  type MicroValues,
+  type TrackedKey,
+} from "./nutrients";
+import {
   coreMatchKey,
   foodCores,
   scoreFoodMatches,
@@ -31,7 +42,6 @@ type LogRow = typeof schema.mealLogs.$inferSelect;
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 const round2 = (n: number) => Math.round(n * 100) / 100;
-const round0 = (n: number) => Math.round(n);
 
 // Citation URLs are rendered as <a href> in the client, so a bare
 // z.string().url() is not enough: it happily accepts javascript: /
@@ -47,83 +57,37 @@ export const httpUrl = (max: number) =>
     });
 
 // ---------------------------------------------------------------------------
-// Micronutrients （微量栄養素） — the 12 nullable nutrient fields that ride
+// Micronutrients （微量栄養素） — the nullable nutrient fields that ride
 // alongside PFC + salt everywhere (food master, meal-log snapshots,
-// research records, recipe lines/totals, blend bases). Unknown is always
-// null: never 0-filled, never guessed. Daily totals sum the known values
-// only and stay null when every entry is unknown for that nutrient.
+// recipe lines/totals, blend bases). The list, units and definitions live
+// in nutrients.ts. Unknown is always null: never 0-filled, never an
+// ungrounded guess. Daily totals sum the known values only and stay null
+// when every entry is unknown for that nutrient.
 // ---------------------------------------------------------------------------
 
-const MICRO_KEYS = [
-  "fiberG",
-  "potassiumMg",
-  "calciumMg",
-  "magnesiumMg",
-  "ironMg",
-  "vitaminDMcg",
-  "vitaminB1Mg",
-  "vitaminB2Mg",
-  "vitaminB6Mg",
-  "vitaminB12Mcg",
-  "folateMcg",
-  "vitaminCMg",
-] as const;
-type MicroKey = (typeof MICRO_KEYS)[number];
-type MicroValues = Record<MicroKey, number | null>;
-
-const MICRO_ROUND: Record<MicroKey, (n: number) => number> = {
-  fiberG: round1,
-  potassiumMg: round0,
-  calciumMg: round0,
-  magnesiumMg: round0,
-  ironMg: round2,
-  vitaminDMcg: round1,
-  vitaminB1Mg: round2,
-  vitaminB2Mg: round2,
-  vitaminB6Mg: round2,
-  vitaminB12Mcg: round1,
-  folateMcg: round0,
-  vitaminCMg: round0,
+type MicroZodShape = { [K in MicroKey]: z.ZodNullable<z.ZodNumber> };
+type MicroInputZodShape = {
+  [K in MicroKey]: z.ZodOptional<z.ZodNullable<z.ZodNumber>>;
 };
 
-// Micronutrient fields for MODEL-RESPONSE schemas (label photo read,
-// staged lookup extraction). The numeric ranges are enforced HERE, in
-// the schema the model must answer to — the same bounds the action
-// request schemas use (microInputZod) — so an out-of-range value fails
-// validation at the boundary and is retried there, instead of passing
-// through and being caught (or missed) by range checks scattered
-// through the downstream code. Semantic checks that a schema cannot
-// express (grounding against the cited material, candidate-pool
-// membership) stay in the handlers.
-const microZod = {
-  fiberG: z.number().min(0).max(100000).nullable(),
-  potassiumMg: z.number().min(0).max(1000000).nullable(),
-  calciumMg: z.number().min(0).max(1000000).nullable(),
-  magnesiumMg: z.number().min(0).max(1000000).nullable(),
-  ironMg: z.number().min(0).max(100000).nullable(),
-  vitaminDMcg: z.number().min(0).max(100000).nullable(),
-  vitaminB1Mg: z.number().min(0).max(100000).nullable(),
-  vitaminB2Mg: z.number().min(0).max(100000).nullable(),
-  vitaminB6Mg: z.number().min(0).max(100000).nullable(),
-  vitaminB12Mcg: z.number().min(0).max(100000).nullable(),
-  folateMcg: z.number().min(0).max(1000000).nullable(),
-  vitaminCMg: z.number().min(0).max(1000000).nullable(),
-};
+// Micronutrient fields for response schemas and stored payloads. The
+// numeric ranges are enforced HERE, in the schema — the same bounds the
+// action request schemas use (microInputZod) — so an out-of-range value
+// fails validation at the boundary instead of being caught (or missed)
+// by range checks scattered through the downstream code.
+const microZod = Object.fromEntries(
+  MICRO_KEYS.map((k) => [k, z.number().min(0).max(MICRO_MAX[k]).nullable()]),
+) as MicroZodShape;
 
-const microInputZod = {
-  fiberG: z.number().min(0).max(100000).nullable().optional(),
-  potassiumMg: z.number().min(0).max(1000000).nullable().optional(),
-  calciumMg: z.number().min(0).max(1000000).nullable().optional(),
-  magnesiumMg: z.number().min(0).max(1000000).nullable().optional(),
-  ironMg: z.number().min(0).max(100000).nullable().optional(),
-  vitaminDMcg: z.number().min(0).max(100000).nullable().optional(),
-  vitaminB1Mg: z.number().min(0).max(100000).nullable().optional(),
-  vitaminB2Mg: z.number().min(0).max(100000).nullable().optional(),
-  vitaminB6Mg: z.number().min(0).max(100000).nullable().optional(),
-  vitaminB12Mcg: z.number().min(0).max(100000).nullable().optional(),
-  folateMcg: z.number().min(0).max(1000000).nullable().optional(),
-  vitaminCMg: z.number().min(0).max(1000000).nullable().optional(),
-};
+const microInputZod = Object.fromEntries(
+  MICRO_KEYS.map((k) => [
+    k,
+    z.number().min(0).max(MICRO_MAX[k]).nullable().optional(),
+  ]),
+) as MicroInputZodShape;
+
+/** A salt or micronutrient key （値の出どころを持つ栄養素）. */
+const trackedKeyZod = z.string().refine(isTrackedKey);
 
 function microsOf(src: MicroValues): MicroValues {
   const out = {} as MicroValues;
@@ -162,6 +126,24 @@ function sumMicros(list: MicroValues[]): MicroValues {
     }
     out[key] = known ? MICRO_ROUND[key](sum) : null;
   }
+  return out;
+}
+
+type TotalsMicroKey = `totals${Capitalize<MicroKey>}`;
+const totalsKeyOf = (k: MicroKey) =>
+  `totals${k[0]!.toUpperCase()}${k.slice(1)}` as TotalsMicroKey;
+
+/** A recipe row's micronutrient totals, keyed like a food's. */
+function recipeTotalsMicros(row: Record<TotalsMicroKey, number | null>): MicroValues {
+  const out = {} as MicroValues;
+  for (const k of MICRO_KEYS) out[k] = row[totalsKeyOf(k)];
+  return out;
+}
+
+/** Micronutrient values as recipe totals columns. */
+function asTotalsColumns(m: MicroValues): Record<TotalsMicroKey, number | null> {
+  const out = {} as Record<TotalsMicroKey, number | null>;
+  for (const k of MICRO_KEYS) out[totalsKeyOf(k)] = m[k];
   return out;
 }
 /** Micronutrients from optional action input (absent = unknown = null). */
@@ -209,6 +191,11 @@ const foodOut = z.object({
   carbsG: z.number(),
   saltG: z.number().nullable(),
   ...microZod,
+  // 糖質 (carbs − fiber), derived; null when fiber is unknown.
+  sugarG: z.number().nullable(),
+  // Salt / micronutrient keys whose value is an estimate （成分表の括弧つき
+  // の値、または推定を含む部品から計算した配合食品の値）.
+  estimatedNutrients: z.array(trackedKeyZod),
   source: z.enum(["table", "label", "manual", "ai", "blend"]),
   blend: blendOut.nullable(),
   sourceName: z.string().nullable(),
@@ -236,6 +223,8 @@ function toFoodOut(row: FoodRow): z.infer<typeof foodOut> {
     carbsG: row.carbsG,
     saltG: row.saltG,
     ...microsOf(row),
+    sugarG: sugarOf(row.carbsG, row.fiberG),
+    estimatedNutrients: knownTracked(estimatedKeysOf(row), row),
     source: row.source,
     blend: parseBlendJson(row.blendJson),
     sourceName: row.sourceName,
@@ -366,6 +355,337 @@ function parseAssistNote(json: string | null): AssistNote | null {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 値の出どころ （nutrient basis） of a meal-log snapshot.
+//
+// source: what the snapshot was computed from — the logged food's own
+//   values (its source: table / label / manual / ai / blend), a recipe, or
+//   a dish decomposed into parts.
+// estimated: the salt / micronutrient keys whose value is an estimate
+//   rather than a measured or printed value — the composition table's own
+//   estimates （括弧つきの値）, and every value filled by decomposition.
+// decomposed: the keys the food's own values lacked and that were filled
+//   by decomposing the item into composition-table foods.
+// decomposition: that decomposition — parts and grams for the amount
+//   eaten, the rationale, which earlier entry it was carried over from, and
+//   the check of its energy/PFC against the food's own (label) values.
+//
+// Label values always win: decomposition only fills what the food lacks.
+// ---------------------------------------------------------------------------
+
+const basisSourceEnum = z.enum([
+  "table",
+  "label",
+  "manual",
+  "ai",
+  "blend",
+  "recipe",
+  "dish",
+]);
+
+const decompositionPartOut = z.object({
+  partName: z.string(),
+  foodId: z.number().nullable(),
+  foodName: z.string().nullable(),
+  grams: z.number().nullable(),
+  rationale: z.string(),
+  status: z.enum(["counted", "excluded", "unmatched"]),
+});
+
+const pfcPairOut = z.object({ own: z.number(), decomposition: z.number() });
+
+// The decomposition's energy/PFC next to the food's own values. warning is
+// true when they differ enough that the grams of the parts are doubtful.
+const decompositionCheckOut = z.object({
+  kcal: pfcPairOut,
+  proteinG: pfcPairOut,
+  fatG: pfcPairOut,
+  carbsG: pfcPairOut,
+  warning: z.boolean(),
+  message: z.string().nullable(),
+});
+
+const decompositionOut = z.object({
+  rationale: z.string(),
+  inheritedFrom: z.number().nullable(),
+  parts: z.array(decompositionPartOut),
+  check: decompositionCheckOut,
+});
+
+const nutrientBasisOut = z.object({
+  source: basisSourceEnum,
+  estimated: z.array(trackedKeyZod),
+  decomposed: z.array(trackedKeyZod),
+  decomposition: decompositionOut.nullable(),
+});
+
+type NutrientBasis = z.infer<typeof nutrientBasisOut>;
+type Decomposition = z.infer<typeof decompositionOut>;
+
+/** Parse a stored nutrient basis; a missing or corrupt payload reads as null. */
+function parseNutrientBasis(json: string | null): NutrientBasis | null {
+  if (json == null) return null;
+  try {
+    const parsed = nutrientBasisOut.safeParse(unwrapStoredJson(JSON.parse(json)));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The salt / micronutrient keys a food marks as estimates. */
+function estimatedKeysOf(food: { estimatedNutrients: string | null }): TrackedKey[] {
+  if (food.estimatedNutrients == null) return [];
+  try {
+    const raw: unknown = JSON.parse(food.estimatedNutrients);
+    return Array.isArray(raw)
+      ? raw.filter((k): k is TrackedKey => typeof k === "string" && isTrackedKey(k))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Keys in `keys` whose value in `values` is known, in TRACKED_KEYS order. */
+function knownTracked(
+  keys: Iterable<TrackedKey>,
+  values: Record<TrackedKey, number | null>,
+): TrackedKey[] {
+  const set = new Set(keys);
+  return TRACKED_KEYS.filter((k) => set.has(k) && values[k] != null);
+}
+
+// A decomposition part as the client sends it (log_meal, update_meal_log).
+const decompositionPartIn = z.object({
+  partName: z.string().min(1).max(60),
+  foodId: z.number().int().positive().nullable(),
+  grams: z.number().positive().max(100000).nullable(),
+  rationale: z.string().max(300),
+  status: z.enum(["counted", "excluded", "unmatched"]),
+});
+
+const decompositionIn = z.object({
+  rationale: z.string().max(500),
+  parts: z.array(decompositionPartIn).min(1).max(12),
+});
+
+type DecompositionIn = z.infer<typeof decompositionIn>;
+
+type TrackedValues = Record<TrackedKey, number | null>;
+type Snapshot = {
+  kcal: number;
+  proteinG: number;
+  fatG: number;
+  carbsG: number;
+} & TrackedValues;
+
+// How far the decomposition may drift from the food's own values before
+// the grams of its parts are called doubtful: energy by 25% (and 30 kcal),
+// each of P/F/C by 30% (and 3 g).
+const CHECK_KCAL = { ratio: 0.25, floor: 30 };
+const CHECK_PFC = { ratio: 0.3, floor: 3 };
+
+function driftTooFar(own: number, dec: number, rule: { ratio: number; floor: number }) {
+  const diff = Math.abs(own - dec);
+  return diff > rule.floor && diff > own * rule.ratio;
+}
+
+/**
+ * Applies a decomposition to an entry's snapshot: each counted part is
+ * recomputed from the master × grams, and a salt / micronutrient value the
+ * snapshot lacks is filled only when EVERY part carries it — an unmatched
+ * part, or a part whose food lacks the value, leaves it unknown, so a
+ * partial sum never reads as a complete one. Values the snapshot already
+ * has (the label's) are never replaced. Returns the filled snapshot, the
+ * keys filled, the estimates among the parts, and the stored decomposition.
+ */
+async function applyDecomposition(
+  db: Db,
+  snapshot: Snapshot,
+  input: DecompositionIn,
+  inheritedFrom: number | null,
+): Promise<{
+  snapshot: Snapshot;
+  decomposed: TrackedKey[];
+  decomposition: Decomposition;
+}> {
+  const ids = [
+    ...new Set(
+      input.parts.map((p) => p.foodId).filter((id): id is number => id != null),
+    ),
+  ];
+  const foodById = new Map(
+    (await loadFoodsByIds(db, ids))
+      .filter((f) => f.deletedAt == null)
+      .map((f) => [f.id, f]),
+  );
+  let kcal = 0,
+    protein = 0,
+    fat = 0,
+    carbs = 0,
+    counted = 0,
+    incomplete = false;
+  const sums = {} as Record<TrackedKey, number>;
+  const complete = {} as Record<TrackedKey, boolean>;
+  for (const k of TRACKED_KEYS) {
+    sums[k] = 0;
+    complete[k] = true;
+  }
+  const parts: Decomposition["parts"] = [];
+  for (const part of input.parts) {
+    const food = part.foodId != null ? foodById.get(part.foodId) : undefined;
+    const n = food && part.grams != null ? nutrientsForGrams(food, part.grams) : null;
+    if (part.status !== "excluded" && food && part.grams != null && n) {
+      counted += 1;
+      kcal += n.kcal;
+      protein += n.proteinG;
+      fat += n.fatG;
+      carbs += n.carbsG;
+      for (const k of TRACKED_KEYS) {
+        const v = n[k];
+        if (v == null) complete[k] = false;
+        else sums[k] += v;
+      }
+      parts.push({
+        partName: part.partName,
+        foodId: food.id,
+        foodName: food.name,
+        grams: round1(part.grams),
+        rationale: part.rationale,
+        status: "counted",
+      });
+    } else {
+      const status = part.status === "excluded" ? "excluded" : "unmatched";
+      if (status === "unmatched") incomplete = true;
+      parts.push({
+        partName: part.partName,
+        foodId: food ? food.id : null,
+        foodName: food ? food.name : null,
+        grams: part.grams != null ? round1(part.grams) : null,
+        rationale: part.rationale,
+        status,
+      });
+    }
+  }
+  if (counted === 0) {
+    throw new Error(
+      "分解に計算できる部品がありません。成分表の食品とグラム数を確認してください",
+    );
+  }
+
+  const filled: Snapshot = { ...snapshot };
+  const decomposed: TrackedKey[] = [];
+  if (!incomplete) {
+    for (const k of TRACKED_KEYS) {
+      if (snapshot[k] != null || !complete[k]) continue;
+      filled[k] = k === "saltG" ? round2(sums[k]) : MICRO_ROUND[k](sums[k]);
+      decomposed.push(k);
+    }
+  }
+
+  const dec = {
+    kcal: Math.round(kcal),
+    proteinG: round1(protein),
+    fatG: round1(fat),
+    carbsG: round1(carbs),
+  };
+  const drift: string[] = [];
+  if (driftTooFar(snapshot.kcal, dec.kcal, CHECK_KCAL)) drift.push("エネルギー");
+  if (driftTooFar(snapshot.proteinG, dec.proteinG, CHECK_PFC)) drift.push("たんぱく質");
+  if (driftTooFar(snapshot.fatG, dec.fatG, CHECK_PFC)) drift.push("脂質");
+  if (driftTooFar(snapshot.carbsG, dec.carbsG, CHECK_PFC)) drift.push("炭水化物");
+  const messages: string[] = [];
+  if (drift.length > 0) {
+    messages.push(
+      `分解から出した${drift.join("・")}が食品の値と大きくずれています。部品の量が実際と違うかもしれません`,
+    );
+  }
+  if (incomplete) {
+    messages.push("成分表に対応づけられない部品があるため、分解では値を埋めていません");
+  }
+  return {
+    snapshot: filled,
+    decomposed,
+    decomposition: {
+      rationale: input.rationale,
+      inheritedFrom,
+      parts,
+      check: {
+        kcal: { own: snapshot.kcal, decomposition: dec.kcal },
+        proteinG: { own: snapshot.proteinG, decomposition: dec.proteinG },
+        fatG: { own: snapshot.fatG, decomposition: dec.fatG },
+        carbsG: { own: snapshot.carbsG, decomposition: dec.carbsG },
+        warning: drift.length > 0,
+        message: messages.length > 0 ? messages.join("。") : null,
+      },
+    },
+  };
+}
+
+/** A stored decomposition as input again, with every gram scaled by k. */
+function decompositionAsInput(d: Decomposition, k: number): DecompositionIn {
+  return {
+    rationale: d.rationale,
+    parts: d.parts.map((p) => ({
+      partName: p.partName,
+      foodId: p.foodId,
+      grams: p.grams == null ? null : Math.min(100000, round1(p.grams * k)),
+      rationale: p.rationale,
+      status: p.status,
+    })),
+  };
+}
+
+/** The stored form of a nutrient basis. */
+function basisJson(b: NutrientBasis): string {
+  return stringifyStoredJson(b);
+}
+
+/**
+ * The newest decomposition logged for this food, rescaled to the amount
+ * being logged now — so the same item is split the same way every time
+ * until someone corrects it. Null when there is none, or when the earlier
+ * amount no longer converts with the food's current units.
+ */
+async function latestDecomposition(
+  db: Db,
+  food: FoodRow,
+  quantity: number,
+  unit: string,
+): Promise<{ input: DecompositionIn; logId: number } | null> {
+  const rows = await db
+    .select()
+    .from(schema.mealLogs)
+    .where(
+      and(
+        eq(schema.mealLogs.foodId, food.id),
+        isNull(schema.mealLogs.deletedAt),
+        sql`${schema.mealLogs.nutrientBasis} IS NOT NULL`,
+      ),
+    )
+    .orderBy(desc(schema.mealLogs.id))
+    .limit(20);
+  for (const row of rows) {
+    const d = parseNutrientBasis(row.nutrientBasis)?.decomposition;
+    if (!d) continue;
+    try {
+      const k = scaleFactor(food, quantity, unit) / scaleFactor(food, row.quantity, row.unit);
+      if (!Number.isFinite(k) || k <= 0) return null;
+      return { input: decompositionAsInput(d, k), logId: row.id };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Union of the estimate keys of the given foods. */
+function estimatesOfFoods(foods: Iterable<FoodRow>): TrackedKey[] {
+  const out = new Set<TrackedKey>();
+  for (const f of foods) for (const k of estimatedKeysOf(f)) out.add(k);
+  return [...out];
+}
+
 const logOut = z.object({
   id: z.number(),
   date: z.string(),
@@ -380,8 +700,11 @@ const logOut = z.object({
   carbsG: z.number(),
   saltG: z.number().nullable(),
   ...microZod,
+  sugarG: z.number().nullable(),
   eatingOut: z.boolean(),
   assist: assistNoteOut.nullable(),
+  // 値の出どころ; null for entries logged before it was recorded.
+  basis: nutrientBasisOut.nullable(),
   createdAt: z.string(),
 });
 
@@ -400,11 +723,15 @@ function toLogOut(row: LogRow): z.infer<typeof logOut> {
     carbsG: row.carbsG,
     saltG: row.saltG,
     ...microsOf(row),
+    sugarG: sugarOf(row.carbsG, row.fiberG),
     eatingOut: row.eatingOut === 1,
     assist: parseAssistNote(row.assistNote),
+    basis: parseNutrientBasis(row.nutrientBasis),
     createdAt: row.createdAt.toISOString(),
   };
 }
+
+const countsZod = z.record(z.string(), z.number());
 
 const daySummaryOut = z.object({
   date: z.string(),
@@ -416,6 +743,12 @@ const daySummaryOut = z.object({
   carbsG: z.number(),
   saltG: z.number().nullable(),
   ...microZod,
+  sugarG: z.number().nullable(),
+  // カバー率: per salt / micronutrient key, how many of the day's entries
+  // have NO value for it (missing) and how many of the values are
+  // estimates (estimated). A key absent from a map counts 0, so a total
+  // stands for every entry exactly when the key is absent from missing.
+  coverage: z.object({ missing: countsZod, estimated: countsZod }),
   // 外食フラグ情報： whether the day contains any eating-out entry, and how
   // many. The dashboard syncs these to mark days whose record includes an
   // estimated outside meal.
@@ -432,7 +765,11 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     c = 0,
     salt = 0,
     hasSalt = false,
+    sugar = 0,
+    hasSugar = false,
     eatingOutCount = 0;
+  const missing: Record<string, number> = {};
+  const estimated: Record<string, number> = {};
   for (const r of rows) {
     kcal += r.kcal;
     p += r.proteinG;
@@ -441,6 +778,18 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     if (r.saltG != null) {
       salt += r.saltG;
       hasSalt = true;
+    }
+    const s = sugarOf(r.carbsG, r.fiberG);
+    if (s != null) {
+      sugar += s;
+      hasSugar = true;
+    }
+    for (const k of TRACKED_KEYS) {
+      if (r[k] == null) missing[k] = (missing[k] ?? 0) + 1;
+    }
+    const basis = parseNutrientBasis(r.nutrientBasis);
+    for (const k of basis ? knownTracked(basis.estimated, r) : []) {
+      estimated[k] = (estimated[k] ?? 0) + 1;
     }
     if (r.eatingOut === 1) eatingOutCount += 1;
   }
@@ -456,6 +805,8 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     // Micronutrient totals: known values summed, null when every entry
     // is unknown for that nutrient (so "no data" never reads as 0).
     ...sumMicros(rows.map((r) => microsOf(r))),
+    sugarG: hasSugar ? round1(sugar) : null,
+    coverage: { missing, estimated },
     hasEatingOut: eatingOutCount > 0,
     eatingOutCount,
   };
@@ -1102,18 +1453,7 @@ const ingredientSchema = z.object({
   fatG: z.number().min(0).max(100000).nullable(),
   carbsG: z.number().min(0).max(100000).nullable(),
   saltG: z.number().min(0).max(100000).nullable(),
-  fiberG: z.number().min(0).max(100000).nullable(),
-  potassiumMg: z.number().min(0).max(1000000).nullable(),
-  calciumMg: z.number().min(0).max(1000000).nullable(),
-  magnesiumMg: z.number().min(0).max(1000000).nullable(),
-  ironMg: z.number().min(0).max(100000).nullable(),
-  vitaminDMcg: z.number().min(0).max(100000).nullable(),
-  vitaminB1Mg: z.number().min(0).max(100000).nullable(),
-  vitaminB2Mg: z.number().min(0).max(100000).nullable(),
-  vitaminB6Mg: z.number().min(0).max(100000).nullable(),
-  vitaminB12Mcg: z.number().min(0).max(100000).nullable(),
-  folateMcg: z.number().min(0).max(1000000).nullable(),
-  vitaminCMg: z.number().min(0).max(1000000).nullable(),
+  ...microZod,
 });
 
 type Ingredient = z.infer<typeof ingredientSchema>;
@@ -1286,8 +1626,8 @@ function recipeBasis(
   return [...seen.values()];
 }
 
-function toRecipeOut(row: RecipeRow, foodById: Map<number, FoodRow>): z.infer<typeof recipeOut> {
-  let lines: Ingredient[] = [];
+/** A recipe's stored ingredient lines; a corrupt payload reads as none. */
+function recipeLines(row: { ingredientsJson: string }): Ingredient[] {
   try {
     const rawLines: unknown = unwrapStoredJson(JSON.parse(row.ingredientsJson));
     const parsed = z
@@ -1295,10 +1635,14 @@ function toRecipeOut(row: RecipeRow, foodById: Map<number, FoodRow>): z.infer<ty
       .safeParse(
         Array.isArray(rawLines) ? rawLines.map(fillMicros) : rawLines,
       );
-    if (parsed.success) lines = parsed.data;
+    return parsed.success ? parsed.data : [];
   } catch {
-    lines = [];
+    return [];
   }
+}
+
+function toRecipeOut(row: RecipeRow, foodById: Map<number, FoodRow>): z.infer<typeof recipeOut> {
+  const lines = recipeLines(row);
   const totals = sumIngredients(lines);
   return {
     id: row.id,
@@ -1656,6 +2000,7 @@ export const Actions = {
         // its stored blend basis (the numbers may no longer be the
         // computed ones); saveBlendFood is the path that keeps it.
         blendJson: null,
+        estimatedNutrients: null,
         defaultAmount: args.defaultAmount,
         defaultUnit: args.defaultUnit,
         unitGrams: args.unitGrams ?? null,
@@ -1808,6 +2153,7 @@ export const Actions = {
           }
           return out;
         })(),
+        estimatedNutrients: null as string | null,
         source: "blend" as const,
         sourceName: basisLine.slice(0, 200),
         sourceUrl: null,
@@ -1821,6 +2167,17 @@ export const Actions = {
         defaultUnit: "g",
         unitGrams: null,
       };
+      // A blend value is an estimate when any part's value for it is.
+      const blendEstimates = knownTracked(
+        estimatesOfFoods(
+          args.parts
+            .map((part) => foodById.get(part.foodId))
+            .filter((f): f is FoodRow => f != null),
+        ),
+        values,
+      );
+      values.estimatedNutrients =
+        blendEstimates.length > 0 ? JSON.stringify(blendEstimates) : null;
       if (args.id != null) {
         const updated = await db
           .update(schema.foods)
@@ -1892,18 +2249,7 @@ export const Actions = {
         totalsFatG: totals.fatG,
         totalsCarbsG: totals.carbsG,
         totalsSaltG: totals.saltG,
-        totalsFiberG: totals.fiberG,
-        totalsPotassiumMg: totals.potassiumMg,
-        totalsCalciumMg: totals.calciumMg,
-        totalsMagnesiumMg: totals.magnesiumMg,
-        totalsIronMg: totals.ironMg,
-        totalsVitaminDMcg: totals.vitaminDMcg,
-        totalsVitaminB1Mg: totals.vitaminB1Mg,
-        totalsVitaminB2Mg: totals.vitaminB2Mg,
-        totalsVitaminB6Mg: totals.vitaminB6Mg,
-        totalsVitaminB12Mcg: totals.vitaminB12Mcg,
-        totalsFolateMcg: totals.folateMcg,
-        totalsVitaminCMg: totals.vitaminCMg,
+        ...asTotalsColumns(microsOf(totals)),
       };
       if (args.id != null) {
         const updated = await db
@@ -1974,6 +2320,26 @@ export const Actions = {
         );
       }
       const k = args.amount / recipe.servings;
+      const snapshot: Snapshot = {
+        kcal: Math.round(recipe.totalsKcal * k),
+        proteinG: round1(recipe.totalsProteinG * k),
+        fatG: round1(recipe.totalsFatG * k),
+        carbsG: round1(recipe.totalsCarbsG * k),
+        saltG:
+          recipe.totalsSaltG == null ? null : round2(recipe.totalsSaltG * k),
+        ...scaleMicros(recipeTotalsMicros(recipe), k),
+      };
+      // Estimates: those of the master foods the recipe's lines use.
+      const lineFoodIds = recipeLines(recipe)
+        .filter((l) => l.basisMode === "food" && l.matchedFoodId != null)
+        .map((l) => l.matchedFoodId as number);
+      const lineFoods = await loadFoodsByIds(db, [...new Set(lineFoodIds)]);
+      const basis: NutrientBasis = {
+        source: "recipe",
+        estimated: knownTracked(estimatesOfFoods(lineFoods), snapshot),
+        decomposed: [],
+        decomposition: null,
+      };
       const inserted = await db
         .insert(schema.mealLogs)
         .values({
@@ -1984,58 +2350,8 @@ export const Actions = {
           quantity: args.amount,
           unit: "人前",
           eatingOut: args.eatingOut ? 1 : 0,
-          kcal: Math.round(recipe.totalsKcal * k),
-          proteinG: round1(recipe.totalsProteinG * k),
-          fatG: round1(recipe.totalsFatG * k),
-          carbsG: round1(recipe.totalsCarbsG * k),
-          saltG:
-            recipe.totalsSaltG == null ? null : round2(recipe.totalsSaltG * k),
-          fiberG:
-            recipe.totalsFiberG == null
-              ? null
-              : round1(recipe.totalsFiberG * k),
-          potassiumMg:
-            recipe.totalsPotassiumMg == null
-              ? null
-              : round0(recipe.totalsPotassiumMg * k),
-          calciumMg:
-            recipe.totalsCalciumMg == null
-              ? null
-              : round0(recipe.totalsCalciumMg * k),
-          magnesiumMg:
-            recipe.totalsMagnesiumMg == null
-              ? null
-              : round0(recipe.totalsMagnesiumMg * k),
-          ironMg:
-            recipe.totalsIronMg == null ? null : round2(recipe.totalsIronMg * k),
-          vitaminDMcg:
-            recipe.totalsVitaminDMcg == null
-              ? null
-              : round1(recipe.totalsVitaminDMcg * k),
-          vitaminB1Mg:
-            recipe.totalsVitaminB1Mg == null
-              ? null
-              : round2(recipe.totalsVitaminB1Mg * k),
-          vitaminB2Mg:
-            recipe.totalsVitaminB2Mg == null
-              ? null
-              : round2(recipe.totalsVitaminB2Mg * k),
-          vitaminB6Mg:
-            recipe.totalsVitaminB6Mg == null
-              ? null
-              : round2(recipe.totalsVitaminB6Mg * k),
-          vitaminB12Mcg:
-            recipe.totalsVitaminB12Mcg == null
-              ? null
-              : round1(recipe.totalsVitaminB12Mcg * k),
-          folateMcg:
-            recipe.totalsFolateMcg == null
-              ? null
-              : round0(recipe.totalsFolateMcg * k),
-          vitaminCMg:
-            recipe.totalsVitaminCMg == null
-              ? null
-              : round0(recipe.totalsVitaminCMg * k),
+          nutrientBasis: basisJson(basis),
+          ...snapshot,
         })
         .returning();
       const row = inserted[0];
@@ -2047,7 +2363,7 @@ export const Actions = {
 
   logMeal: defineAction({
     description:
-      "Logs one meal item (food + quantity) for a date and meal slot, snapshotting its nutrients. Pass eatingOut=true when the meal was eaten out. For AIアシスト記録， pass assistNote (original input text, base food name — must equal the logged food's name, conversion factor, rationale); the snapshot is computed from the food's master values exactly as usual, and the note is stored on the entry. Also bumps the food's use count so frequent foods surface first.",
+      "Logs one meal item (food + quantity) for a date and meal slot, snapshotting its nutrients. Pass eatingOut=true when the meal was eaten out. For AIアシスト記録， pass assistNote (original input text, base food name — must equal the logged food's name, conversion factor, rationale); the snapshot is computed from the food's master values exactly as usual, and the note is stored on the entry. When the food lacks some salt / micronutrient values, a decomposition (the item split into composition-table foods with grams for the amount eaten) fills only the missing ones; without one, the newest decomposition logged for the same food is carried over (rescaled) unless inheritDecomposition is false. The snapshot's sources are stored as the entry's basis. Also bumps the food's use count so frequent foods surface first.",
     request: z.object({
       date: dateStr,
       slot: z.enum(["breakfast", "lunch", "dinner", "snack"]),
@@ -2063,6 +2379,8 @@ export const Actions = {
           rationale: z.string().max(500),
         })
         .optional(),
+      decomposition: decompositionIn.optional(),
+      inheritDecomposition: z.boolean().optional(),
     }),
     response: z.object({ entry: logOut }),
     async handler(ctx, args) {
@@ -2077,7 +2395,34 @@ export const Actions = {
       if (args.assistNote && args.assistNote.baseFoodName !== food.name) {
         throw new Error("換算メモの基準食品が、記録する食品と一致しません");
       }
-      const n = nutrientsFor(food, args.quantity, args.unit);
+      let snapshot: Snapshot = nutrientsFor(food, args.quantity, args.unit);
+      let decomposed: TrackedKey[] = [];
+      let decomposition: Decomposition | null = null;
+      let input: DecompositionIn | null = args.decomposition ?? null;
+      let inheritedFrom: number | null = null;
+      if (
+        input == null &&
+        args.inheritDecomposition !== false &&
+        TRACKED_KEYS.some((k) => snapshot[k] == null)
+      ) {
+        const prev = await latestDecomposition(db, food, args.quantity, args.unit);
+        if (prev) {
+          input = prev.input;
+          inheritedFrom = prev.logId;
+        }
+      }
+      if (input) {
+        const applied = await applyDecomposition(db, snapshot, input, inheritedFrom);
+        snapshot = applied.snapshot;
+        decomposed = applied.decomposed;
+        decomposition = applied.decomposition;
+      }
+      const basis: NutrientBasis = {
+        source: food.source,
+        estimated: knownTracked([...estimatedKeysOf(food), ...decomposed], snapshot),
+        decomposed,
+        decomposition,
+      };
       const inserted = await db
         .insert(schema.mealLogs)
         .values({
@@ -2091,7 +2436,8 @@ export const Actions = {
           assistNote: args.assistNote
             ? stringifyStoredJson(args.assistNote)
             : null,
-          ...n,
+          nutrientBasis: basisJson(basis),
+          ...snapshot,
         })
         .returning();
       const row = inserted[0];
@@ -2206,6 +2552,20 @@ export const Actions = {
         mode: "decomposed",
         parts: noteParts,
       };
+      const snapshot: Snapshot = {
+        kcal: Math.round(kcal),
+        proteinG: round1(protein),
+        fatG: round1(fat),
+        carbsG: round1(carbs),
+        saltG: hasSalt ? round2(salt) : null,
+        ...sumMicros(microList),
+      };
+      const basis: NutrientBasis = {
+        source: "dish",
+        estimated: knownTracked(estimatesOfFoods(usedFoods.values()), snapshot),
+        decomposed: [],
+        decomposition: null,
+      };
       const inserted = await db
         .insert(schema.mealLogs)
         .values({
@@ -2217,12 +2577,8 @@ export const Actions = {
           unit: "g",
           eatingOut: args.eatingOut ? 1 : 0,
           assistNote: stringifyStoredJson(note),
-          kcal: Math.round(kcal),
-          proteinG: round1(protein),
-          fatG: round1(fat),
-          carbsG: round1(carbs),
-          saltG: hasSalt ? round2(salt) : null,
-          ...sumMicros(microList),
+          nutrientBasis: basisJson(basis),
+          ...snapshot,
         })
         .returning();
       const row = inserted[0];
@@ -2276,13 +2632,14 @@ export const Actions = {
 
   updateMealLog: defineAction({
     description:
-      "Edits one meal log entry: move it to another date or meal slot, change the eaten amount, or set the eating-out flag. A new quantity scales the entry's own nutrient snapshot by new ÷ old quantity, so the values keep coming from the basis the entry was logged with (food master, recipe or decomposition) and later edits to that basis never leak in. The unit cannot change.",
+      "Edits one meal log entry: move it to another date or meal slot, change the eaten amount, set the eating-out flag, or replace the decomposition of a food entry. A new quantity scales the entry's own nutrient snapshot (and its decomposition) by new ÷ old quantity, so the values keep coming from the basis the entry was logged with (food master, recipe or decomposition) and later edits to that basis never leak in. A new decomposition (grams for the amount eaten, after any quantity change) refills the values the food itself lacks; values from the food are never replaced. The unit cannot change.",
     request: z.object({
       id: z.number().int().positive(),
       date: dateStr.optional(),
       slot: z.enum(["breakfast", "lunch", "dinner", "snack"]).optional(),
       quantity: z.number().positive().max(100000).optional(),
       eatingOut: z.boolean().optional(),
+      decomposition: decompositionIn.optional(),
     }),
     response: z.object({ entry: logOut, before: logOut }),
     async handler(ctx, args) {
@@ -2298,15 +2655,86 @@ export const Actions = {
       if (args.date != null) patch.date = args.date;
       if (args.slot != null) patch.slot = args.slot;
       if (args.eatingOut != null) patch.eatingOut = args.eatingOut ? 1 : 0;
+      let basis = parseNutrientBasis(row.nutrientBasis);
+      const current: Snapshot = {
+        kcal: row.kcal,
+        proteinG: row.proteinG,
+        fatG: row.fatG,
+        carbsG: row.carbsG,
+        saltG: row.saltG,
+        ...microsOf(row),
+      };
+      let next: Snapshot = current;
       if (args.quantity != null && args.quantity !== row.quantity) {
         const k = args.quantity / row.quantity;
         patch.quantity = args.quantity;
-        patch.kcal = Math.round(row.kcal * k);
-        patch.proteinG = round1(row.proteinG * k);
-        patch.fatG = round1(row.fatG * k);
-        patch.carbsG = round1(row.carbsG * k);
-        patch.saltG = row.saltG == null ? null : round2(row.saltG * k);
-        Object.assign(patch, scaleMicros(microsOf(row), k));
+        next = {
+          kcal: Math.round(row.kcal * k),
+          proteinG: round1(row.proteinG * k),
+          fatG: round1(row.fatG * k),
+          carbsG: round1(row.carbsG * k),
+          saltG: row.saltG == null ? null : round2(row.saltG * k),
+          ...scaleMicros(microsOf(row), k),
+        };
+        const d = basis?.decomposition;
+        if (basis && d) {
+          const scale = (pair: { own: number; decomposition: number }, r: (n: number) => number) => ({
+            own: r(pair.own * k),
+            decomposition: r(pair.decomposition * k),
+          });
+          basis = {
+            ...basis,
+            decomposition: {
+              ...d,
+              parts: d.parts.map((p) => ({
+                ...p,
+                grams: p.grams == null ? null : round1(p.grams * k),
+              })),
+              check: {
+                ...d.check,
+                kcal: scale(d.check.kcal, Math.round),
+                proteinG: scale(d.check.proteinG, round1),
+                fatG: scale(d.check.fatG, round1),
+                carbsG: scale(d.check.carbsG, round1),
+              },
+            },
+          };
+        }
+      }
+      if (args.decomposition) {
+        if (row.foodId == null) {
+          throw new Error("分解を付けられるのは、食品を記録した記録だけです（レシピ・料理の記録には付けられません）");
+        }
+        // Entries logged before sources were recorded: take the source and
+        // estimates from the food (even a removed one).
+        if (!basis) {
+          const food = (await loadFoodsByIds(db, [row.foodId]))[0];
+          basis = {
+            source: food?.source ?? "manual",
+            estimated: food ? knownTracked(estimatedKeysOf(food), next) : [],
+            decomposed: [],
+            decomposition: null,
+          };
+        }
+        // Back to the food's own values, then refill from the new parts.
+        const own: Snapshot = { ...next };
+        for (const k of basis.decomposed) own[k] = null;
+        const applied = await applyDecomposition(db, own, args.decomposition, null);
+        next = applied.snapshot;
+        const previous = new Set<TrackedKey>(basis.decomposed);
+        basis = {
+          source: basis.source,
+          estimated: knownTracked(
+            [...basis.estimated.filter((k) => !previous.has(k as TrackedKey)) as TrackedKey[], ...applied.decomposed],
+            next,
+          ),
+          decomposed: applied.decomposed,
+          decomposition: applied.decomposition,
+        };
+      }
+      if (next !== current) Object.assign(patch, next);
+      if (basis && (patch.quantity != null || args.decomposition)) {
+        patch.nutrientBasis = basisJson(basis);
       }
       if (Object.keys(patch).length === 0) {
         return { entry: toLogOut(row), before: toLogOut(row) };
@@ -2316,10 +2744,10 @@ export const Actions = {
         .set(patch)
         .where(eq(schema.mealLogs.id, row.id))
         .returning();
-      const next = updated[0];
-      if (!next) throw new Error("指定された記録が見つかりません");
+      const after = updated[0];
+      if (!after) throw new Error("指定された記録が見つかりません");
       ctx.invalidateQueries();
-      return { entry: toLogOut(next), before: toLogOut(row) };
+      return { entry: toLogOut(after), before: toLogOut(row) };
     },
   }),
 

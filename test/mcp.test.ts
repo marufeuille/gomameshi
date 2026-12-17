@@ -15,7 +15,12 @@ import {
   serializeAuditJson,
 } from "../server/src/mcp";
 import { createAuthApp, isAllowedRedirect } from "../server/src/oauth";
-import { serverVersion, type ReleaseNote } from "../server/src/releaseNotes";
+import {
+  RELEASE_ANNOUNCE_WINDOW_DAYS,
+  RELEASE_NOTES,
+  serverVersion,
+  type ReleaseNote,
+} from "../server/src/releaseNotes";
 import * as schema from "../server/src/schema";
 import { mcpAuthInfo } from "../server/src/worker";
 
@@ -1231,8 +1236,12 @@ describe("release notes in MCP serverInfo and get_profile", () => {
 
   it("preserves selfhost get_profile response without updates on default RELEASE_NOTES and respects selfhost scope", async () => {
     const defaultSelfhost = `rel-sh-def-${crypto.randomUUID()}`;
+    // A day after the newest default release left its announce window, so
+    // the default notes have nothing left to announce.
+    const newest = RELEASE_NOTES[0]!.id.slice(0, 10);
     const resDefault = await callProfile(defaultSelfhost, {
-      nowMs: Date.parse("2026-12-16T12:00:00+09:00"),
+      nowMs:
+        Date.parse(`${newest}T12:00:00+09:00`) + (RELEASE_ANNOUNCE_WINDOW_DAYS + 1) * 86_400_000,
     });
     expect(resDefault.targets).toBeTruthy();
     expect(resDefault.notes).toBeTruthy();

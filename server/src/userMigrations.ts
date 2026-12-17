@@ -16,6 +16,22 @@ export interface UserMigration {
   statements: string[];
 }
 
+// The nutrient columns added by 0004. Spelled out (not derived from
+// nutrients.ts) so a later change to the nutrient list can never alter a
+// migration that has shipped.
+const NEW_NUTRIENT_COLUMNS = [
+  "vitamin_a_mcg",
+  "vitamin_e_mg",
+  "vitamin_k_mcg",
+  "niacin_mg",
+  "cholesterol_mg",
+  "zinc_mg",
+  "phosphorus_mg",
+  "copper_mg",
+  "saturated_fat_g",
+  "n3_fat_g",
+] as const;
+
 export const USER_MIGRATIONS: UserMigration[] = [
   {
     // The single-user D1 schema as of drizzle/0018, minus the tables of the
@@ -209,6 +225,19 @@ export const USER_MIGRATIONS: UserMigration[] = [
         last_seen_id TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       )`,
+    ],
+  },
+  {
+    // GOMA-284: ten more nutrients on foods, meal-log snapshots and recipe
+    // totals; which food values are estimates; and where each meal-log
+    // snapshot came from (including an item's decomposition).
+    tag: "0004_more_nutrients_and_sources",
+    statements: [
+      ...NEW_NUTRIENT_COLUMNS.map((c) => `ALTER TABLE foods ADD COLUMN ${c} REAL`),
+      `ALTER TABLE foods ADD COLUMN estimated_nutrients TEXT`,
+      ...NEW_NUTRIENT_COLUMNS.map((c) => `ALTER TABLE meal_logs ADD COLUMN ${c} REAL`),
+      `ALTER TABLE meal_logs ADD COLUMN nutrient_basis TEXT`,
+      ...NEW_NUTRIENT_COLUMNS.map((c) => `ALTER TABLE recipes ADD COLUMN totals_${c} REAL`),
     ],
   },
 ];

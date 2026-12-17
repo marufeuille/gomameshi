@@ -12,6 +12,7 @@
     "check": "bun run typecheck && bun run test",
     "gen:skill": "bun scripts/gen-skill.ts",
     "gen:changelog": "bun scripts/gen-changelog.ts",
+    "gen:food-table": "bun scripts/gen-food-table.ts",
     "cf-typegen": "wrangler types --strict-vars=false server/worker-configuration.d.ts",
     "deploy": "wrangler deploy"
   },
