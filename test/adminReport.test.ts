@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  AE_MAX_DAYS,
   AE_MAX_WEEKS,
   AE_RETENTION_DAYS,
+  aggregateTrafficByJstDay,
   aggregateTrafficByJstWeek,
   buildAdminReport,
   buildTrafficQuery,
@@ -13,7 +15,7 @@ import {
   validateAccountId,
   validateDatasetName,
 } from "../scripts/adminReport";
-import { jstWeekStart, type AdminStats } from "../server/src/activity";
+import { jstDay, jstWeekStart, type AdminStats } from "../server/src/activity";
 
 function makeStats(overrides: Partial<AdminStats> = {}): AdminStats {
   return {
@@ -84,24 +86,36 @@ describe("adminReport validation and SQL builder", () => {
     expect(validateAccountId("bad/id")).toBeNull();
   });
 
-  it("builds an Analytics Engine SQL query using _sample_interval without count()", () => {
-    const q = buildTrafficQuery("gomameshi_traffic", 12);
+  it("builds an Analytics Engine SQL query using _sample_interval without count() and includes trial_starts", () => {
+    const q = buildTrafficQuery("gomameshi_traffic", 12, 30);
     expect(q.truncated).toBe(false);
     expect(q.effectiveWeeks).toBe(12);
+    expect(q.requestedDays).toBe(30);
+    expect(q.effectiveDays).toBe(30);
     expect(q.queryDays).toBeLessThanOrEqual(AE_RETENTION_DAYS);
     expect(q.sql).toContain("_sample_interval");
     expect(q.sql.toLowerCase()).not.toContain("count(");
     expect(q.sql).toContain("toStartOfHour(timestamp)");
+    expect(q.sql).toContain("blob3 = 'trialing'");
+    expect(q.sql).toContain("AS trial_starts");
     expect(q.sql).toContain("FROM gomameshi_traffic");
     expect(q.sql).toContain("FORMAT JSON");
   });
 
-  it("caps requested weeks over retention to 12 weeks", () => {
+  it("caps requested weeks over 12 and requested days over 89", () => {
     const plan = planAeWindow(26);
     expect(plan.requestedWeeks).toBe(26);
     expect(plan.effectiveWeeks).toBe(AE_MAX_WEEKS);
+    expect(plan.requestedDays).toBeNull();
+    expect(plan.effectiveDays).toBe(AE_MAX_WEEKS * 7);
     expect(plan.truncated).toBe(true);
     expect(plan.queryDays).toBeLessThanOrEqual(AE_RETENTION_DAYS);
+
+    const dayPlan = planAeWindow(2, 120);
+    expect(dayPlan.requestedDays).toBe(120);
+    expect(dayPlan.effectiveDays).toBe(AE_MAX_DAYS);
+    expect(dayPlan.truncated).toBe(true);
+    expect(dayPlan.queryDays).toBe(AE_RETENTION_DAYS);
   });
 });
 
@@ -126,31 +140,31 @@ describe("Analytics Engine timestamp and JSON parsing", () => {
   it("parses Analytics Engine FORMAT JSON payload and validates structure", () => {
     const parsed = parseAeTrafficResponse({
       data: [
-        { hour_utc: "2026-12-13 14:00:00", channel: "zenn", lp_views: "10", signups: "2" },
+        { hour_utc: "2026-12-13 14:00:00", channel: "zenn", lp_views: "10", signups: "2", trial_starts: "1" },
         { hour_utc: "2026-12-13T15:00:00Z", channel: "unknown", lp_views: 0, signups: 1 },
       ],
     });
     expect(parsed).toEqual([
-      { hourUtc: "2026-12-13 14:00:00", channel: "zenn", lpViews: 10, signups: 2 },
-      { hourUtc: "2026-12-13T15:00:00Z", channel: "unknown", lpViews: 0, signups: 1 },
+      { hourUtc: "2026-12-13 14:00:00", channel: "zenn", lpViews: 10, signups: 2, trialStarts: 1 },
+      { hourUtc: "2026-12-13T15:00:00Z", channel: "unknown", lpViews: 0, signups: 1, trialStarts: 0 },
     ]);
     expect(() => parseAeTrafficResponse({})).toThrow();
     expect(() => parseAeTrafficResponse({ data: [{ channel: "x" }] })).toThrow();
   });
 });
 
-describe("JST Monday-starting week alignment across UTC boundaries", () => {
+describe("JST Monday-starting week and calendar day alignment across UTC boundaries", () => {
   it("aligns UTC Sunday/Saturday boundary hours to JST Monday-starting weeks matching D1 cohorts", () => {
     const rows = parseAeTrafficResponse({
       data: [
         // 2026-12-06 15:00 UTC = 2026-12-07 00:00 JST (Monday) -> week 2026-12-07
-        { hour_utc: "2026-12-06 15:00:00", channel: "zenn", lp_views: "10", signups: "1" },
+        { hour_utc: "2026-12-06 15:00:00", channel: "zenn", lp_views: "10", signups: "1", trial_starts: "1" },
         // 2026-12-12 15:00 UTC = 2026-12-13 00:00 JST (Sunday) -> still week 2026-12-07
-        { hour_utc: "2026-12-12 15:00:00", channel: "zenn", lp_views: "5", signups: "1" },
+        { hour_utc: "2026-12-12 15:00:00", channel: "zenn", lp_views: "5", signups: "1", trial_starts: "0" },
         // 2026-12-13 14:00 UTC = 2026-12-13 23:00 JST (Sunday) -> still week 2026-12-07
-        { hour_utc: "2026-12-13 14:00:00", channel: "zenn", lp_views: 5, signups: 0 },
+        { hour_utc: "2026-12-13 14:00:00", channel: "zenn", lp_views: 5, signups: 0, trial_starts: 0 },
         // 2026-12-13 15:00 UTC = 2026-12-14 00:00 JST (Monday) -> new week 2026-12-14
-        { hour_utc: "2026-12-13T15:00:00Z", channel: "zenn", lp_views: "4", signups: "2" },
+        { hour_utc: "2026-12-13T15:00:00Z", channel: "zenn", lp_views: "4", signups: "2", trial_starts: "2" },
       ],
     });
 
@@ -162,22 +176,68 @@ describe("JST Monday-starting week alignment across UTC boundaries", () => {
     expect(weeks[1]!.week).toBe(jstWeekStart(Date.UTC(2026, 11, 13, 14, 0, 0)));
 
     expect(weeks[0]!.channels).toEqual([
-      { channel: "zenn", lpViews: 4, signups: 2, signupRate: 0.5 },
+      { channel: "zenn", lpViews: 4, signups: 2, trialStarts: 2, signupRate: 0.5 },
     ]);
+    expect(weeks[0]!.totalTrialStarts).toBe(2);
     expect(weeks[1]!.channels).toEqual([
-      { channel: "zenn", lpViews: 20, signups: 2, signupRate: 0.1 },
+      { channel: "zenn", lpViews: 20, signups: 2, trialStarts: 1, signupRate: 0.1 },
     ]);
+    expect(weeks[1]!.totalTrialStarts).toBe(1);
   });
 
   it("excludes weeks older than the requested effective window", () => {
     const rows = [
       // 2026-09-20 15:00 UTC = 2026-09-21 00:00 JST (13th week back from 2026-12-14)
-      { hourUtc: "2026-09-20 15:00:00", channel: "note", lpViews: 10, signups: 1 },
+      { hourUtc: "2026-09-20 15:00:00", channel: "note", lpViews: 10, signups: 1, trialStarts: 1 },
       // 2026-09-27 15:00 UTC = 2026-09-28 00:00 JST (12th week: within 12-week window)
-      { hourUtc: "2026-09-27 15:00:00", channel: "note", lpViews: 8, signups: 2 },
+      { hourUtc: "2026-09-27 15:00:00", channel: "note", lpViews: 8, signups: 2, trialStarts: 2 },
     ];
     const weeks = aggregateTrafficByJstWeek(rows, "2026-12-14", 12);
     expect(weeks.map((w) => w.week)).toEqual(["2026-09-28"]);
+  });
+
+  it("aggregates UTC hours into JST calendar days across 14:00/15:00 UTC midnight and separates trialStarts from expired re-signups", () => {
+    const rows = parseAeTrafficResponse({
+      data: [
+        // 2026-12-15 14:00 UTC = 2026-12-15 23:00 JST -> day 2026-12-15
+        { hour_utc: "2026-12-15 14:00:00", channel: "note-pfc-intro", lp_views: "10", signups: "2", trial_starts: "1" },
+        // 2026-12-15 15:00 UTC = 2026-12-16 00:00 JST -> day 2026-12-16
+        { hour_utc: "2026-12-15 15:00:00", channel: "note-pfc-intro", lp_views: "20", signups: "1", trial_starts: "1" },
+        // 2026-12-16 03:00 UTC = 2026-12-16 12:00 JST -> day 2026-12-16
+        { hour_utc: "2026-12-16 03:00:00", channel: "note-pfc-intro", lp_views: "5", signups: "1", trial_starts: "0" },
+        { hour_utc: "2026-12-16 03:00:00", channel: "unknown", lp_views: "0", signups: "2", trial_starts: "1" },
+        // Outside 3-day window ending 2026-12-17 (oldestDay = 2026-12-15)
+        { hour_utc: "2026-12-14 14:00:00", channel: "note-pfc-intro", lp_views: "99", signups: "9", trial_starts: "9" },
+      ],
+    });
+
+    expect(jstDay(Date.UTC(2026, 11, 15, 14, 0, 0))).toBe("2026-12-15");
+    expect(jstDay(Date.UTC(2026, 11, 15, 15, 0, 0))).toBe("2026-12-16");
+
+    const daily = aggregateTrafficByJstDay(rows, "2026-12-17", 3);
+    expect(daily).toEqual([
+      {
+        day: "2026-12-16",
+        totalLpViews: 25,
+        totalSignups: 4,
+        totalTrialStarts: 2,
+        totalSignupRate: 0.16,
+        channels: [
+          { channel: "note-pfc-intro", lpViews: 25, signups: 2, trialStarts: 1, signupRate: 0.08 },
+          { channel: "unknown", lpViews: 0, signups: 2, trialStarts: 1, signupRate: null },
+        ],
+      },
+      {
+        day: "2026-12-15",
+        totalLpViews: 10,
+        totalSignups: 2,
+        totalTrialStarts: 1,
+        totalSignupRate: 0.2,
+        channels: [
+          { channel: "note-pfc-intro", lpViews: 10, signups: 2, trialStarts: 1, signupRate: 0.2 },
+        ],
+      },
+    ]);
   });
 });
 
@@ -188,30 +248,35 @@ describe("buildAdminReport and formatAdminReport", () => {
       requestedWeeks: 12,
       dataset: "gomameshi_traffic",
       trafficRows: [
-        { hourUtc: "2026-12-14 01:00:00", channel: "unknown", lpViews: 0, signups: 3 },
+        { hourUtc: "2026-12-14 01:00:00", channel: "unknown", lpViews: 0, signups: 3, trialStarts: 2 },
       ],
     });
     expect(report.traffic.status).toBe("ok");
     if (report.traffic.status === "ok") {
       expect(report.traffic.weeks[0]!.channels[0]!.signupRate).toBeNull();
+      expect(report.traffic.daily[0]!.channels[0]!.signupRate).toBeNull();
     }
     const text = formatAdminReport(report);
     expect(text.toLowerCase()).not.toContain("inf");
     expect(text).not.toContain("NaN");
     expect(text).toContain("unknown");
+    expect(text).toContain("### 日別（JST）");
     expect(text).toContain("—");
   });
 
-  it("shows retention truncation note when requestedWeeks exceeds 12", () => {
+  it("shows retention truncation note when requestedWeeks exceeds 12 or requestedDays exceeds 89", () => {
     const report = buildAdminReport({
       stats: makeStats(),
       requestedWeeks: 26,
+      requestedDays: 100,
       dataset: "gomameshi_traffic",
       trafficRows: [],
     });
     const text = formatAdminReport(report);
     expect(text).toContain("--weeks 26");
     expect(text).toContain("直近 12 週");
+    expect(text).toContain("--days 100");
+    expect(text).toContain("直近 89 日");
   });
 
   it("omits traffic section with explicit message when Analytics Engine env is missing", () => {
@@ -262,20 +327,34 @@ describe("buildAdminReport and formatAdminReport", () => {
     expect(textAllSuppressed).toMatch(/^2026-12-14\s+2\s+—$/m);
   });
 
-  it("serializes cleanly to machine-readable JSON containing all report sections", () => {
+  it("serializes cleanly to machine-readable JSON containing weekly and daily traffic sections", () => {
     const report = buildAdminReport({
       stats: makeStats(),
       requestedWeeks: 12,
+      requestedDays: 14,
       dataset: "gomameshi_traffic",
       trafficRows: [
-        { hourUtc: "2026-12-14 01:00:00", channel: "zenn", lpViews: 20, signups: 4 },
+        { hourUtc: "2026-12-14 01:00:00", channel: "zenn", lpViews: 20, signups: 4, trialStarts: 3 },
       ],
     });
     const roundtrip = JSON.parse(JSON.stringify(report)) as typeof report;
     expect(roundtrip.asOf.week).toBe("2026-12-14");
     expect(roundtrip.traffic.status).toBe("ok");
     if (roundtrip.traffic.status === "ok") {
+      expect(roundtrip.traffic.requestedDays).toBe(14);
+      expect(roundtrip.traffic.effectiveDays).toBe(14);
       expect(roundtrip.traffic.weeks[0]!.channels[0]!.signupRate).toBe(0.2);
+      expect(roundtrip.traffic.weeks[0]!.channels[0]!.trialStarts).toBe(3);
+      expect(roundtrip.traffic.daily).toEqual([
+        {
+          day: "2026-12-14",
+          totalLpViews: 20,
+          totalSignups: 4,
+          totalTrialStarts: 3,
+          totalSignupRate: 0.2,
+          channels: [{ channel: "zenn", lpViews: 20, signups: 4, trialStarts: 3, signupRate: 0.2 }],
+        },
+      ]);
     }
     expect(roundtrip.activeRate.last7Days.rate).toBe(0.8);
     expect(roundtrip.daily).toHaveLength(3);

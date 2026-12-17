@@ -9,6 +9,7 @@ export const DEFAULT_REPORT_WEEKS = 12;
 export const DEFAULT_AE_DATASET = "gomameshi_traffic";
 export const AE_RETENTION_DAYS = 90;
 export const AE_MAX_WEEKS = 12;
+export const AE_MAX_DAYS = AE_RETENTION_DAYS - 1;
 
 const DATASET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -25,6 +26,8 @@ export function validateAccountId(id: string): string | null {
 export interface AeWindowPlan {
   requestedWeeks: number;
   effectiveWeeks: number;
+  requestedDays: number | null;
+  effectiveDays: number;
   truncated: boolean;
   queryDays: number;
   retentionDays: number;
@@ -33,18 +36,25 @@ export interface AeWindowPlan {
 /**
  * Caps Analytics Engine queries to the 90-day retention window while keeping
  * whole JST Monday-starting weeks (max 12 weeks = 84 days + 1 day buffer for
- * the UTC/JST +9h boundary).
+ * the UTC/JST +9h boundary) and complete JST days (max 89 days + 1 day buffer).
  */
-export function planAeWindow(requestedWeeks: number): AeWindowPlan {
+export function planAeWindow(requestedWeeks: number, requestedDays?: number): AeWindowPlan {
   if (!Number.isSafeInteger(requestedWeeks) || requestedWeeks <= 0) {
     throw new Error("requestedWeeks must be a positive integer");
   }
+  if (requestedDays !== undefined && (!Number.isSafeInteger(requestedDays) || requestedDays <= 0)) {
+    throw new Error("requestedDays must be a positive integer");
+  }
   const effectiveWeeks = Math.min(requestedWeeks, AE_MAX_WEEKS);
-  const truncated = requestedWeeks > AE_MAX_WEEKS;
-  const queryDays = Math.min(AE_RETENTION_DAYS, effectiveWeeks * 7 + 1);
+  const effectiveDays = Math.min(requestedDays ?? effectiveWeeks * 7, AE_MAX_DAYS);
+  const truncated =
+    requestedWeeks > AE_MAX_WEEKS || (requestedDays !== undefined && requestedDays > AE_MAX_DAYS);
+  const queryDays = Math.min(AE_RETENTION_DAYS, Math.max(effectiveWeeks * 7, effectiveDays) + 1);
   return {
     requestedWeeks,
     effectiveWeeks,
+    requestedDays: requestedDays ?? null,
+    effectiveDays,
     truncated,
     queryDays,
     retentionDays: AE_RETENTION_DAYS,
@@ -60,22 +70,28 @@ export interface BuiltTrafficQuery extends AeWindowPlan {
  * Builds the Analytics Engine SQL query grouped by UTC hour and channel.
  *
  * `toStartOfHour(timestamp)` lets the script convert each bucket to JST
- * (`UTC+9`) and align it to Monday-starting weeks identical to `/admin/stats`
- * without relying on timezone DB availability in the SQL engine. Counts sum
- * `_sample_interval` instead of `count()` per Analytics Engine guidance.
+ * (`UTC+9`) and align it to JST days and Monday-starting weeks identical to
+ * `/admin/stats` without relying on timezone DB availability in the SQL
+ * engine. Counts sum `_sample_interval` instead of `count()` per Analytics
+ * Engine guidance.
  */
-export function buildTrafficQuery(dataset: string, requestedWeeks: number): BuiltTrafficQuery {
+export function buildTrafficQuery(
+  dataset: string,
+  requestedWeeks: number,
+  requestedDays?: number,
+): BuiltTrafficQuery {
   const validDataset = validateDatasetName(dataset);
   if (!validDataset) {
     throw new Error(`invalid dataset name: ${dataset}`);
   }
-  const plan = planAeWindow(requestedWeeks);
+  const plan = planAeWindow(requestedWeeks, requestedDays);
   const sql = [
     "SELECT",
     "  toStartOfHour(timestamp) AS hour_utc,",
     "  blob2 AS channel,",
     "  sumIf(_sample_interval, blob1 = 'lp_view') AS lp_views,",
-    "  sumIf(_sample_interval, blob1 = 'signup') AS signups",
+    "  sumIf(_sample_interval, blob1 = 'signup') AS signups,",
+    "  sumIf(_sample_interval, blob1 = 'signup' AND blob3 = 'trialing') AS trial_starts",
     `FROM ${validDataset}`,
     `WHERE timestamp >= NOW() - INTERVAL '${plan.queryDays}' DAY`,
     "  AND (blob1 = 'lp_view' OR blob1 = 'signup')",
@@ -91,6 +107,7 @@ export interface AeHourlyRow {
   channel: string;
   lpViews: number;
   signups: number;
+  trialStarts: number;
 }
 
 /**
@@ -158,6 +175,7 @@ export function parseAeTrafficResponse(payload: unknown): AeHourlyRow[] {
       channel,
       lpViews: parseAeNumber(rec.lp_views),
       signups: parseAeNumber(rec.signups),
+      trialStarts: parseAeNumber(rec.trial_starts),
     });
   }
   return rows;
@@ -167,6 +185,7 @@ export interface TrafficChannelRow {
   channel: string;
   lpViews: number;
   signups: number;
+  trialStarts: number;
   signupRate: number | null;
 }
 
@@ -174,6 +193,16 @@ export interface TrafficWeekRow {
   week: string;
   totalLpViews: number;
   totalSignups: number;
+  totalTrialStarts: number;
+  totalSignupRate: number | null;
+  channels: TrafficChannelRow[];
+}
+
+export interface TrafficDayRow {
+  day: string;
+  totalLpViews: number;
+  totalSignups: number;
+  totalTrialStarts: number;
   totalSignupRate: number | null;
   channels: TrafficChannelRow[];
 }
@@ -196,7 +225,7 @@ export function aggregateTrafficByJstWeek(
     throw new Error("effectiveWeeks must be a positive integer");
   }
   const oldestWeek = addDays(currentJstWeek, -(effectiveWeeks - 1) * 7);
-  const byWeek = new Map<string, Map<string, { lpViews: number; signups: number }>>();
+  const byWeek = new Map<string, Map<string, { lpViews: number; signups: number; trialStarts: number }>>();
 
   for (const row of rows) {
     const ms = parseAeUtcTimestamp(row.hourUtc);
@@ -211,9 +240,10 @@ export function aggregateTrafficByJstWeek(
       weekMap = new Map();
       byWeek.set(week, weekMap);
     }
-    const current = weekMap.get(row.channel) ?? { lpViews: 0, signups: 0 };
+    const current = weekMap.get(row.channel) ?? { lpViews: 0, signups: 0, trialStarts: 0 };
     current.lpViews += row.lpViews;
     current.signups += row.signups;
+    current.trialStarts += row.trialStarts;
     weekMap.set(row.channel, current);
   }
 
@@ -225,15 +255,18 @@ export function aggregateTrafficByJstWeek(
     const channels: TrafficChannelRow[] = [];
     let totalLpViews = 0;
     let totalSignups = 0;
+    let totalTrialStarts = 0;
 
     for (const [channel, counts] of weekMap.entries()) {
-      if (counts.lpViews === 0 && counts.signups === 0) continue;
+      if (counts.lpViews === 0 && counts.signups === 0 && counts.trialStarts === 0) continue;
       totalLpViews += counts.lpViews;
       totalSignups += counts.signups;
+      totalTrialStarts += counts.trialStarts;
       channels.push({
         channel,
         lpViews: counts.lpViews,
         signups: counts.signups,
+        trialStarts: counts.trialStarts,
         signupRate: roundRate(counts.signups, counts.lpViews),
       });
     }
@@ -249,6 +282,86 @@ export function aggregateTrafficByJstWeek(
       week,
       totalLpViews,
       totalSignups,
+      totalTrialStarts,
+      totalSignupRate: roundRate(totalSignups, totalLpViews),
+      channels,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Aggregates hourly UTC rows into JST calendar days (`YYYY-MM-DD` in
+ * `Asia/Tokyo`), ordered newest day first.
+ */
+export function aggregateTrafficByJstDay(
+  rows: readonly AeHourlyRow[],
+  currentJstDay: string,
+  effectiveDays: number,
+): TrafficDayRow[] {
+  if (!Number.isSafeInteger(effectiveDays) || effectiveDays <= 0) {
+    throw new Error("effectiveDays must be a positive integer");
+  }
+  const oldestDay = addDays(currentJstDay, -(effectiveDays - 1));
+  const byDay = new Map<string, Map<string, { lpViews: number; signups: number; trialStarts: number }>>();
+
+  for (const row of rows) {
+    const ms = parseAeUtcTimestamp(row.hourUtc);
+    if (ms === null) {
+      throw new Error(`invalid Analytics Engine timestamp: ${row.hourUtc}`);
+    }
+    const day = jstDay(ms);
+    if (day < oldestDay || day > currentJstDay) continue;
+
+    let dayMap = byDay.get(day);
+    if (!dayMap) {
+      dayMap = new Map();
+      byDay.set(day, dayMap);
+    }
+    const current = dayMap.get(row.channel) ?? { lpViews: 0, signups: 0, trialStarts: 0 };
+    current.lpViews += row.lpViews;
+    current.signups += row.signups;
+    current.trialStarts += row.trialStarts;
+    dayMap.set(row.channel, current);
+  }
+
+  const sortedDays = [...byDay.keys()].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  const result: TrafficDayRow[] = [];
+
+  for (const day of sortedDays) {
+    const dayMap = byDay.get(day)!;
+    const channels: TrafficChannelRow[] = [];
+    let totalLpViews = 0;
+    let totalSignups = 0;
+    let totalTrialStarts = 0;
+
+    for (const [channel, counts] of dayMap.entries()) {
+      if (counts.lpViews === 0 && counts.signups === 0 && counts.trialStarts === 0) continue;
+      totalLpViews += counts.lpViews;
+      totalSignups += counts.signups;
+      totalTrialStarts += counts.trialStarts;
+      channels.push({
+        channel,
+        lpViews: counts.lpViews,
+        signups: counts.signups,
+        trialStarts: counts.trialStarts,
+        signupRate: roundRate(counts.signups, counts.lpViews),
+      });
+    }
+
+    if (channels.length === 0) continue;
+    channels.sort(
+      (a, b) =>
+        b.signups - a.signups ||
+        b.lpViews - a.lpViews ||
+        (a.channel < b.channel ? -1 : a.channel > b.channel ? 1 : 0),
+    );
+    result.push({
+      day,
+      totalLpViews,
+      totalSignups,
+      totalTrialStarts,
       totalSignupRate: roundRate(totalSignups, totalLpViews),
       channels,
     });
@@ -263,9 +376,12 @@ export type TrafficReportSection =
       dataset: string;
       requestedWeeks: number;
       effectiveWeeks: number;
+      requestedDays: number | null;
+      effectiveDays: number;
       truncated: boolean;
       retentionDays: number;
       weeks: TrafficWeekRow[];
+      daily: TrafficDayRow[];
     }
   | {
       status: "skipped";
@@ -288,11 +404,12 @@ export interface AdminReport {
 export function buildAdminReport(params: {
   stats: AdminStats;
   requestedWeeks: number;
+  requestedDays?: number;
   dataset: string;
   trafficRows?: readonly AeHourlyRow[];
   missingAeEnv?: readonly string[];
 }): AdminReport {
-  const { stats, requestedWeeks, dataset, trafficRows, missingAeEnv } = params;
+  const { stats, requestedWeeks, requestedDays, dataset, trafficRows, missingAeEnv } = params;
   let traffic: TrafficReportSection;
   if (missingAeEnv && missingAeEnv.length > 0) {
     traffic = {
@@ -303,15 +420,18 @@ export function buildAdminReport(params: {
       requestedWeeks,
     };
   } else {
-    const plan = planAeWindow(requestedWeeks);
+    const plan = planAeWindow(requestedWeeks, requestedDays);
     traffic = {
       status: "ok",
       dataset,
       requestedWeeks: plan.requestedWeeks,
       effectiveWeeks: plan.effectiveWeeks,
+      requestedDays: plan.requestedDays,
+      effectiveDays: plan.effectiveDays,
       truncated: plan.truncated,
       retentionDays: plan.retentionDays,
       weeks: aggregateTrafficByJstWeek(trafficRows ?? [], stats.asOf.week, plan.effectiveWeeks),
+      daily: aggregateTrafficByJstDay(trafficRows ?? [], stats.asOf.day, plan.effectiveDays),
     };
   }
 
@@ -454,11 +574,18 @@ export function formatAdminReport(report: AdminReport): string {
     lines.push(`流入元: 未設定のため省略 (未設定: ${report.traffic.missingEnv.join(", ")})`);
   } else {
     const t = report.traffic;
-    lines.push(`データセット: ${t.dataset} / 対象: 直近 ${t.effectiveWeeks} 週`);
+    lines.push(`データセット: ${t.dataset} / 対象: 直近 ${t.effectiveWeeks} 週（日別: 直近 ${t.effectiveDays} 日）`);
     if (t.truncated) {
-      lines.push(
-        `※ --weeks ${t.requestedWeeks} 指定ですが、Analytics Engine の保持期間（3 か月 / ${t.retentionDays} 日）のため直近 ${t.effectiveWeeks} 週に丸めています`,
-      );
+      if (t.requestedWeeks > AE_MAX_WEEKS) {
+        lines.push(
+          `※ --weeks ${t.requestedWeeks} 指定ですが、Analytics Engine の保持期間（3 か月 / ${t.retentionDays} 日）のため直近 ${t.effectiveWeeks} 週に丸めています`,
+        );
+      }
+      if (t.requestedDays !== null && t.requestedDays > AE_MAX_DAYS) {
+        lines.push(
+          `※ --days ${t.requestedDays} 指定ですが、Analytics Engine の保持期間（3 か月 / ${t.retentionDays} 日）のため直近 ${t.effectiveDays} 日に丸めています`,
+        );
+      }
     }
     if (t.weeks.length === 0) {
       lines.push("データなし");
@@ -471,15 +598,40 @@ export function formatAdminReport(report: AdminReport): string {
             ch.channel === "" ? "(empty)" : ch.channel,
             formatCount(ch.lpViews),
             formatCount(ch.signups),
+            formatCount(ch.trialStarts),
             formatRatePercent(ch.signupRate),
           ]);
         }
       }
       lines.push(
         ...formatTable(
-          ["週", "チャネル", "LP表示", "登録", "登録率"],
+          ["週", "チャネル", "LP表示", "登録", "トライアル", "登録率"],
           tableRows,
-          ["left", "left", "right", "right", "right"],
+          ["left", "left", "right", "right", "right", "right"],
+        ),
+      );
+    }
+    if (t.daily.length > 0) {
+      lines.push("");
+      lines.push("### 日別（JST）");
+      const dailyRows: string[][] = [];
+      for (const d of t.daily) {
+        for (const ch of d.channels) {
+          dailyRows.push([
+            d.day,
+            ch.channel === "" ? "(empty)" : ch.channel,
+            formatCount(ch.lpViews),
+            formatCount(ch.signups),
+            formatCount(ch.trialStarts),
+            formatRatePercent(ch.signupRate),
+          ]);
+        }
+      }
+      lines.push(
+        ...formatTable(
+          ["日付(JST)", "チャネル", "LP表示", "登録", "トライアル", "登録率"],
+          dailyRows,
+          ["left", "left", "right", "right", "right", "right"],
         ),
       );
     }

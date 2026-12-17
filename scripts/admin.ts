@@ -329,7 +329,7 @@ switch (cmd) {
     if (missingAeEnv.length === 0) {
       const accountId = validateAccountId(rawAccountId!);
       if (!accountId) fail("invalid CLOUDFLARE_ACCOUNT_ID");
-      const query = buildTrafficQuery(dataset, weeks);
+      const query = buildTrafficQuery(dataset, weeks, days);
       trafficPromise = fetchAeTraffic(accountId, aeToken!, query.sql);
     }
 
@@ -337,6 +337,7 @@ switch (cmd) {
     const report = buildAdminReport({
       stats,
       requestedWeeks: weeks,
+      requestedDays: days,
       dataset,
       trafficRows,
       missingAeEnv,

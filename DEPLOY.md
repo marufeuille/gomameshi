@@ -569,8 +569,10 @@ FORMAT JSON"
 ```
 
 - `signup_rate_pct` は LP 表示が 0 のチャネル（`unknown` など）では `inf` になる
-- LP 表示数にはクローラーも含まれるので、比較の主な指標は登録数にする
-- 登録の内訳（トライアルか、トライアルなしの再登録か）を見るときは `blob1 = 'signup'` に絞って `blob3` で `GROUP BY` する
+- LP 表示数にはクローラー（OGP 取得を含む）・再読み込み・同一人物の複数回表示も含まれる（Cookie や IP/UA によるユニークユーザー重複排除を行わないため、リクエスト数として数えられる）。比較の主な指標は登録数にする
+- `ref` が引き継がれるのは LP の「Google で始める」ボタンからそのままサインインに進んだ初回登録に限られる（リンク共有後の ref なし再訪、他ページ経由、別端末での登録、AI クライアントから直接 `/authorize` を開いた登録は `unknown` 等に入る）
+- 登録の内訳（新規トライアルか、トライアルなしの再登録か）を見るときは `blob1 = 'signup'` に絞って `blob3`（`'trialing'` / `'expired'`）で `GROUP BY` する
+- 登録後の行動（初回食事記録など）は `users` テーブルに初回 `ref` を保持しない設計のため、`ref` 別には集計しない
 - 外部サイトからの流入元を見るときは `blob1 = 'lp_view'` に絞って `blob3`（リファラーのホスト名）で `GROUP BY` する
 
 **データの保持期間**: Analytics Engine は 3 か月で消える。長期の推移が要るなら、上のクエリの結果を定期的に別途控えておく。
@@ -603,7 +605,7 @@ bun scripts/admin.ts stats [--days 30] [--weeks 26]
 
 #### 流入元とまとめて確認する（`admin.ts report`）
 
-Workers Analytics Engine（流入元・新規登録数）と `/admin/stats`（アクティブ率・日別アクティブ・継続率）を 1 コマンドで突き合わせて表示する（Worker 側に新しいエンドポイントやシークレットは増やさない）。
+Workers Analytics Engine（チャネル別の週別・JST 日別の LP 表示数・新規登録数・トライアル開始数）と `/admin/stats`（アクティブ率・日別アクティブ・継続率）を 1 コマンドで突き合わせて表示する（Worker 側に新しいエンドポイントやシークレットは増やさない）。
 
 ```sh
 # 本番（環境変数を設定したうえで実行）
@@ -612,13 +614,14 @@ export GOMAMESHI_ADMIN_TOKEN="..."
 export CLOUDFLARE_ACCOUNT_ID="..."
 export ANALYTICS_READ_TOKEN="..."
 
-bun scripts/admin.ts report                         # テキスト表（直近 12 週）
+bun scripts/admin.ts report                         # テキスト表（週別: 直近 12 週 / 日別: 既定）
 bun scripts/admin.ts report --dataset gomameshi_dev_traffic  # dev 環境のデータセット
-bun scripts/admin.ts report --weeks 26 --json       # 機械可読 JSON（リポジトリ外へ保存）
+bun scripts/admin.ts report --weeks 4 --days 30 --json       # 機械可読 JSON（traffic.weeks と traffic.daily を含む。リポジトリ外へ保存）
 ```
 
 - **環境変数**: D1 側は既存の `GOMAMESHI_ADMIN_URL` / `GOMAMESHI_ADMIN_TOKEN`、AE 側は `CLOUDFLARE_ACCOUNT_ID` と Account Analytics Read 権限の `ANALYTICS_READ_TOKEN` を使う。AE 側の環境変数が未設定のときは「流入元: 未設定のため省略」と表示し、D1 側だけでも動く。
-- **週の区切りと保持期間**: 流入元・日別アクティブ・継続率はすべて日本時間（`Asia/Tokyo`）・月曜始まりでそろえている。`--weeks` に 12 週を超える値を指定しても、Analytics Engine の保持期間（3 か月 / 90 日）に合わせて流入元側は直近 12 週に丸められる。
+- **出力に含まれる指標**: `traffic.weeks` と `traffic.daily` はそれぞれ週別・JST 日別でチャネルごとの `lpViews`・`signups`・`trialStarts`（`blob1 = 'signup' AND blob3 = 'trialing'` の `_sample_interval` 合計）・`signupRate` を返す。`lpViews` にはボット・クローラー・再読み込み・同一人物の複数回表示が含まれ、`signups` / `trialStarts` は LP の「Google で始める」ボタンからそのまま進んだ初回登録のみに `ref` が引き継がれる（その他経路や別端末再訪は `unknown` 等として記録）。また、`users` テーブルに初回 `ref` を保持しないため、登録後の利用（初回記録など）のチャネル別紐付けは行わない。
+- **週・日・保持期間**: 流入元の週別・日別および D1 の日別アクティブ・継続率はすべて日本時間（`Asia/Tokyo`）・月曜始まりでそろえている。Analytics Engine の保持期間（3 か月 / 90 日）に合わせ、12 週を超える `--weeks` は直近 12 週へ、89 日を超える `--days` は直近 89 日へ丸められる（境界の +1 日ぶんの余裕を含む）。
 - **数値の扱い**: このリポジトリは公開リポジトリのため、実際の集計値や `--json` のスナップショットはコミットせず、長期の推移を控えたい場合はリポジトリ外に保存する。
 
 ## AI からつなぐ
