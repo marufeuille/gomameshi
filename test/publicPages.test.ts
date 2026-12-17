@@ -6,6 +6,7 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { signInWithGoogle } from "../server/src/accounts";
+import { ARTICLES, type PublishedArticle } from "../server/src/articles";
 import {
   LEGAL_DOCUMENTS,
   LEGAL_NOTICE_POST_EFFECTIVE_DAYS,
@@ -69,6 +70,7 @@ function expectSecurityHeaders(res: Response): void {
 
 function expectFooterLinks(html: string): void {
   expect(html).toContain('href="/"');
+  expect(html).toContain('href="/articles"');
   expect(html).toContain('href="/faq"');
   expect(html).toContain('href="/updates"');
   expect(html).toContain('href="/terms"');
@@ -125,6 +127,7 @@ describe("public pages in saas mode", () => {
     expect(html).toContain('id="faq"');
     expect(html).toContain('<h2 class="section-heading" id="faq-callout-heading">よくある質問</h2>');
     expect(html).toContain("導入前によくある質問");
+    expect(html).toContain('<a href="/articles" class="topbar-link">記事</a>');
     expect(html).toContain('href="/faq"');
     expect(html).toContain("/assets/hero.jpg");
     expect(html).toContain("/favicon.svg");
@@ -391,6 +394,7 @@ describe("checkout confirmation, cross-links and mode gating", () => {
     const selfhostConsent = await call(`/authorize?${query}`, {}, { ...env, ACCESS_DEV_BYPASS: "1" } as Env);
     expect(selfhostConsent.status).toBe(200);
     const selfhostHtml = await selfhostConsent.text();
+    expect(selfhostHtml).not.toContain('href="/articles"');
     expect(selfhostHtml).not.toContain('href="/faq"');
     expect(selfhostHtml).not.toContain('href="/updates"');
     expect(selfhostHtml).not.toContain('href="/terms"');
@@ -398,18 +402,18 @@ describe("checkout confirmation, cross-links and mode gating", () => {
     expect(selfhostHtml).not.toContain('href="/tokushoho"');
   });
 
-  it("keeps legal, FAQ and updates pages 404 and / plain text in selfhost mode, and fails closed on unknown APP_MODE", async () => {
+  it("keeps legal, articles, FAQ and updates pages 404 and / plain text in selfhost mode, and fails closed on unknown APP_MODE", async () => {
     const home = await call("/", {}, env);
     expect(home.status).toBe(200);
     expect(home.headers.get("content-type")).toContain("text/plain");
     expect(await home.text()).toContain("ごまめし MCP サーバー");
 
-    for (const path of ["/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/articles", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect((await call(path, {}, env)).status, path).toBe(404);
     }
 
     const badMode = { ...env, APP_MODE: "invalid" } as Env;
-    for (const path of ["/", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/", "/articles", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect((await call(path, {}, badMode)).status, path).toBe(503);
     }
   });
@@ -429,6 +433,17 @@ function createProviderWithNotice(notice: LegalRevisionNotice | null, nowMs: () 
 function createProviderWithReleaseNotes(releaseNotes: readonly ReleaseNote[]): OAuthProvider<Env> {
   let options!: OAuthProviderOptions<Env>;
   const authApp = createAuthApp(() => options, { releaseNotes });
+  options = createOAuthOptions(
+    authApp,
+    { fetch: async () => new Response("unused", { status: 500 }) },
+    env.MCP_RESOURCE_URL,
+  );
+  return new OAuthProvider(options);
+}
+
+function createProviderWithArticles(articles: readonly PublishedArticle[]): OAuthProvider<Env> {
+  let options!: OAuthProviderOptions<Env>;
+  const authApp = createAuthApp(() => options, { articles });
   options = createOAuthOptions(
     authApp,
     { fetch: async () => new Response("unused", { status: 500 }) },
@@ -715,7 +730,7 @@ describe("SEO metadata, robots.txt, and sitemap.xml", () => {
     expect(sitemap.status).toBe(200);
     expect(sitemap.headers.get("content-type")).toBe("application/xml; charset=utf-8");
     const sitemapBody = await sitemap.text();
-    for (const path of ["/", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/", "/articles", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect(sitemapBody).toContain(`<loc>${ORIGIN}${path}</loc>`);
     }
   });
@@ -804,6 +819,96 @@ describe("FAQ page (/faq)", () => {
     expectFooterLinks(html);
   });
 });
+
+describe("articles page (/articles)", () => {
+  it("serves /articles in saas mode with SEO metadata, published articles, CTA links, and guardrails", async () => {
+    const res = await call("/articles");
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    const html = await res.text();
+
+    expect(html).toContain("<title>記事 | ごまめし</title>");
+    expect(html).toContain(
+      '<meta name="description" content="ごまめしの設計や使い方、開発の背景を紹介する note・Zenn の記事一覧です。">',
+    );
+    expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/articles">`);
+    expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/articles">`);
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
+
+    expect(html).toContain("<h1>記事</h1>");
+    const first = ARTICLES[0]!;
+    expect(html).toContain(first.title);
+    expect(html).toContain(`href="${first.url}"`);
+    expect(html).toContain("2026年12月16日");
+    expect(html).toContain('<span class="article-source article-source--note">note</span>');
+    expect(html).toContain('<span class="article-host">note.com</span>');
+    expect(html).toContain("note で読む");
+
+    expect(html).toContain('href="/auth/google?return_to=%2Faccount"');
+    expect(html).toContain('href="/faq"');
+
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("290円");
+    expect(html).not.toContain("maru.sh");
+    expect(html).not.toContain(env.MCP_RESOURCE_URL);
+    expect(html).not.toContain("病名");
+    expectFooterLinks(html);
+  });
+
+  it("renders note and zenn entries, escapes HTML, blocks unsafe URLs, and handles empty lists", async () => {
+    const fixture: PublishedArticle[] = [
+      {
+        id: "zenn-1",
+        source: "zenn",
+        publishedAt: "2026-12-23",
+        title: "成分表マスタ設計 <script>alert(1)</script>",
+        summary: "Zenn の技術解説 <img src=x onerror=alert(1)>",
+        url: "https://zenn.dev/marufeuille/articles/gomameshi-food-catalog",
+      },
+      {
+        id: "note-1",
+        source: "note",
+        publishedAt: "2026-12-18",
+        title: "AI との日常利用",
+        summary: "note の体験記事",
+        url: "https://note.com/marufeuille/n/n1234567890ab",
+      },
+      {
+        id: "unsafe-1",
+        source: "note",
+        publishedAt: "2026-12-16",
+        title: "危険リンクを無視 <b>bold</b>",
+        summary: "不正 URL テスト",
+        url: "javascript:alert(1)",
+      },
+    ];
+    const provider = createProviderWithArticles(fixture);
+    const html = await (await callProvider(provider, "/articles")).text();
+
+    expect(html).toContain('<span class="article-source article-source--zenn">Zenn</span>');
+    expect(html).toContain("2026年12月23日");
+    expect(html).toContain("成分表マスタ設計 &lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("Zenn の技術解説 &lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain('href="https://zenn.dev/marufeuille/articles/gomameshi-food-catalog"');
+    expect(html).toContain('<span class="article-host">zenn.dev</span>');
+    expect(html).toContain("Zenn で読む");
+
+    expect(html).toContain('<span class="article-source article-source--note">note</span>');
+    expect(html).toContain("2026年12月18日");
+    expect(html).toContain('href="https://note.com/marufeuille/n/n1234567890ab"');
+    expect(html).toContain('<span class="article-host">note.com</span>');
+
+    expect(html).toContain("危険リンクを無視 &lt;b&gt;bold&lt;/b&gt;");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).not.toContain("javascript:alert(1)");
+
+    const emptyProvider = createProviderWithArticles([]);
+    const emptyHtml = await (await callProvider(emptyProvider, "/articles")).text();
+    expect(emptyHtml).toContain("まだ記事はありません。");
+  });
+});
+
 
 
 

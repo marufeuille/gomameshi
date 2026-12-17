@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-17-2",
+    title: "記事一覧ページを公開しました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "added",
+        text: "ごまめしの使い方や設計を紹介する note・Zenn の記事をまとめた記事一覧ページ（/articles）を追加しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-17",
     title: "よくある質問（FAQ）ページを公開しました",
     scope: "saas",
