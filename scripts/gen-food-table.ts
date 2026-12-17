@@ -6,9 +6,9 @@
 // - 本表: 第2章データ (the full table, incl. its errata)
 // - 脂肪酸成分表編: 第1表 可食部100g当たりの脂肪酸成分表
 //
-// Columns are found by their INFOODS tag names (the "Tagnames" header row
-// of the MEXT files), so a reordered sheet still maps correctly. The run
-// fails when a tag is missing instead of writing a partial table.
+// Columns are found by their INFOODS tag names (the 成分識別子 row of the
+// MEXT files), so a reordered sheet still maps correctly. The run fails
+// when a tag is missing instead of writing a partial table.
 //
 // Names, energy, PFC and salt of foods already in the table are kept as
 // they are (the names were shaped for display, and the foods' ids and
@@ -144,7 +144,8 @@ function indexTable(path: string, label: string) {
     let sheetTags: Map<string, number> | null = null;
     let noCol = -1;
     for (const row of rows) {
-      if (!sheetTags && row.some((c) => c === "ENERC_KCAL" || c === "FASAT" || c === "Tagnames")) {
+      // The tag row （成分識別子 / Tagnames） names each column by its INFOODS tag.
+      if (!sheetTags && row.some((c) => c === "ENERC_KCAL" || c === "FASAT")) {
         sheetTags = new Map(row.map((c, i) => [c ?? "", i] as [string, number]).filter(([c]) => c));
         continue;
       }
@@ -153,7 +154,12 @@ function indexTable(path: string, label: string) {
       const no = noCol >= 0 ? row[noCol] : undefined;
       if (no && /^\d{5}$/.test(no)) out.set(no, row);
     }
-    if (sheetTags) tags ??= sheetTags;
+    // The first sheet (表全体) holds every food; the per-group sheets that
+    // follow repeat them.
+    if (sheetTags) {
+      tags = sheetTags;
+      break;
+    }
   }
   if (!tags) throw new Error(`${label}: no Tagnames header row found`);
   const column = (...candidates: string[]): number => {

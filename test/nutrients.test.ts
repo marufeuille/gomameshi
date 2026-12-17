@@ -158,6 +158,31 @@ describe("nutrient definitions", () => {
     expect(estimatedKeysOfRow(none)).toEqual([]);
   });
 
+  it("serves the table's new nutrients and its estimate marks, and carries them into a log", async () => {
+    const user = "catalog-values";
+    const EGG_ID = 1_012_004; // 鶏卵 全卵 生
+    const NATTO_ID = 1_004_046; // 糸引き納豆
+    const got = await tool<{
+      foods: Array<{ id: number; estimatedNutrients: string[] } & Record<string, number | null>>;
+    }>(user, "get_foods", { ids: [EGG_ID, NATTO_ID] });
+    const egg = got.data.foods.find((f) => f.id === EGG_ID)!;
+    const natto = got.data.foods.find((f) => f.id === NATTO_ID)!;
+    expect(egg.vitaminAMcg).toBe(210);
+    expect(egg.cholesterolMg).toBe(370);
+    expect(egg.estimatedNutrients).toContain("niacinMg");
+    expect(natto.vitaminKMcg).toBe(600);
+
+    const logged = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date: todayJst(),
+      slot: "breakfast",
+      items: [{ type: "food", foodId: EGG_ID, quantity: 50, unit: "g" }],
+    });
+    const entry = logged.data.entries[0]!;
+    expect(entry.basis!.source).toBe("table");
+    expect(entry.basis!.estimated).toContain("niacinMg");
+    expect(entry.cholesterolMg).toBe(185);
+  });
+
   it("adds the new nutrient columns in an append-only migration", () => {
     const m = USER_MIGRATIONS.find((x) => x.tag === "0004_more_nutrients_and_sources");
     expect(m).toBeDefined();
