@@ -1008,6 +1008,159 @@ button.deny:hover {
   text-decoration: underline;
 }
 
+/* Landing FAQ Callout */
+.faq-callout {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 56px 20px 0;
+}
+
+.faq-callout-box {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-md);
+  padding: 22px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px 24px;
+}
+
+.faq-callout-title {
+  margin: 8px 0 0;
+  font-size: 16.5px;
+  line-height: 1.45;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.faq-callout-action {
+  flex-shrink: 0;
+}
+
+/* FAQ Page (/faq) */
+.faq-toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 28px;
+}
+
+.faq-toc a {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card);
+  background-color: var(--bg-card);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  text-decoration: none;
+  transition: border-color 150ms ease, color 150ms ease, background-color 150ms ease;
+}
+
+.faq-toc a:hover {
+  border-color: var(--accent);
+  background-color: var(--bg-surface);
+  color: var(--accent);
+}
+
+.faq-group {
+  margin-top: 34px;
+  scroll-margin-top: 24px;
+}
+
+.faq-group-title {
+  margin: 0 0 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-card);
+  font-size: 18px;
+  line-height: 1.4;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.faq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.faq-list .faq-item {
+  margin: 0;
+  scroll-margin-top: 24px;
+}
+
+.faq-question {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 16px;
+  line-height: 1.45;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.faq-q-mark {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.faq-answer {
+  margin-top: 10px;
+}
+
+.faq-answer p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--ink-secondary);
+}
+
+.faq-answer p + p {
+  margin-top: 8px;
+}
+
+.faq-links {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-tab);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+.faq-links a {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.faq-cta {
+  margin-top: 40px;
+}
+
+.faq-cta h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  line-height: 1.4;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.faq-cta p {
+  margin: 0;
+  color: var(--ink-secondary);
+}
+
+.faq-cta .actions {
+  margin-bottom: 0;
+}
+
 /* Account, Auth, Consent & Shared Cards */
 .page-head {
   margin-bottom: 24px;
@@ -1671,9 +1824,16 @@ body.layout-narrow .site-footer {
   .features,
   .setup,
   .pricing,
-  .self-host {
+  .self-host,
+  .faq-callout {
     margin-top: 64px;
     padding-top: 0;
+  }
+
+  .faq-callout-box {
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 20px 18px;
   }
 
   .features-grid,

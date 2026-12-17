@@ -69,6 +69,7 @@ function expectSecurityHeaders(res: Response): void {
 
 function expectFooterLinks(html: string): void {
   expect(html).toContain('href="/"');
+  expect(html).toContain('href="/faq"');
   expect(html).toContain('href="/updates"');
   expect(html).toContain('href="/terms"');
   expect(html).toContain('href="/privacy"');
@@ -118,6 +119,11 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("月額290円（税込）");
     expect(html).toContain("/auth/google?return_to=%2Faccount");
     expect(html).toContain("セルフホスト");
+    expect(html).toContain('id="clients"');
+    expect(html).toContain('id="pricing"');
+    expect(html).toContain('id="self-host"');
+    expect(html).toContain("導入前によくある質問");
+    expect(html).toContain('href="/faq"');
     expect(html).toContain("/assets/hero.jpg");
     expect(html).toContain("/favicon.svg");
     expect(html).not.toContain(env.MCP_RESOURCE_URL);
@@ -383,24 +389,25 @@ describe("checkout confirmation, cross-links and mode gating", () => {
     const selfhostConsent = await call(`/authorize?${query}`, {}, { ...env, ACCESS_DEV_BYPASS: "1" } as Env);
     expect(selfhostConsent.status).toBe(200);
     const selfhostHtml = await selfhostConsent.text();
+    expect(selfhostHtml).not.toContain('href="/faq"');
     expect(selfhostHtml).not.toContain('href="/updates"');
     expect(selfhostHtml).not.toContain('href="/terms"');
     expect(selfhostHtml).not.toContain('href="/privacy"');
     expect(selfhostHtml).not.toContain('href="/tokushoho"');
   });
 
-  it("keeps legal and updates pages 404 and / plain text in selfhost mode, and fails closed on unknown APP_MODE", async () => {
+  it("keeps legal, FAQ and updates pages 404 and / plain text in selfhost mode, and fails closed on unknown APP_MODE", async () => {
     const home = await call("/", {}, env);
     expect(home.status).toBe(200);
     expect(home.headers.get("content-type")).toContain("text/plain");
     expect(await home.text()).toContain("ごまめし MCP サーバー");
 
-    for (const path of ["/updates", "/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect((await call(path, {}, env)).status, path).toBe(404);
     }
 
     const badMode = { ...env, APP_MODE: "invalid" } as Env;
-    for (const path of ["/", "/updates", "/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect((await call(path, {}, badMode)).status, path).toBe(503);
     }
   });
@@ -706,7 +713,7 @@ describe("SEO metadata, robots.txt, and sitemap.xml", () => {
     expect(sitemap.status).toBe(200);
     expect(sitemap.headers.get("content-type")).toBe("application/xml; charset=utf-8");
     const sitemapBody = await sitemap.text();
-    for (const path of ["/", "/updates", "/terms", "/privacy", "/tokushoho"]) {
+    for (const path of ["/", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"]) {
       expect(sitemapBody).toContain(`<loc>${ORIGIN}${path}</loc>`);
     }
   });
@@ -727,5 +734,74 @@ describe("SEO metadata, robots.txt, and sitemap.xml", () => {
     expect(sitemap.status).toBe(404);
   });
 });
+
+describe("FAQ page (/faq)", () => {
+  it("serves /faq in saas mode with SEO metadata, semantic headings, all 10 topics, and next-action links", async () => {
+    const res = await call("/faq");
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    const html = await res.text();
+
+    // Title, meta description, canonical, and OGP / Twitter Card metadata.
+    expect(html).toContain("<title>よくある質問（FAQ） | ごまめし</title>");
+    expect(html).toContain('<meta name="description" content="Claude・ChatGPT などの AI から使う PFC 食事ログ MCP サーバー「ごまめし」のよくある質問。');
+    expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/faq">`);
+    expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/faq">`);
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
+
+    // Semantic heading structure.
+    expect(html).toContain("<h1>よくある質問（FAQ）</h1>");
+    expect(html).toContain('<h2 class="faq-group-title">使い方・対応 AI クライアント</h2>');
+    expect(html).toContain('<h2 class="faq-group-title">記録方法・栄養計算</h2>');
+    expect(html).toContain('<h2 class="faq-group-title">料金・データ・セルフホスト</h2>');
+
+    // All 10 required questions and key specifications.
+    for (const expected of [
+      "Claude で食事記録できますか？",
+      "ChatGPT で PFC 管理できますか？",
+      "専用アプリは必要ですか？",
+      "どの AI クライアントで使えますか？",
+      "栄養値は AI が推測しますか？",
+      "日本食品標準成分表（八訂）増補2023年",
+      "写真から記録できますか？量が曖昧な場合はどうなりますか？",
+      "コンビニ商品や、日本食品標準成分表にない食品はどう記録しますか？",
+      "料金と無料トライアルはどうなっていますか？",
+      "14 日間の無料トライアル",
+      "データは書き出せますか？退会するとどうなりますか？",
+      "JSON ファイル",
+      "セルフホストできますか？",
+      "Apache-2.0",
+    ]) {
+      expect(html).toContain(expected);
+    }
+
+    // Next-action links across answers and bottom CTA.
+    for (const href of [
+      "/auth/google?return_to=%2Faccount",
+      "/account",
+      "/#pricing",
+      "/#clients",
+      "/#self-host",
+      "/terms",
+      "/privacy",
+      "/tokushoho",
+      "https://github.com/marufeuille/gomameshi",
+      "https://github.com/marufeuille/gomameshi/blob/main/server/src/instructions.ts",
+      "https://github.com/marufeuille/gomameshi/blob/main/DEPLOY.md",
+    ]) {
+      expect(html).toContain(`href="${href}"`);
+    }
+
+    // Guardrails: zero scripts, no hardcoded prices, no env/personal info, no sensitive health terms.
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("290円");
+    expect(html).not.toContain("maru.sh");
+    expect(html).not.toContain(env.MCP_RESOURCE_URL);
+    expect(html).not.toContain("病名");
+    expectFooterLinks(html);
+  });
+});
+
 
 

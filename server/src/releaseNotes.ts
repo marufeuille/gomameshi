@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-17",
+    title: "よくある質問（FAQ）ページを公開しました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "added",
+        text: "対応 AI クライアント・栄養計算の仕組み・写真からの記録・市販品の扱い・料金やデータの書き出し・セルフホストなどをまとめた FAQ ページ（/faq）を追加しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-15",
     title: "ホスティング版（SaaS）を公開しました",
     scope: "saas",
