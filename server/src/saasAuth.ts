@@ -28,6 +28,7 @@ import { appMode, saasConfig, type AppEnv, type SaasConfig } from "./config";
 import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from "./google";
 import { escapeHtml, jstDateTime, page, redirect } from "./html";
 import { saasPage } from "./publicPages";
+import { latestReleaseId, type ReleaseNote } from "./releaseNotes";
 import {
   checkCsrfToken,
   clearSessionCookie,
@@ -240,7 +241,11 @@ export function billingForms(a: Account, csrf: string, monthlyYen: number, now =
   return parts.join("\n");
 }
 
-export function registerSaasRoutes(app: Hono<HonoEnv>): void {
+export interface SaasRouteOptions {
+  releaseNotes?: readonly ReleaseNote[];
+}
+
+export function registerSaasRoutes(app: Hono<HonoEnv>, opts?: SaasRouteOptions): void {
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     if (appMode(c.env) !== "saas") return c.notFound();
     await next();
@@ -375,6 +380,16 @@ export function registerSaasRoutes(app: Hono<HonoEnv>): void {
         carriedChannel(st.ref) ?? CHANNEL_UNKNOWN,
         result.account.billingStatus,
       );
+      const latestId = latestReleaseId(opts?.releaseNotes);
+      if (latestId) {
+        try {
+          await c.env.USER_DB.get(c.env.USER_DB.idFromName(result.account.id)).initReleaseCursor(latestId);
+        } catch (e) {
+          console.error(
+            JSON.stringify({ msg: "init release cursor failed", error: e instanceof Error ? e.message : String(e) }),
+          );
+        }
+      }
     }
     return redirect(st.returnTo, headers);
   });

@@ -307,9 +307,9 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 
 2 のあとで止まった分は、毎日の Cron が仕上げる。残るのはトライアル記録（`sub` のハッシュ）と、個人情報を消した `users` の行（内部 ID・Stripe の顧客 ID・日時）。
 
-### 公開ページと表記（LP・規約・プライバシーポリシー・特商法）
+### 公開ページと表記（LP・更新履歴・規約・プライバシーポリシー・特商法）
 
-`APP_MODE="saas"` のときは、トップページ（`/`、LP）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）を公開し、アカウント画面・同意画面・フッターから相互にリンクする（`selfhost` モードでは `/terms`・`/privacy`・`/tokushoho` は 404）。
+`APP_MODE="saas"` のときは、トップページ（`/`、LP）・更新履歴（`/updates`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）を公開し、アカウント画面・同意画面・フッターから相互にリンクする（`selfhost` モードでは `/updates`・`/terms`・`/privacy`・`/tokushoho` は 404）。
 
 連絡先メールアドレスや運営者情報は公開リポジトリへ直書きせず、環境変数または `wrangler secret put` で注入する（未設定でも動作は止まらない）。
 
@@ -321,6 +321,8 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 | `OPERATOR_PHONE` | 任意。電話番号の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 
 利用規約・プライバシーポリシーの改定を予告するときは `server/src/legalNotice.ts` の `LEGAL_REVISION_NOTICE` を設定する（未設定 `null` のときは何も出ない）。設定中は `/` と `/account` に効力発生日・要点・対象ページへのリンクが表示されるほか、SaaS モードの MCP `get_profile` 応答にも `notice` 欄（効力発生日・要点・対象ページの URL）が含まれるようになり、効力発生日から 30 日（`postEffectiveDays` の既定値）を過ぎると自動的に出なくなる。
+
+リリースノートは `server/src/releaseNotes.ts` を正本とし、`bun run gen:changelog` で `CHANGELOG.md` を生成する（`/updates`・`/account` の最新 1 件・`CHANGELOG.md`・MCP `serverInfo.version` に反映）。`announce: true` の項目は `get_profile` の `updates` として利用者ごとの既読カーソル（`UserDb` の `release_read_state`）より新しいものだけを 1 回だけ返し、公開から 30 日を過ぎたものと新規登録時点で過去だったものは返さない。
 
 ### 管理者用 API・CLI（`/admin/*`）
 
@@ -428,6 +430,44 @@ curl -X POST https://gomameshi.app/admin/alert/test -H "authorization: Bearer $A
 - `purge_failed` が出たときは `cron_failed` を重ねて送らない（同じ事象に2通来ないように）
 
 通知先は外部サービスなので、`second_live_subscription` にはアカウント ID（`/account` の「お問い合わせ用 ID」と同じ値）が入る。手で解約する先を特定するのに要るため。送り先は自分だけが読めるチャンネルにすること。
+
+#### インフラ側の通知（Cloudflare と Stripe のダッシュボード）
+
+`ALERT_WEBHOOK_URL` はアプリが自分で気づける失敗だけを送る。攻撃・使いすぎによる課金（DoW）・決済の不正は、アプリの外で起きるので Cloudflare と Stripe の通知で拾う。どれもダッシュボードの設定だけで済み、コードは要らない。
+
+送り先は `ALERT_WEBHOOK_URL` と同じチャンネルでよいが、**Webhook の URL は別に発行する**（片方が漏れたり失効したりしたとき、もう片方を止めずに作り直せるように）。URL はシークレットなので、このリポジトリには書かない。
+
+**Cloudflare（Observability → Alerts）**
+
+1. Destinations → Webhooks で Discord か Slack の Incoming Webhook を登録し、**Save and Test** で1通届くのを確かめる。Webhook の送り先は Free プランでも使える（2026-10 から）。Discord・Slack は URL を入れるだけでよい
+2. Platform Notifications で次を追加し、1. の Webhook とメールを送り先にする
+
+   | 通知 | 何に気づくか | プラン |
+   | --- | --- | --- |
+   | HTTP DDoS Attack Alert | 100 rps を超える HTTP の攻撃を Cloudflare が止めた | すべて |
+   | Universal SSL Alert | 証明書の発行・更新の失敗や期限切れ | すべて（ダッシュボードの一覧に出ないアカウントもある。出なければ飛ばす） |
+   | Budget Alert | アカウント全体の従量課金が閾値を超えそう（1日遅れで判定） | 従量課金のあるアカウント |
+   | Incident Alerts（任意） | Cloudflare 自体の障害 | すべて |
+
+3. Billing → Spend limits で Workers と Durable Objects に上限と警告を設定する（Workers Paid の場合）
+   - **警告（メール）**: 普段の月額の数倍程度に置く。例: 上限の 50% と 90%
+   - **上限（Block usage）**: 入れるなら普段の利用から十分に離す。上限に届くと**アカウントのすべての Worker の新しい呼び出しが止まる**。`/mcp` だけでなく Stripe の Webhook と日次 Cron も止まるので、「課金が膨らむよりサービス停止を選ぶ」額にする
+   - Spend limits の対象は Workers のリクエスト・CPU と Durable Objects だけ。**Observability（Logs / Traces）の従量課金は止めない**。そちらは Budget Alert で気づく
+4. Workers Observability（Logs / Traces）は 2026-12-01 から取り込み量で課金される。Free は 1日 0.5 GB を超えると取り込みが止まる（課金はされないが、その日のログが見えなくなる）。Paid は月 50 GB を超えた分が $0.25/GB。`wrangler.jsonc` はトレースを全件（`head_sampling_rate` 既定 1）で取っているので、Billable Usage で量を見て、膨らむようなら `observability.traces.head_sampling_rate` を下げる
+
+**Stripe（ダッシュボード）**
+
+1. **設定 → コミュニケーション設定 → Transactions and Balances** で、次のメールを ON にする。紛争には回答期限があり、見落とすと負けが確定する
+   - Payment disputes or resolutions（紛争）
+   - Radar fraud detection（早期不正警告など）
+   - Payments with elevated risk (by Stripe or custom rules)
+   - 「Failed payments」はメールでは選べない。決済の失敗を通知したい場合は 3. の Workflows で作る
+2. **Radar → リスクコントロール**で、既定のリスクコントロール（高リスクの決済のブロック）が有効なことを確かめる。高リスク（`highest`）の決済をブロックする既定のルールを無効にしない
+   - この画面に「Radar は有効ではありません」と出るアカウントは Radar Lite で、リスクコントロールとルールは触れない（Stripe 側の基本の検査だけが掛かる）。Radar を有効にするかは、画面に出る取引あたりの料金を見て決める
+3. 早期不正警告や決済の失敗をチャンネルに流したい場合は、Stripe の **Workflows**（トリガー: Early fraud warning created など、アクション: Slack かメール）で作れる。アプリの Webhook（`/webhooks/stripe`）には `radar.early_fraud_warning.*` と `charge.dispute.*` を足さない（アプリはこれらを処理しないので、受け取っても意味がない）
+4. 異常な不正パターンは Stripe が自動で検知してメールする（Transaction fraud alerts）。設定は要らない
+
+設定したら、Cloudflare は Destinations の **Save and Test** で届くことを確かめる。Stripe はテストモードで紛争になるテストカード（`4000 0000 0000 0259`）で決済すると紛争が作られるので、ダッシュボードと Workflows の通知が動くかを見られる。
 
 ### 決済に失敗したあとの扱い（`past_due`）
 

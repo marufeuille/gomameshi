@@ -20,8 +20,9 @@ import { appMode, billingConfig, publicSiteConfig } from "./config";
 import { escapeHtml, jstDateTime, redirect } from "./html";
 import { redeemInviteCode } from "./invite";
 import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
-import { MCP_URL_LABEL, connectSteps, legalNoticeBanner, saasPage } from "./publicPages";
+import { MCP_URL_LABEL, connectSteps, latestUpdateSection, legalNoticeBanner, saasPage } from "./publicPages";
 import { purgeAccount } from "./purge";
+import { RELEASE_NOTES, type ReleaseNote } from "./releaseNotes";
 import { accountDetails, billingForms, requireSaas, signInPath, statusLine, type HonoEnv } from "./saasAuth";
 import { clearSessionCookie, csrfToken, readSession } from "./session";
 import { StripeError, stripeClient } from "./stripe";
@@ -170,6 +171,7 @@ function stripeFailure(e: unknown, what: string, message: string): Response {
 
 export interface AccountRouteOptions {
   legalNotice?: LegalRevisionNotice | null;
+  releaseNotes?: readonly ReleaseNote[];
   now?: () => number;
 }
 
@@ -179,6 +181,10 @@ export function registerAccountRoutes(
   opts?: AccountRouteOptions,
 ): void {
   const configuredLegalNotice = opts && "legalNotice" in opts ? opts.legalNotice : LEGAL_REVISION_NOTICE;
+  const configuredReleaseNotes =
+    opts && "releaseNotes" in opts && opts.releaseNotes !== undefined
+      ? opts.releaseNotes
+      : RELEASE_NOTES;
   const clock = opts?.now ?? Date.now;
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     if (appMode(c.env) !== "saas") return c.notFound();
@@ -207,6 +213,7 @@ export function registerAccountRoutes(
           ? `<div class="notice-box"><p>${notices[done]}</p></div>`
           : "";
     const legalNotice = legalNoticeBanner(configuredLegalNotice, now);
+    const latestUpdate = latestUpdateSection(configuredReleaseNotes);
     const apps = await connectedApps(getOAuthApi(getOptions(), c.env), account.id, csrf);
     const contact = site.supportEmail
       ? `<p>お問い合わせ先: <a href="mailto:${escapeHtml(site.supportEmail)}">${escapeHtml(site.supportEmail)}</a></p>`
@@ -233,6 +240,7 @@ ${connectGuide(c.env.MCP_RESOURCE_URL)}
   <h2>接続しているアプリ</h2>
   ${apps}
 </section>
+${latestUpdate}
 <section class="section-block">
   <h2>データの書き出し</h2>
   <p>食事の記録・食品・レシピ・目標・メモなど、保存されているすべての記録を JSON ファイルで受け取れます。</p>

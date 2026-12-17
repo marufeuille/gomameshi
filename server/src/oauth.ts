@@ -29,12 +29,13 @@ import { landingChannel, recordTraffic, trafficDataset } from "./analytics";
 import { registerAdminRoutes } from "./adminRoutes";
 import { mcpAccess } from "./billing";
 import { registerBillingRoutes } from "./billingRoutes";
-import { appMode, type AppEnv } from "./config";
+import { appMode, siteOrigin, type AppEnv } from "./config";
 import { BRAND_MARK_SVG, FAVICON_SVG, heroImageBytes } from "./heroImageData";
 import { escapeHtml, page, redirect } from "./html";
 import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
 import { SCOPES } from "./mcp";
 import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
+import { RELEASE_NOTES, type ReleaseNote } from "./releaseNotes";
 import {
   misconfigured,
   registerSaasRoutes,
@@ -257,6 +258,7 @@ async function parseRequest(
 
 export interface AuthAppOptions {
   legalNotice?: LegalRevisionNotice | null;
+  releaseNotes?: readonly ReleaseNote[];
   now?: () => number;
 }
 
@@ -270,6 +272,10 @@ export function createAuthApp(
   opts?: AuthAppOptions,
 ): Hono<HonoEnv> {
   const legalNotice = opts && "legalNotice" in opts ? opts.legalNotice : LEGAL_REVISION_NOTICE;
+  const releaseNotes =
+    opts && "releaseNotes" in opts && opts.releaseNotes !== undefined
+      ? opts.releaseNotes
+      : RELEASE_NOTES;
   const clock = opts?.now ?? Date.now;
   const app = new Hono<HonoEnv>();
 
@@ -312,6 +318,33 @@ export function createAuthApp(
     }),
   );
 
+  app.get("/robots.txt", (c) => {
+    const mode = appMode(c.env);
+    const lines =
+      mode === "saas"
+        ? [
+            "User-agent: *",
+            "Disallow: /mcp",
+            "Disallow: /admin",
+            "Disallow: /account",
+            "Disallow: /auth/",
+            "Disallow: /authorize",
+            "Disallow: /token",
+            "Disallow: /register",
+            "Disallow: /billing/",
+            "Disallow: /webhooks/",
+            ...(siteOrigin(c.env) ? [`Sitemap: ${siteOrigin(c.env)}/sitemap.xml`] : []),
+          ]
+        : ["User-agent: *", "Disallow: /"];
+    return new Response(`${lines.join("\n")}\n`, {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "public, max-age=3600",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  });
+
   app.get("/", (c) => {
     const mode = appMode(c.env);
     if (mode === "saas") {
@@ -323,9 +356,9 @@ export function createAuthApp(
     return c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。");
   });
 
-  registerPublicRoutes(app);
-  registerSaasRoutes(app);
-  registerAccountRoutes(app, getOptions, { legalNotice, now: clock });
+  registerPublicRoutes(app, { releaseNotes });
+  registerSaasRoutes(app, { releaseNotes });
+  registerAccountRoutes(app, getOptions, { legalNotice, releaseNotes, now: clock });
   registerBillingRoutes(app);
   registerAdminRoutes(app, getOptions);
 
