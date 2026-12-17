@@ -1012,30 +1012,42 @@ button.deny:hover {
 .faq-callout {
   max-width: 640px;
   margin: 0 auto;
-  padding: 56px 20px 0;
+  padding: 96px 20px 0;
 }
 
 .faq-callout-box {
+  margin-top: 32px;
   background-color: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-md);
   padding: 22px 24px;
+}
+
+.faq-callout-meta {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-tab);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 18px 24px;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
 }
 
-.faq-callout-title {
-  margin: 8px 0 0;
-  font-size: 16.5px;
-  line-height: 1.45;
-  font-weight: 700;
-  color: var(--ink-primary);
+.faq-callout-link {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
 }
 
-.faq-callout-action {
-  flex-shrink: 0;
+.faq-callout-link:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
 }
 
 /* FAQ Page (/faq) */
@@ -1828,12 +1840,6 @@ body.layout-narrow .site-footer {
   .faq-callout {
     margin-top: 64px;
     padding-top: 0;
-  }
-
-  .faq-callout-box {
-    flex-direction: column;
-    align-items: flex-start;
-    padding: 20px 18px;
   }
 
   .features-grid,

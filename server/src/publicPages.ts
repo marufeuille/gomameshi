@@ -490,18 +490,27 @@ export function saasLanding(
   </div>
 </section>
 
-<section class="faq-callout" aria-labelledby="faq-callout-heading">
-  <div class="faq-callout-box">
-    <div>
-      <div class="eyebrow">
-        <span class="eyebrow-sq" aria-hidden="true"></span>
-        <span>FAQ</span>
-      </div>
-      <h2 class="faq-callout-title" id="faq-callout-heading">導入前によくある質問</h2>
-      <p class="data-body">Claude・ChatGPT での使い方、栄養計算の仕組み、写真や市販品の記録方法、データ書き出しやセルフホストについてまとめています。</p>
+<section class="faq-callout" id="faq" aria-labelledby="faq-callout-heading">
+  <div class="section-header">
+    <span class="icon-badge" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M9.5 9.25a2.5 2.5 0 0 1 4.6 1.3c0 1.4-2.1 1.85-2.1 3.1"/>
+        <line x1="12" y1="16.8" x2="12.01" y2="16.8"/>
+      </svg>
+    </span>
+    <div class="eyebrow">
+      <span class="eyebrow-sq" aria-hidden="true"></span>
+      <span>FAQ</span>
     </div>
-    <div class="faq-callout-action">
-      <a href="/faq" class="btn btn-soft">よくある質問（FAQ）を見る →</a>
+    <h2 class="section-heading" id="faq-callout-heading">よくある質問</h2>
+  </div>
+  <div class="faq-callout-box">
+    <h3 class="data-title">導入前によくある質問</h3>
+    <p class="data-body">Claude・ChatGPT での使い方、栄養計算の仕組み、写真や市販品の記録方法、データ書き出しやセルフホストについてまとめています。</p>
+    <div class="faq-callout-meta">
+      <span>Claude · ChatGPT · MCP · JSON</span>
+      <a href="/faq" class="faq-callout-link">よくある質問（FAQ）を見る →</a>
     </div>
   </div>
 </section>`,

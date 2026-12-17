@@ -122,6 +122,8 @@ describe("public pages in saas mode", () => {
     expect(html).toContain('id="clients"');
     expect(html).toContain('id="pricing"');
     expect(html).toContain('id="self-host"');
+    expect(html).toContain('id="faq"');
+    expect(html).toContain('<h2 class="section-heading" id="faq-callout-heading">よくある質問</h2>');
     expect(html).toContain("導入前によくある質問");
     expect(html).toContain('href="/faq"');
     expect(html).toContain("/assets/hero.jpg");
