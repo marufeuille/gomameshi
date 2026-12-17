@@ -307,9 +307,9 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 
 2 のあとで止まった分は、毎日の Cron が仕上げる。残るのはトライアル記録（`sub` のハッシュ）と、個人情報を消した `users` の行（内部 ID・Stripe の顧客 ID・日時）。
 
-### 公開ページと表記（LP・更新履歴・規約・プライバシーポリシー・特商法）
+### 公開ページと表記（LP・FAQ・更新履歴・規約・プライバシーポリシー・特商法）
 
-`APP_MODE="saas"` のときは、トップページ（`/`、LP）・更新履歴（`/updates`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）を公開し、アカウント画面・同意画面・フッターから相互にリンクする（`selfhost` モードでは `/updates`・`/terms`・`/privacy`・`/tokushoho` は 404）。
+`APP_MODE="saas"` のときは、トップページ（`/`、LP）・FAQ（`/faq`）・更新履歴（`/updates`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）を公開し、アカウント画面・同意画面・フッターから相互にリンクする（`selfhost` モードでは `/faq`・`/updates`・`/terms`・`/privacy`・`/tokushoho` は 404）。
 
 連絡先メールアドレスや運営者情報は公開リポジトリへ直書きせず、環境変数または `wrangler secret put` で注入する（未設定でも動作は止まらない）。
 

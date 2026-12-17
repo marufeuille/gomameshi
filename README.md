@@ -66,7 +66,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `server/src/mcp.ts` | MCP ツール（監査ログ・書き込み制限・日付制限） |
 | `server/src/config.ts` | 動作モード `APP_MODE`（`selfhost` / `saas`）と、saas に要る設定の確認 |
 | `server/src/oauth.ts` | 同意画面 `/authorize` とリダイレクト URI の許可リスト |
-| `server/src/publicPages.ts` | 公開ページ: LP（`/`）・更新履歴（`/updates`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）（saas） |
+| `server/src/publicPages.ts` | 公開ページ: LP（`/`）・FAQ（`/faq`）・更新履歴（`/updates`）・利用規約（`/terms`）・プライバシーポリシー（`/privacy`）・特定商取引法に基づく表記（`/tokushoho`）（saas） |
 | `server/src/releaseNotes.ts` | リリースノートの正本。公開ページ（`/updates`）・アカウント画面・`get_profile`・`CHANGELOG.md` へ配る |
 | `server/src/legalNotice.ts` | 利用規約・プライバシーポリシーの改定予告設定と掲示期間の判定（saas） |
 | `server/src/access.ts` | Cloudflare Access の JWT 検証と owner allowlist（selfhost の同意画面の本人確認） |

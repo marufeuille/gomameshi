@@ -1,7 +1,7 @@
-// Public pages for saas mode: the landing page (/), release history (/updates),
-// terms of service (/terms), privacy policy (/privacy), and Specified Commercial
-// Transactions Act notice (/tokushoho). In selfhost mode these routes answer 404
-// and / keeps its plain text message.
+// Public pages for saas mode: the landing page (/), FAQ (/faq), release history
+// (/updates), terms of service (/terms), privacy policy (/privacy), and Specified
+// Commercial Transactions Act notice (/tokushoho). In selfhost mode these routes
+// answer 404 and / keeps its plain text message.
 
 import type { Context, Hono } from "hono";
 import { appMode, publicSiteConfig, siteOrigin, type AppEnv, type PublicSiteConfig } from "./config";
@@ -96,6 +96,7 @@ export function saasHeader(): string {
   return `<div class="topbar-wrap"><header class="topbar">
 <a href="/" class="topbar-brand">${BRAND_MARK_SVG}<span>ごまめし</span></a>
 <nav class="topbar-nav" aria-label="メインナビゲーション">
+<a href="/faq" class="topbar-link">FAQ</a>
 <a href="/account" class="topbar-link">アカウント</a>
 <a href="${GITHUB_REPO_URL}" class="topbar-link topbar-link--github" rel="noopener noreferrer">GitHub</a>
 </nav>
@@ -105,6 +106,7 @@ export function saasHeader(): string {
 export function saasFooter(): string {
   return `<footer class="site-footer"><nav aria-label="フッター">
 <a href="/">トップ</a>
+<a href="/faq">よくある質問</a>
 <a href="/updates">更新履歴</a>
 <a href="/terms">利用規約</a>
 <a href="/privacy">プライバシーポリシー</a>
@@ -410,7 +412,7 @@ export function saasLanding(
   </div>
 </section>
 
-<section class="setup">
+<section class="setup" id="clients">
   <div class="section-header">
     <span class="icon-badge" aria-hidden="true">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
@@ -428,7 +430,7 @@ export function saasLanding(
   </div>
 </section>
 
-<section class="pricing">
+<section class="pricing" id="pricing">
   <div class="section-header">
     <span class="icon-badge" aria-hidden="true">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
@@ -486,6 +488,22 @@ export function saasLanding(
       <a href="${GITHUB_REPO_URL}" class="self-host-link" rel="noopener noreferrer">GitHub リポジトリ（marufeuille/gomameshi） →</a>
     </div>
   </div>
+</section>
+
+<section class="faq-callout" aria-labelledby="faq-callout-heading">
+  <div class="faq-callout-box">
+    <div>
+      <div class="eyebrow">
+        <span class="eyebrow-sq" aria-hidden="true"></span>
+        <span>FAQ</span>
+      </div>
+      <h2 class="faq-callout-title" id="faq-callout-heading">導入前によくある質問</h2>
+      <p class="data-body">Claude・ChatGPT での使い方、栄養計算の仕組み、写真や市販品の記録方法、データ書き出しやセルフホストについてまとめています。</p>
+    </div>
+    <div class="faq-callout-action">
+      <a href="/faq" class="btn btn-soft">よくある質問（FAQ）を見る →</a>
+    </div>
+  </div>
 </section>`,
     200,
     undefined,
@@ -495,6 +513,247 @@ export function saasLanding(
         "Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。普段使っている AI に食事の内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。",
       canonical: origin ? `${origin}/` : undefined,
       og: publicOg(origin, "/"),
+    },
+  );
+}
+
+interface FaqLink {
+  readonly href: string;
+  readonly label: string;
+  readonly external?: boolean;
+}
+
+interface FaqItem {
+  readonly id: string;
+  readonly question: string;
+  readonly paragraphs: readonly string[];
+  readonly links: readonly FaqLink[];
+}
+
+interface FaqGroup {
+  readonly id: string;
+  readonly title: string;
+  readonly items: readonly FaqItem[];
+}
+
+const FAQ_GROUPS: readonly FaqGroup[] = [
+  {
+    id: "clients-usage",
+    title: "使い方・対応 AI クライアント",
+    items: [
+      {
+        id: "claude",
+        question: "Claude で食事記録できますか？",
+        paragraphs: [
+          "はい。Claude（カスタムコネクタに対応した Web・Desktop・モバイル環境）や Claude Code から、リモート MCP サーバーとして接続して食事記録を行えます。",
+          "会話の中で食事の写真や内容を送ると、Claude が品目と量を推定してごまめしへ記録し、この食事の合計・今日の累計・目標までの残りを返します。カスタムコネクタ（MCP サーバー）を追加できるかどうかは Claude 側のプランや仕様によるため、最新の条件は各サービスの案内をご確認ください。",
+        ],
+        links: [
+          { href: "/auth/google?return_to=%2Faccount", label: "Google で始める（14 日間無料）" },
+          { href: "/account", label: "接続用 URL と手順（アカウント画面）" },
+        ],
+      },
+      {
+        id: "chatgpt",
+        question: "ChatGPT で PFC 管理できますか？",
+        paragraphs: [
+          "はい。ChatGPT の Web 版など、リモート MCP サーバー（カスタムコネクタ）に対応した環境から接続して、日々の食事記録と PFC（たんぱく質・脂質・炭水化物）の集計・目標管理ができます。",
+          "1 日の目標を設定しておくと、記録のたびに「この食事」「今日の累計」「目標まで残り」を確認でき、過去の合計の振り返りやよく使う食品・レシピの登録も会話から行えます。記録の本籍はごまめし側にあるため、同じアカウントへつなげば ChatGPT と Claude のどちらからでも同じ記録・目標・メモを引き継いで読み書きできます。なお、カスタムコネクタを追加できるかどうかは ChatGPT 側のプランや仕様によります。",
+        ],
+        links: [
+          { href: "/auth/google?return_to=%2Faccount", label: "Google で始める（14 日間無料）" },
+          { href: "/account", label: "接続手順を見る（アカウント画面）" },
+        ],
+      },
+      {
+        id: "no-app",
+        question: "専用アプリは必要ですか？",
+        paragraphs: [
+          "専用のスマートフォンアプリや入力画面はありません。普段使っている AI クライアントにごまめしの MCP サーバー URL を登録して、会話の中で食事の記録と振り返りを行います。",
+          "ごまめしが持つのは記録の保管と栄養計算という「記録の本籍」だけで、会話や写真の読み取りといった知能の部分は接続する AI に任せる設計です。そのため、将来別の AI クライアントへ乗り換えても、過去の食事記録・登録した食品・レシピ・目標・メモはそのまま使い続けられます。なお、アカウント作成・接続用 URL の確認・JSON 書き出し・ご契約の管理には Web ブラウザを使います。",
+        ],
+        links: [
+          { href: "/", label: "トップページで会話例を見る" },
+          { href: "/account", label: "アカウント画面" },
+        ],
+      },
+      {
+        id: "supported-clients",
+        question: "どの AI クライアントで使えますか？",
+        paragraphs: [
+          "Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。Client ID Metadata Document（https URL のクライアント ID）を使うクライアントや、ローカルのループバック（localhost）で動くクライアントからも接続できます。",
+          "接続用の MCP サーバー URL と設定手順は、サインイン後のアカウント画面に表示されます。自作スクリプトや mcp-remote 等から接続する場合の注意点（User-Agent の指定など）は GitHub の README をご参照ください。カスタムコネクタ（MCP サーバー）を追加できるかは各 AI サービスのプランや仕様によります。",
+        ],
+        links: [
+          { href: "/#clients", label: "対応クライアントの案内（トップページ）" },
+          { href: "/account", label: "アカウント画面（接続用 URL）" },
+          { href: GITHUB_REPO_URL, label: "GitHub（接続仕様・README）", external: true },
+        ],
+      },
+    ],
+  },
+  {
+    id: "logging-nutrition",
+    title: "記録方法・栄養計算",
+    items: [
+      {
+        id: "nutrition",
+        question: "栄養値は AI が推測しますか？",
+        paragraphs: [
+          "いいえ。AI に栄養値を作らせない設計です。ごまめしは日本食品標準成分表（八訂）増補2023年（約2,500品目）を共有マスタとして内蔵しており、サーバー側で「食品マスタの値 × 量」から栄養価と日ごとの合計を計算します。",
+          "AI が担うのは、食事の内容や写真から品目と量を推定し、食品マスタに対応づけるところまでです。分からない栄養項目を AI が推測で埋めることはせず、確認できない値は不明（未記録）のまま扱います。",
+          "なお、ごまめしは食事記録の保存・集計を行うツールであり、医療行為、診療、診断、治療または栄養指導・保健指導を行うものではありません。健康状態や食事療法に関する判断は、必ず医師・管理栄養士等の専門家にご相談ください。",
+        ],
+        links: [
+          { href: "/terms", label: "利用規約（第3条 サービス内容および免責）" },
+          { href: GITHUB_REPO_URL, label: "GitHub（計算ロジック・出典）", external: true },
+        ],
+      },
+      {
+        id: "photo-and-portion",
+        question: "写真から記録できますか？量が曖昧な場合はどうなりますか？",
+        paragraphs: [
+          "はい。画像に対応した AI クライアントへ食事の写真を送るだけで記録できます。写真から推定した場合や、量の推定幅が大きい場合、食品マスタにぴったり合う候補が見つからない場合は、いきなり保存せず先に内訳（推定品目・量・根拠）を示し、値が大きく変わりやすい点（主な食材・主食の量・残した分など）を確認してから記録するルールになっています。",
+          "ご本人の申告は写真の推定より優先されます。また、「ご飯はいつも茶碗 1 杯 150g」といった量の既定や常用品をメモとして保存しておくと、次回以降はどの AI からつないでもその前提で記録できます。記録後に直したい場合も、日本時間で 6 日前から当日までの 7 日間であれば会話から修正・削除できます。",
+        ],
+        links: [
+          { href: "/auth/google?return_to=%2Faccount", label: "Google で始める（14 日間無料）" },
+          {
+            href: `${GITHUB_REPO_URL}/blob/main/server/src/instructions.ts`,
+            label: "GitHub（記録ルール instructions.ts）",
+            external: true,
+          },
+        ],
+      },
+      {
+        id: "convenience-store",
+        question: "コンビニ商品や、日本食品標準成分表にない食品はどう記録しますか？",
+        paragraphs: [
+          "コンビニ商品や市販品、外食など成分表に載っていない食品は、利用者ごとの食品マスタに登録して同じように記録・集計できます。",
+          "市販品はパッケージの栄養成分表示（ラベル）の印刷値が第一の根拠です。ラベルの写真を送ると AI が読み取って利用者専用の食品として登録します。外食やパッケージを処分したあとなどでラベルがない場合は、メーカー公式ページなどを調べ、出典名と URL を付けて登録できます（調べても分からない項目は推測で埋めず空のまま扱います）。",
+          "また、よく作る手料理は材料から計算するレシピとして保存できるほか、複数食品を組み合わせた配合食品の登録や、汁物・煮物を構成要素ごとに分解して記録する方法にも対応しています。",
+        ],
+        links: [
+          { href: "/auth/google?return_to=%2Faccount", label: "Google で始める（14 日間無料）" },
+          { href: GITHUB_REPO_URL, label: "GitHub（MCP ツール一覧）", external: true },
+        ],
+      },
+    ],
+  },
+  {
+    id: "pricing-data",
+    title: "料金・データ・セルフホスト",
+    items: [
+      {
+        id: "pricing",
+        question: "料金と無料トライアルはどうなっていますか？",
+        paragraphs: [
+          "初回登録から 14 日間の無料トライアルをご利用いただけます。クレジットカードの登録は不要で、期間終了後に自動で課金されることはありません（過去に無料トライアルを利用した Google アカウントでの再登録時は対象外です）。",
+          "トライアル後も続ける場合は、最低利用期間なし・毎月自動更新の有料プランをアカウント画面から申し込めます。決済は Stripe を通じて行われ、アカウント画面の「お支払い・契約の管理」からいつでも解約できます。現在の月額料金や、トライアル中の申し込み時の初回課金タイミングなどの詳細はトップページおよび特定商取引法に基づく表記をご確認ください。",
+        ],
+        links: [
+          { href: "/#pricing", label: "料金案内を見る（トップページ）" },
+          { href: "/tokushoho", label: "特定商取引法に基づく表記" },
+          { href: "/auth/google?return_to=%2Faccount", label: "Google で始める（14 日間無料）" },
+        ],
+      },
+      {
+        id: "export-and-delete",
+        question: "データは書き出せますか？退会するとどうなりますか？",
+        paragraphs: [
+          "はい。食事の記録・登録した食品・レシピ・目標・メモなど、保存されているすべての記録データは、アカウント画面からいつでも JSON ファイルとしてダウンロードできます。無料トライアル終了後や有料プラン解約後の保管猶予期間中（トライアル・招待終了後 30 日間、有料プラン解約後 90 日間）も書き出しが可能です。",
+          "利用者ごとの記録データは Cloudflare Durable Objects 上の独立したデータベースに保管され、Google サインインでもメールアドレスや氏名は取得・保存しません。",
+          "退会はアカウント画面からいつでも行えます。退会を確定すると、有効な有料プランは即時に解約され（残存期間があっても返金はありません）、AI クライアントとの接続やセッションは無効化され、記録データはサーバーから即時に完全削除されます（復元できません）。インフラの障害復旧用バックアップの残存期間や、トライアル重複利用防止のための最小限の識別子ハッシュ保持などの詳細は、利用規約およびプライバシーポリシーをご確認ください。",
+        ],
+        links: [
+          { href: "/account", label: "アカウント画面（書き出し・退会）" },
+          { href: "/terms", label: "利用規約" },
+          { href: "/privacy", label: "プライバシーポリシー" },
+        ],
+      },
+      {
+        id: "self-host",
+        question: "セルフホストできますか？",
+        paragraphs: [
+          "はい。ソースコードは Apache-2.0 ライセンスで GitHub に公開しており、ご自身の Cloudflare アカウント上へ構築して 1 人用の MCP サーバーとして運用できます。",
+          "1 人用のセルフホスト構成（Cloudflare Access 認証＋単一 Durable Object）は Cloudflare Workers の無料プランでも動作し、R2 への日次バックアップにも対応しています。構築・デプロイ手順はリポジトリ内の DEPLOY.md をご参照ください。なお、セルフホスト利用には Apache-2.0 ライセンスが適用され、ホスティング版（SaaS）の利用規約の対象外となります。",
+        ],
+        links: [
+          { href: "/#self-host", label: "セルフホスト案内（トップページ）" },
+          { href: GITHUB_REPO_URL, label: "GitHub リポジトリ", external: true },
+          {
+            href: `${GITHUB_REPO_URL}/blob/main/DEPLOY.md`,
+            label: "構築・デプロイ手順（DEPLOY.md）",
+            external: true,
+          },
+        ],
+      },
+    ],
+  },
+];
+
+function renderFaqLink(link: FaqLink): string {
+  const rel = link.external ? ' rel="noopener noreferrer"' : "";
+  return `<a href="${escapeHtml(link.href)}"${rel}>${escapeHtml(link.label)}</a>`;
+}
+
+function renderFaqItem(item: FaqItem): string {
+  const paragraphs = item.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("\n");
+  const links = item.links.map(renderFaqLink).join("\n");
+  return `<article class="card-surface faq-item" id="${escapeHtml(item.id)}">
+  <h3 class="faq-question"><span class="faq-q-mark" aria-hidden="true">Q</span><span>${escapeHtml(item.question)}</span></h3>
+  <div class="faq-answer">
+    ${paragraphs}
+  </div>
+  <div class="faq-links">
+    ${links}
+  </div>
+</article>`;
+}
+
+function renderFaqGroup(group: FaqGroup): string {
+  const items = group.items.map(renderFaqItem).join("\n");
+  return `<section class="faq-group" id="${escapeHtml(group.id)}">
+  <h2 class="faq-group-title">${escapeHtml(group.title)}</h2>
+  <div class="faq-list">
+    ${items}
+  </div>
+</section>`;
+}
+
+/** Public FAQ page (GET /faq, saas mode only). */
+export function faqPage(origin: string | null = null): Response {
+  const toc = FAQ_GROUPS.map((g) => `<a href="#${escapeHtml(g.id)}">${escapeHtml(g.title)}</a>`).join("\n");
+  const groups = FAQ_GROUPS.map(renderFaqGroup).join("\n");
+  const description =
+    "Claude・ChatGPT などの AI から使う PFC 食事ログ MCP サーバー「ごまめし」のよくある質問。対応クライアント、日本食品標準成分表を使った栄養計算、写真からの記録、市販品の扱い、料金・データ書き出し、セルフホストについてまとめています。";
+  return saasPage(
+    "よくある質問（FAQ） | ごまめし",
+    `${topNav}
+<div class="page-head">
+  <div class="eyebrow"><span class="eyebrow-sq" aria-hidden="true"></span><span>FAQ</span></div>
+  <h1>よくある質問（FAQ）</h1>
+  <p class="muted">ごまめしは専用アプリを持たず、日本食品標準成分表（八訂）増補2023年をもとにサーバーで栄養計算する個人向け PFC 食事ログです。対応 AI クライアント、記録の仕組み、料金、データの持ち出しについてまとめています。</p>
+</div>
+<nav class="faq-toc" aria-label="質問のカテゴリ">
+  ${toc}
+</nav>
+${groups}
+<section class="box faq-cta">
+  <h2>まずは 14 日間、無料でお試しいただけます</h2>
+  <p>クレジットカードの登録は不要で、期間終了後に自動で課金されることはありません。Google アカウントでサインインすると、アカウント画面に接続用の MCP サーバー URL と手順が表示されます。</p>
+  <div class="actions">
+    <a href="/auth/google?return_to=%2Faccount" class="btn btn-primary">Google で始める（14 日間無料）</a>
+    <a href="/account" class="btn btn-soft">登録済みの方（アカウント画面）</a>
+  </div>
+</section>`,
+    200,
+    undefined,
+    {
+      wide: true,
+      description,
+      canonical: origin ? `${origin}/faq` : undefined,
+      og: publicOg(origin, "/faq"),
     },
   );
 }
@@ -777,14 +1036,14 @@ ${omissionNote}
   );
 }
 
-const PUBLIC_SITEMAP_PATHS = ["/", "/updates", "/terms", "/privacy", "/tokushoho"] as const;
+const PUBLIC_SITEMAP_PATHS = ["/", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"] as const;
 
 export function sitemapXml(origin: string): string {
   const urls = PUBLIC_SITEMAP_PATHS.map((path) => `<url><loc>${escapeHtml(`${origin}${path}`)}</loc></url>`).join("");
   return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>`;
 }
 
-/** Registers /updates, /terms, /privacy, /tokushoho and /sitemap.xml (saas mode only; 404 in selfhost mode). */
+/** Registers /faq, /updates, /terms, /privacy, /tokushoho and /sitemap.xml (saas mode only; 404 in selfhost mode). */
 export function registerPublicRoutes(
   app: Hono<PublicEnv>,
   opts?: { releaseNotes?: readonly ReleaseNote[] },
@@ -797,12 +1056,14 @@ export function registerPublicRoutes(
     }
     await next();
   };
+  app.use("/faq", saasOnly);
   app.use("/updates", saasOnly);
   app.use("/terms", saasOnly);
   app.use("/privacy", saasOnly);
   app.use("/tokushoho", saasOnly);
   app.use("/sitemap.xml", saasOnly);
 
+  app.get("/faq", (c) => faqPage(siteOrigin(c.env)));
   app.get("/updates", (c) => updatesPage(opts?.releaseNotes, siteOrigin(c.env)));
   app.get("/terms", (c) => termsPage(publicSiteConfig(c.env), siteOrigin(c.env)));
   app.get("/privacy", (c) => privacyPage(publicSiteConfig(c.env), siteOrigin(c.env)));
