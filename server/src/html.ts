@@ -51,6 +51,7 @@ export interface PageOptions {
   header?: string;
   footer?: string;
   description?: string;
+  canonical?: string;
   og?: OpenGraphMeta;
   /**
    * Replaces the default Content-Security-Policy. Only the sign-in
@@ -111,11 +112,14 @@ export function page(
   const descTag = options.description
     ? `<meta name="description" content="${escapeHtml(options.description)}">`
     : "";
+  const canonicalTag = options.canonical
+    ? `<link rel="canonical" href="${escapeHtml(options.canonical)}">`
+    : "";
   const ogTags = options.og ? renderOpenGraphTags(title, options.description, options.og) : "";
   const content = layout === "landing" ? body : `<div class="page-shell">${body}</div>`;
 
   return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>${descTag}${ogTags}<link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>${SITE_CSS}</style></head><body class="layout-${layout}">${options.header ?? ""}<main class="page-main">${content}</main>${options.footer ?? ""}</body></html>`,
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>${descTag}${canonicalTag}${ogTags}<link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>${SITE_CSS}</style></head><body class="layout-${layout}">${options.header ?? ""}<main class="page-main">${content}</main>${options.footer ?? ""}</body></html>`,
     { status, headers: h },
   );
 }

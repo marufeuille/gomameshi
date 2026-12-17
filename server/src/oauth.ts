@@ -29,7 +29,7 @@ import { landingChannel, recordTraffic, trafficDataset } from "./analytics";
 import { registerAdminRoutes } from "./adminRoutes";
 import { mcpAccess } from "./billing";
 import { registerBillingRoutes } from "./billingRoutes";
-import { appMode, type AppEnv } from "./config";
+import { appMode, siteOrigin, type AppEnv } from "./config";
 import { BRAND_MARK_SVG, FAVICON_SVG, heroImageBytes } from "./heroImageData";
 import { escapeHtml, page, redirect } from "./html";
 import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
@@ -317,6 +317,33 @@ export function createAuthApp(
       },
     }),
   );
+
+  app.get("/robots.txt", (c) => {
+    const mode = appMode(c.env);
+    const lines =
+      mode === "saas"
+        ? [
+            "User-agent: *",
+            "Disallow: /mcp",
+            "Disallow: /admin",
+            "Disallow: /account",
+            "Disallow: /auth/",
+            "Disallow: /authorize",
+            "Disallow: /token",
+            "Disallow: /register",
+            "Disallow: /billing/",
+            "Disallow: /webhooks/",
+            ...(siteOrigin(c.env) ? [`Sitemap: ${siteOrigin(c.env)}/sitemap.xml`] : []),
+          ]
+        : ["User-agent: *", "Disallow: /"];
+    return new Response(`${lines.join("\n")}\n`, {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "public, max-age=3600",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  });
 
   app.get("/", (c) => {
     const mode = appMode(c.env);
