@@ -142,6 +142,7 @@ describe("public pages in saas mode", () => {
     expect(html).toContain('<meta property="og:locale" content="ja_JP">');
     expect(html).toContain('<meta property="og:title" content="ごまめし — AI から使う PFC 食事ログ MCP サーバー">');
     expect(html).toContain('<meta property="og:description" content="Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。');
+    expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/">`);
     expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/">`);
     expect(html).not.toContain("?ref=note-launch");
     expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
@@ -608,6 +609,7 @@ describe("release history (/updates and /account summary)", () => {
     expect(html).toContain("更新履歴");
     expect(html).toContain("2026年12月15日");
     expect(html).toContain(RELEASE_NOTES[0]!.title);
+    expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/updates">`);
     expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/updates">`);
     expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
     expect(html).not.toContain("<script");
@@ -678,4 +680,52 @@ describe("release history (/updates and /account summary)", () => {
     expect(emptyAccountHtml).not.toContain("すべて見る");
   });
 });
+
+describe("SEO metadata, robots.txt, and sitemap.xml", () => {
+  it("includes canonical links on /terms, /privacy, and /tokushoho", async () => {
+    for (const path of ["/terms", "/privacy", "/tokushoho"]) {
+      const res = await call(path);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain(`<link rel="canonical" href="${ORIGIN}${path}">`);
+    }
+  });
+
+  it("serves /robots.txt and /sitemap.xml in saas mode", async () => {
+    const robots = await call("/robots.txt");
+    expect(robots.status).toBe(200);
+    expect(robots.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    const robotsBody = await robots.text();
+    expect(robotsBody).toContain("User-agent: *");
+    expect(robotsBody).toContain("Disallow: /mcp");
+    expect(robotsBody).toContain("Disallow: /admin");
+    expect(robotsBody).toContain("Disallow: /account");
+    expect(robotsBody).toContain(`Sitemap: ${ORIGIN}/sitemap.xml`);
+
+    const sitemap = await call("/sitemap.xml");
+    expect(sitemap.status).toBe(200);
+    expect(sitemap.headers.get("content-type")).toBe("application/xml; charset=utf-8");
+    const sitemapBody = await sitemap.text();
+    for (const path of ["/", "/updates", "/terms", "/privacy", "/tokushoho"]) {
+      expect(sitemapBody).toContain(`<loc>${ORIGIN}${path}</loc>`);
+    }
+  });
+
+  it("disallows crawling in /robots.txt and returns 404 for /sitemap.xml in selfhost mode", async () => {
+    const selfhostEnv = {
+      ...env,
+      APP_MODE: "selfhost",
+      ACCESS_AUD: "aud",
+      ACCESS_CERTS_URL: "https://example.cloudflareaccess.com/cdn-cgi/access/certs",
+      ACCESS_ALLOWED_EMAILS: "owner@example.com",
+    };
+    const robots = await call("/robots.txt", {}, selfhostEnv);
+    expect(robots.status).toBe(200);
+    expect(await robots.text()).toBe("User-agent: *\nDisallow: /\n");
+
+    const sitemap = await call("/sitemap.xml", {}, selfhostEnv);
+    expect(sitemap.status).toBe(404);
+  });
+});
+
 

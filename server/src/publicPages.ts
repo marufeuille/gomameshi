@@ -156,6 +156,7 @@ ${body}`,
     {
       wide: true,
       description: "ごまめしの新機能や改善の履歴です。",
+      canonical: origin ? `${origin}/updates` : undefined,
       og: publicOg(origin, "/updates"),
     },
   );
@@ -204,7 +205,7 @@ export function saasPage(
   body: string,
   status = 200,
   headers?: HeadersInit,
-  opts?: { wide?: boolean; layout?: PageLayout; description?: string; og?: OpenGraphMeta; csp?: string },
+  opts?: { wide?: boolean; layout?: PageLayout; description?: string; canonical?: string; og?: OpenGraphMeta; csp?: string },
 ): Response {
   return page(title, body, status, headers, {
     wide: opts?.wide,
@@ -212,6 +213,7 @@ export function saasPage(
     header: saasHeader(),
     footer: saasFooter(),
     description: opts?.description,
+    canonical: opts?.canonical,
     og: opts?.og,
     csp: opts?.csp,
   });
@@ -491,13 +493,14 @@ export function saasLanding(
       layout: "landing",
       description:
         "Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。普段使っている AI に食事の内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。",
+      canonical: origin ? `${origin}/` : undefined,
       og: publicOg(origin, "/"),
     },
   );
 }
 
 /** Terms of Service (GET /terms). */
-export function termsPage(cfg: PublicSiteConfig): Response {
+export function termsPage(cfg: PublicSiteConfig, origin: string | null = null): Response {
   const price = priceText(cfg.monthlyYen, "お申し込み画面に表示する月額料金（税込）");
   return saasPage(
     "利用規約 | ごまめし",
@@ -599,12 +602,12 @@ export function termsPage(cfg: PublicSiteConfig): Response {
 </article>`,
     200,
     undefined,
-    { wide: true },
+    { wide: true, canonical: origin ? `${origin}/terms` : undefined },
   );
 }
 
 /** Privacy Policy (GET /privacy). */
-export function privacyPage(cfg: PublicSiteConfig): Response {
+export function privacyPage(cfg: PublicSiteConfig, origin: string | null = null): Response {
   return saasPage(
     "プライバシーポリシー | ごまめし",
     `${topNav}
@@ -708,12 +711,12 @@ export function privacyPage(cfg: PublicSiteConfig): Response {
 </article>`,
     200,
     undefined,
-    { wide: true },
+    { wide: true, canonical: origin ? `${origin}/privacy` : undefined },
   );
 }
 
 /** Specified Commercial Transactions Act notice (GET /tokushoho). */
-export function tokushohoPage(cfg: PublicSiteConfig): Response {
+export function tokushohoPage(cfg: PublicSiteConfig, origin: string | null = null): Response {
   const anyOmitted = !cfg.operatorName || !cfg.operatorAddress || !cfg.operatorPhone;
   const rows: Array<[string, string]> = [
     ["サービス名", "ごまめし"],
@@ -770,11 +773,18 @@ ${omissionNote}
 </article>`,
     200,
     undefined,
-    { wide: true },
+    { wide: true, canonical: origin ? `${origin}/tokushoho` : undefined },
   );
 }
 
-/** Registers /updates, /terms, /privacy and /tokushoho (saas mode only; 404 in selfhost mode). */
+const PUBLIC_SITEMAP_PATHS = ["/", "/updates", "/terms", "/privacy", "/tokushoho"] as const;
+
+export function sitemapXml(origin: string): string {
+  const urls = PUBLIC_SITEMAP_PATHS.map((path) => `<url><loc>${escapeHtml(`${origin}${path}`)}</loc></url>`).join("");
+  return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>`;
+}
+
+/** Registers /updates, /terms, /privacy, /tokushoho and /sitemap.xml (saas mode only; 404 in selfhost mode). */
 export function registerPublicRoutes(
   app: Hono<PublicEnv>,
   opts?: { releaseNotes?: readonly ReleaseNote[] },
@@ -791,9 +801,21 @@ export function registerPublicRoutes(
   app.use("/terms", saasOnly);
   app.use("/privacy", saasOnly);
   app.use("/tokushoho", saasOnly);
+  app.use("/sitemap.xml", saasOnly);
 
   app.get("/updates", (c) => updatesPage(opts?.releaseNotes, siteOrigin(c.env)));
-  app.get("/terms", (c) => termsPage(publicSiteConfig(c.env)));
-  app.get("/privacy", (c) => privacyPage(publicSiteConfig(c.env)));
-  app.get("/tokushoho", (c) => tokushohoPage(publicSiteConfig(c.env)));
+  app.get("/terms", (c) => termsPage(publicSiteConfig(c.env), siteOrigin(c.env)));
+  app.get("/privacy", (c) => privacyPage(publicSiteConfig(c.env), siteOrigin(c.env)));
+  app.get("/tokushoho", (c) => tokushohoPage(publicSiteConfig(c.env), siteOrigin(c.env)));
+  app.get("/sitemap.xml", (c) => {
+    const origin = siteOrigin(c.env);
+    if (!origin) return c.notFound();
+    return new Response(sitemapXml(origin), {
+      headers: {
+        "content-type": "application/xml; charset=utf-8",
+        "cache-control": "public, max-age=3600",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  });
 }
