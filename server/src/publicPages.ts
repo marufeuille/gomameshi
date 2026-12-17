@@ -1,9 +1,16 @@
-// Public pages for saas mode: the landing page (/), FAQ (/faq), release history
-// (/updates), terms of service (/terms), privacy policy (/privacy), and Specified
-// Commercial Transactions Act notice (/tokushoho). In selfhost mode these routes
-// answer 404 and / keeps its plain text message.
+// Public pages for saas mode: the landing page (/), articles (/articles), FAQ (/faq),
+// release history (/updates), terms of service (/terms), privacy policy (/privacy),
+// and Specified Commercial Transactions Act notice (/tokushoho). In selfhost mode
+// these routes answer 404 and / keeps its plain text message.
 
 import type { Context, Hono } from "hono";
+import {
+  ARTICLE_SOURCE_LABELS,
+  ARTICLES,
+  articleHost,
+  isValidArticleUrl,
+  type PublishedArticle,
+} from "./articles";
 import { appMode, publicSiteConfig, siteOrigin, type AppEnv, type PublicSiteConfig } from "./config";
 import { BRAND_MARK_SVG } from "./heroImageData";
 import { escapeHtml, page, type OpenGraphMeta, type PageLayout } from "./html";
@@ -96,6 +103,7 @@ export function saasHeader(): string {
   return `<div class="topbar-wrap"><header class="topbar">
 <a href="/" class="topbar-brand">${BRAND_MARK_SVG}<span>ごまめし</span></a>
 <nav class="topbar-nav" aria-label="メインナビゲーション">
+<a href="/articles" class="topbar-link">記事</a>
 <a href="/faq" class="topbar-link">FAQ</a>
 <a href="/account" class="topbar-link">アカウント</a>
 <a href="${GITHUB_REPO_URL}" class="topbar-link topbar-link--github" rel="noopener noreferrer">GitHub</a>
@@ -106,6 +114,7 @@ export function saasHeader(): string {
 export function saasFooter(): string {
   return `<footer class="site-footer"><nav aria-label="フッター">
 <a href="/">トップ</a>
+<a href="/articles">記事</a>
 <a href="/faq">よくある質問</a>
 <a href="/updates">更新履歴</a>
 <a href="/terms">利用規約</a>
@@ -767,6 +776,71 @@ ${groups}
   );
 }
 
+function renderArticleEntry(article: PublishedArticle): string {
+  const sourceLabel = Object.hasOwn(ARTICLE_SOURCE_LABELS, article.source)
+    ? ARTICLE_SOURCE_LABELS[article.source]
+    : article.source;
+  const sourceClass = Object.hasOwn(ARTICLE_SOURCE_LABELS, article.source) ? article.source : "other";
+  const validUrl = isValidArticleUrl(article.url, article.source);
+  const host = validUrl ? articleHost(article.url) : null;
+  const titleHtml = validUrl
+    ? `<a class="article-title-link" href="${escapeHtml(article.url)}" rel="noopener noreferrer">${escapeHtml(article.title)}</a>`
+    : escapeHtml(article.title);
+  const footHtml =
+    validUrl && host
+      ? `\n  <div class="article-entry-foot">
+    <span class="article-host">${escapeHtml(host)}</span>
+    <span class="article-read-link" aria-hidden="true">${escapeHtml(sourceLabel)} で読む →</span>
+  </div>`
+      : "";
+  return `<article class="card-surface article-entry" id="${escapeHtml(article.id)}">
+  <div class="article-entry-meta">
+    <span class="article-source article-source--${escapeHtml(sourceClass)}">${escapeHtml(sourceLabel)}</span>
+    <time class="article-date" datetime="${escapeHtml(article.publishedAt)}">${escapeHtml(formatJapaneseDate(article.publishedAt))}</time>
+  </div>
+  <h2 class="article-title">${titleHtml}</h2>
+  <p class="article-summary">${escapeHtml(article.summary)}</p>${footHtml}
+</article>`;
+}
+
+/** Public published articles page (GET /articles, saas mode only). */
+export function articlesPage(
+  articles: readonly PublishedArticle[] = ARTICLES,
+  origin: string | null = null,
+): Response {
+  const body =
+    articles.length === 0
+      ? '<div class="box"><p class="muted">まだ記事はありません。</p></div>'
+      : `<div class="article-list">\n${articles.map(renderArticleEntry).join("\n")}\n</div>`;
+  const description = "ごまめしの設計や使い方、開発の背景を紹介する note・Zenn の記事一覧です。";
+  return saasPage(
+    "記事 | ごまめし",
+    `${topNav}
+<div class="page-head">
+  <div class="eyebrow"><span class="eyebrow-sq" aria-hidden="true"></span><span>ARTICLES</span></div>
+  <h1>記事</h1>
+  <p class="muted">ごまめしの使い方や設計の考え方、開発の記録を note・Zenn で公開しています。</p>
+</div>
+${body}
+<section class="box article-cta">
+  <h2>まずは 14 日間、無料でお試しいただけます</h2>
+  <p>クレジットカードの登録は不要で、期間終了後に自動で課金されることはありません。Google アカウントでサインインすると、アカウント画面に接続用の MCP サーバー URL と手順が表示されます。</p>
+  <div class="actions">
+    <a href="/auth/google?return_to=%2Faccount" class="btn btn-primary">Google で始める（14 日間無料）</a>
+    <a href="/faq" class="btn btn-soft">よくある質問（FAQ）を見る</a>
+  </div>
+</section>`,
+    200,
+    undefined,
+    {
+      wide: true,
+      description,
+      canonical: origin ? `${origin}/articles` : undefined,
+      og: publicOg(origin, "/articles"),
+    },
+  );
+}
+
 /** Terms of Service (GET /terms). */
 export function termsPage(cfg: PublicSiteConfig, origin: string | null = null): Response {
   const price = priceText(cfg.monthlyYen, "お申し込み画面に表示する月額料金（税込）");
@@ -1045,17 +1119,17 @@ ${omissionNote}
   );
 }
 
-const PUBLIC_SITEMAP_PATHS = ["/", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"] as const;
+const PUBLIC_SITEMAP_PATHS = ["/", "/articles", "/faq", "/updates", "/terms", "/privacy", "/tokushoho"] as const;
 
 export function sitemapXml(origin: string): string {
   const urls = PUBLIC_SITEMAP_PATHS.map((path) => `<url><loc>${escapeHtml(`${origin}${path}`)}</loc></url>`).join("");
   return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>`;
 }
 
-/** Registers /faq, /updates, /terms, /privacy, /tokushoho and /sitemap.xml (saas mode only; 404 in selfhost mode). */
+/** Registers /articles, /faq, /updates, /terms, /privacy, /tokushoho and /sitemap.xml (saas mode only; 404 in selfhost mode). */
 export function registerPublicRoutes(
   app: Hono<PublicEnv>,
-  opts?: { releaseNotes?: readonly ReleaseNote[] },
+  opts?: { releaseNotes?: readonly ReleaseNote[]; articles?: readonly PublishedArticle[] },
 ): void {
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     const mode = appMode(c.env);
@@ -1065,6 +1139,7 @@ export function registerPublicRoutes(
     }
     await next();
   };
+  app.use("/articles", saasOnly);
   app.use("/faq", saasOnly);
   app.use("/updates", saasOnly);
   app.use("/terms", saasOnly);
@@ -1072,6 +1147,7 @@ export function registerPublicRoutes(
   app.use("/tokushoho", saasOnly);
   app.use("/sitemap.xml", saasOnly);
 
+  app.get("/articles", (c) => articlesPage(opts?.articles, siteOrigin(c.env)));
   app.get("/faq", (c) => faqPage(siteOrigin(c.env)));
   app.get("/updates", (c) => updatesPage(opts?.releaseNotes, siteOrigin(c.env)));
   app.get("/terms", (c) => termsPage(publicSiteConfig(c.env), siteOrigin(c.env)));

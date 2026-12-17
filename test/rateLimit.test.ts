@@ -132,7 +132,7 @@ describe("rate limits on the public surface", () => {
   it("does not count the endpoints that have their own limiter or none", async () => {
     // /webhooks/stripe is Stripe calling us, authenticated by its signature;
     // it must not share the Stripe-facing budget with /billing/*.
-    for (const path of ["/", "/faq", "/mcp", "/terms", "/.well-known/oauth-authorization-server", "/webhooks/stripe"]) {
+    for (const path of ["/", "/articles", "/faq", "/mcp", "/terms", "/.well-known/oauth-authorization-server", "/webhooks/stripe"]) {
       const f = fakes(false);
       const res = await call(path, { "cf-connecting-ip": IP }, f.withEnv);
       // Whatever each answers, it is never the public rate limit.

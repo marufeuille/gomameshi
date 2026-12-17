@@ -27,6 +27,7 @@ import { accessAllowlist, verifyAccessJwt } from "./access";
 import { registerAccountRoutes } from "./accountRoutes";
 import { landingChannel, recordTraffic, trafficDataset } from "./analytics";
 import { registerAdminRoutes } from "./adminRoutes";
+import { ARTICLES, type PublishedArticle } from "./articles";
 import { mcpAccess } from "./billing";
 import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, siteOrigin, type AppEnv } from "./config";
@@ -259,6 +260,7 @@ async function parseRequest(
 export interface AuthAppOptions {
   legalNotice?: LegalRevisionNotice | null;
   releaseNotes?: readonly ReleaseNote[];
+  articles?: readonly PublishedArticle[];
   now?: () => number;
 }
 
@@ -276,6 +278,8 @@ export function createAuthApp(
     opts && "releaseNotes" in opts && opts.releaseNotes !== undefined
       ? opts.releaseNotes
       : RELEASE_NOTES;
+  const articles =
+    opts && "articles" in opts && opts.articles !== undefined ? opts.articles : ARTICLES;
   const clock = opts?.now ?? Date.now;
   const app = new Hono<HonoEnv>();
 
@@ -356,7 +360,7 @@ export function createAuthApp(
     return c.text("ごまめし MCP サーバー。AI クライアントから /mcp に接続してください。");
   });
 
-  registerPublicRoutes(app, { releaseNotes });
+  registerPublicRoutes(app, { releaseNotes, articles });
   registerSaasRoutes(app, { releaseNotes });
   registerAccountRoutes(app, getOptions, { legalNotice, releaseNotes, now: clock });
   registerBillingRoutes(app);
