@@ -20,10 +20,12 @@
 
 import {
   FOOD_TABLE,
+  FOOD_TABLE_MICRO_COLUMNS,
   FOOD_TABLE_SOURCE_NAME,
   FOOD_TABLE_SOURCE_URL,
   type FoodTableRow,
 } from "./foodTableData";
+import { MICRO_KEYS, type MicroKey, type MicroValues, type TrackedKey } from "./nutrients";
 import type * as schema from "./schema";
 
 export type FoodRow = typeof schema.foods.$inferSelect;
@@ -89,9 +91,39 @@ const STAPLES: Record<
 
 const EPOCH = new Date(0);
 
+// Where each micronutrient sits in a row (after the 8 fixed columns), and
+// which bit of the row's estimate mask marks it. A nutrient the data does
+// not carry yet reads as unknown.
+const MICRO_OFFSET = 8;
+const microColumn = new Map<string, number>(
+  FOOD_TABLE_MICRO_COLUMNS.map((k, i) => [k, i]),
+);
+
+function microsOfRow(row: FoodTableRow): MicroValues {
+  const out = {} as MicroValues;
+  for (const k of MICRO_KEYS) {
+    const i = microColumn.get(k);
+    out[k] = i == null ? null : ((row[MICRO_OFFSET + i] as number | null | undefined) ?? null);
+  }
+  return out;
+}
+
+/** The nutrients a row marks as the table's own estimates （括弧つきの値）. */
+export function estimatedKeysOfRow(row: FoodTableRow): TrackedKey[] {
+  const mask = row[7];
+  if (!mask) return [];
+  const out: TrackedKey[] = [];
+  if (mask & 1) out.push("saltG");
+  FOOD_TABLE_MICRO_COLUMNS.forEach((k, i) => {
+    if (mask & (1 << (i + 1))) out.push(k as MicroKey);
+  });
+  return out;
+}
+
 function fromMext2023(row: FoodTableRow): CatalogFood {
   const [no, name, kcal, proteinG, fatG, carbsG, saltG] = row;
   const staple = STAPLES[no];
+  const estimated = estimatedKeysOfRow(row);
   return {
     id: mext2023IdOf(no),
     name: staple?.name ?? name,
@@ -102,18 +134,8 @@ function fromMext2023(row: FoodTableRow): CatalogFood {
     fatG,
     carbsG,
     saltG,
-    fiberG: row[7],
-    potassiumMg: row[8],
-    calciumMg: row[9],
-    magnesiumMg: row[10],
-    ironMg: row[11],
-    vitaminDMcg: row[12],
-    vitaminB1Mg: row[13],
-    vitaminB2Mg: row[14],
-    vitaminB6Mg: row[15],
-    vitaminB12Mcg: row[16],
-    folateMcg: row[17],
-    vitaminCMg: row[18],
+    ...microsOfRow(row),
+    estimatedNutrients: estimated.length > 0 ? JSON.stringify(estimated) : null,
     source: "table",
     blendJson: null,
     sourceName: FOOD_TABLE_SOURCE_NAME,

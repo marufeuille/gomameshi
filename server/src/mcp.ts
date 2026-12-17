@@ -20,6 +20,7 @@ import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { Actions, httpUrl } from "./actions";
 import { INSTRUCTIONS } from "./instructions";
+import { emptyMicroValues, nutrientDefinitions } from "./nutrients";
 import {
   LEGAL_REVISION_NOTICE,
   profileLegalNotice,
@@ -344,7 +345,11 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "日ごとの合計",
       description:
-        "期間内の各日の摂取エネルギー・PFC・食塩・微量栄養素の合計と、その日の目標値を返す。記録のない日は logged=false。期間は最大93日。",
+        [
+          "期間内の各日の摂取エネルギー・PFC・食塩・微量栄養素・糖質の合計と、その日の目標値を返す。記録のない日は logged=false。期間は最大93日。",
+          "食塩と微量栄養素の合計は、値が分かる品目だけの合計。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値や、分解で埋めた値）を含む品目の数で、どちらも載っていない栄養素は 0 件。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値を含むことを添える。",
+          "不足かどうかは1日では判断しない。値がそろった日（missing が 0 か少ない日）の週平均で見る。値が無い品目が多い日の少なさは、記録の抜けかもしれない。栄養素の定義は get_nutrient_definitions。",
+        ].join("\n"),
       inputSchema: z.object({ startDate: dateStr, endDate: dateStr }),
       annotations: readOnly,
     },
@@ -450,6 +455,18 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           : recipes;
         return { recipes: matched.slice(0, args.limit ?? 20), total: matched.length };
       }),
+  );
+
+  server.registerTool(
+    "get_nutrient_definitions",
+    {
+      title: "栄養素の定義",
+      description:
+        "ごまめしが扱う栄養素の一覧と、それぞれの単位・定義・成分表のどこから来た値か（本表・脂肪酸成分表・計算）を返す。利用者に値の意味を聞かれたときに使う。",
+      inputSchema: z.object({}),
+      annotations: readOnly,
+    },
+    () => read(async () => ({ nutrients: nutrientDefinitions() })),
   );
 
   server.registerTool(
@@ -605,6 +622,13 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         .min(1)
         .max(10)
         .describe("g、または食品の defaultUnit（個・食など。unitGrams がある食品はグラム換算される）"),
+      decomposition: Actions.logMeal.request.shape.decomposition.describe(
+        "食品に無い値（ラベルに載っていない微量栄養素など）を埋めるための分解。食べた量を成分表の食品ごとのグラムに分ける",
+      ),
+      inheritDecomposition: z
+        .boolean()
+        .optional()
+        .describe("false なら、同じ食品の前回の分解を引き継がない（既定は引き継ぐ）"),
     }),
     z.object({
       type: z.literal("recipe"),
@@ -629,6 +653,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
           "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。報告はこの値をそのまま使う。",
           "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物などの複合料理は、成分表に料理単位の食品があれば food の1品で、無ければ dish で構成要素ごとのグラムと根拠を渡す（だし・水は excluded）。本人が残したと言った分は除く。",
+          "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
+          "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素）。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
           "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値か公式ページの URL） | ほかの候補（本当にありえた別の食品だけ） |",
         ].join("\n"),
       inputSchema: z.object({
@@ -654,6 +680,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
                 foodId: item.foodId,
                 quantity: item.quantity,
                 unit: item.unit,
+                decomposition: item.decomposition,
+                inheritDecomposition: item.inheritDecomposition,
               });
               entries.push(entry);
             } else if (item.type === "recipe") {
@@ -690,7 +718,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食事記録を修正",
       description:
-        "記録1件の日付・食事枠・量・外食フラグを直す。量を変えると、その記録の栄養値を新旧の量の比で計算し直す（記録したときの基準を保つ）。修正前も修正後も6日前〜今日の記録だけ。",
+        "記録1件の日付・食事枠・量・外食フラグ・分解を直す。量を変えると、その記録の栄養値（と分解の量）を新旧の量の比で計算し直す（記録したときの基準を保つ）。decomposition を渡すと、食品の記録の分解を置き換え、食品に無い値を埋め直す（量は直したあとの食べた量に対して書く。直した分解は、次に同じ食品を記録するときに引き継がれる）。修正前も修正後も6日前〜今日の記録だけ。",
       inputSchema: Actions.updateMealLog.request,
       annotations: changing,
     },
@@ -730,7 +758,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI が調べた値。sourceName と sourceUrl 必須）／manual（手入力）。",
-          "市販品は栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。ラベルが手に入らない（外食・廃棄済み）ときは、メーカー公式ページなどを自分で調べ、出典名と URL を付けて登録する（source は ai）。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。調べても分からなければ推測で埋めない。",
+          "市販品は栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。ラベルが手に入らない（外食・廃棄済み）ときは、メーカー公式ページなどを自分で調べ、出典名と URL を付けて登録する（source は ai）。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。",
+          "登録する値は、ラベルか出典のある値だけ。根拠のない推測では埋めない。ラベルに無い微量栄養素は null のまま登録してよい。記録するときに log_meal の decomposition（成分表への分解）で補える。少し調べても妥当な値が無い項目も null でよい。",
         ].join("\n"),
       inputSchema: foodFields,
       annotations: additive,
@@ -834,11 +863,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
   });
 
   const toSaveRecipeArgs = (args: z.infer<typeof recipeInput>, id?: number) => {
-    const nullMicros = {
-      fiberG: null, potassiumMg: null, calciumMg: null, magnesiumMg: null,
-      ironMg: null, vitaminDMcg: null, vitaminB1Mg: null, vitaminB2Mg: null,
-      vitaminB6Mg: null, vitaminB12Mcg: null, folateMcg: null, vitaminCMg: null,
-    };
+    const nullMicros = emptyMicroValues();
     return {
       id,
       title: args.title,
