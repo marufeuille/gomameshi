@@ -81,7 +81,7 @@ bun run release:check -- --phase post
 | `server/src/oauth.ts`, `saasAuth.ts`, `google.ts`, `session.ts`, `turnstile.ts`, `accountRoutes.ts`, `access.ts` | 認証・アカウント確認 | 必須 |
 | `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認 | 必須 |
 | `bun.lock` | 依存パッケージ更新確認 | 任意 |
-| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（Actions の `run_ai_eval: true` かつ `GEMINI_API_KEY` 設定時は `bun scripts/eval-auto.ts` で 8 シナリオ自動評価。手順: [docs/ai-workflow-eval.md](ai-workflow-eval.md)） | 必須 |
+| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（Actions の `run_ai_eval: true` かつ `GEMINI_API_KEY` 設定時は `bun scripts/eval-auto.ts` で 8 シナリオ自動評価。`ai_eval_model` でモデル切替可。手順: [docs/ai-workflow-eval.md](ai-workflow-eval.md)） | 必須 |
 
 ## 評価パックの追加・取り込み
 
@@ -123,6 +123,7 @@ bun run release:check -- --phase pre --pack /tmp/pack.json
 ```
 
 - `packId`: 英小文字・数字で始まる `[a-z0-9_-]`（最大 64 文字）
+- `summary`（任意）: パック全体の 1 行要約（例: AI 自動評価のトークン数・概算コスト）。指定すると「取り込んだ評価パック」欄に表示されます
 - `status`: `pass` / `fail` / `manual` / `skip` のいずれか
 - `items[].id`: パック内で一意
 - `--pack` で指定した `packId` が対象パック（例: `ai-workflow-eval`）と一致すると、既定の `MANUAL` プレースホルダーは結果 JSON の各項目に置き換わります

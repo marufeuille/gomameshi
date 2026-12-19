@@ -18,6 +18,7 @@ import {
 import {
   RELEASE_CHECK_PACK_SCHEMA_VERSION,
   parsePackResult,
+  type CheckStatus,
   type ReleaseCheckPackItem,
   type ReleaseCheckPackResult,
 } from "./releaseCheck";
@@ -27,6 +28,7 @@ export const GEMINI_API_BASE =
   "https://generativelanguage.googleapis.com/v1beta/models";
 const DEFAULT_GEMINI_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_TOOL_ROUNDS = 10;
+const GEMINI_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 // S03 requires live web lookup of a manufacturer page, so it stays manual.
 export const DEFAULT_AUTO_SCENARIO_IDS: readonly string[] = EVAL_SCENARIOS.filter(
@@ -64,6 +66,98 @@ export interface MultiTurnUserMessage {
   readonly onTurnComplete?: (isoTimestamp: string) => void;
 }
 
+export interface GeminiTokenUsage {
+  readonly apiCalls: number;
+  readonly promptTokenCount: number;
+  readonly cachedContentTokenCount: number;
+  readonly candidatesTokenCount: number;
+  readonly thoughtsTokenCount: number;
+  readonly totalTokenCount: number;
+}
+
+export interface GeminiModelPricing {
+  readonly modelPrefix: string;
+  readonly inputPerMillionUsd: number;
+  readonly cachedInputPerMillionUsd: number;
+  readonly outputPerMillionUsd: number;
+}
+
+export interface GeminiCostEstimate {
+  readonly model: string;
+  readonly pricing: GeminiModelPricing;
+  readonly uncachedPromptTokens: number;
+  readonly cachedPromptTokens: number;
+  readonly outputTokens: number;
+  readonly inputCostUsd: number;
+  readonly cachedInputCostUsd: number;
+  readonly outputCostUsd: number;
+  readonly totalCostUsd: number;
+}
+
+// Standard Paid Tier unit prices (USD per 1M tokens), ordered most-specific first.
+export const GEMINI_MODEL_PRICING_TABLE: readonly GeminiModelPricing[] = [
+  {
+    modelPrefix: "gemini-helium",
+    inputPerMillionUsd: 1.5,
+    cachedInputPerMillionUsd: 0.075,
+    outputPerMillionUsd: 7.5,
+  },
+  {
+    modelPrefix: "gemini-4-neon",
+    inputPerMillionUsd: 3.0,
+    cachedInputPerMillionUsd: 0.15,
+    outputPerMillionUsd: 15.0,
+  },
+  {
+    modelPrefix: "gemini-neon",
+    inputPerMillionUsd: 3.0,
+    cachedInputPerMillionUsd: 0.15,
+    outputPerMillionUsd: 15.0,
+  },
+  {
+    modelPrefix: "gemini-4-carbon",
+    inputPerMillionUsd: 4.0,
+    cachedInputPerMillionUsd: 0.2,
+    outputPerMillionUsd: 20.0,
+  },
+  {
+    modelPrefix: "gemini-carbon",
+    inputPerMillionUsd: 4.0,
+    cachedInputPerMillionUsd: 0.2,
+    outputPerMillionUsd: 20.0,
+  },
+  {
+    modelPrefix: "gemini-3-flash",
+    inputPerMillionUsd: 0.5,
+    cachedInputPerMillionUsd: 0.05,
+    outputPerMillionUsd: 3.0,
+  },
+  {
+    modelPrefix: "gemini-3.1-pro",
+    inputPerMillionUsd: 0.9,
+    cachedInputPerMillionUsd: 0.09,
+    outputPerMillionUsd: 5.4,
+  },
+  {
+    modelPrefix: "gemini-2.5-flash-lite",
+    inputPerMillionUsd: 0.1,
+    cachedInputPerMillionUsd: 0.01,
+    outputPerMillionUsd: 0.4,
+  },
+  {
+    modelPrefix: "gemini-2.5-flash",
+    inputPerMillionUsd: 0.3,
+    cachedInputPerMillionUsd: 0.03,
+    outputPerMillionUsd: 2.5,
+  },
+  {
+    modelPrefix: "gemini-2.5-pro",
+    inputPerMillionUsd: 1.25,
+    cachedInputPerMillionUsd: 0.125,
+    outputPerMillionUsd: 10.0,
+  },
+];
+
 export interface ToolCallTrace {
   readonly name: string;
   readonly args: Record<string, unknown>;
@@ -75,10 +169,252 @@ export interface ScenarioTurnTrace {
   readonly userMessage: string;
   readonly assistantText: string;
   readonly toolCalls: readonly ToolCallTrace[];
+  readonly newThread?: boolean;
+  readonly usage: GeminiTokenUsage;
 }
+
+export interface ScenarioAutoRunMetrics {
+  readonly id: string;
+  readonly code: string;
+  readonly title: string;
+  readonly status: CheckStatus;
+  readonly detail?: string;
+  readonly error?: string;
+  readonly usage: GeminiTokenUsage;
+  readonly estimatedCostUsd: number | null;
+  readonly traces?: readonly ScenarioTurnTrace[];
+}
+
+export interface AutoEvalSummary {
+  readonly model: string;
+  readonly pricing: GeminiModelPricing | null;
+  readonly totalUsage: GeminiTokenUsage;
+  readonly estimatedCost: GeminiCostEstimate | null;
+  readonly scenarios: readonly ScenarioAutoRunMetrics[];
+}
+
+export type AutoEvalReport = EvalReport & {
+  readonly autoRun: AutoEvalSummary;
+};
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function validateGeminiModel(raw: string): string {
+  const model = raw.trim();
+  if (!model) {
+    throw new Error("Gemini model is empty");
+  }
+  if (!GEMINI_MODEL_RE.test(model)) {
+    throw new Error(
+      `Invalid Gemini model name "${model}": expected ${GEMINI_MODEL_RE.source}`,
+    );
+  }
+  return model;
+}
+
+export function emptyGeminiTokenUsage(): GeminiTokenUsage {
+  return {
+    apiCalls: 0,
+    promptTokenCount: 0,
+    cachedContentTokenCount: 0,
+    candidatesTokenCount: 0,
+    thoughtsTokenCount: 0,
+    totalTokenCount: 0,
+  };
+}
+
+function readNonNegativeTokenCount(
+  meta: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const val = meta[key];
+  if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+    return val;
+  }
+  return undefined;
+}
+
+export function extractGeminiUsageMetadata(
+  responseJson: unknown,
+): GeminiTokenUsage | null {
+  if (!isPlainObject(responseJson) || !isPlainObject(responseJson.usageMetadata)) {
+    return null;
+  }
+  const meta = responseJson.usageMetadata;
+  const prompt = readNonNegativeTokenCount(meta, "promptTokenCount");
+  const cached = readNonNegativeTokenCount(meta, "cachedContentTokenCount");
+  const candidates = readNonNegativeTokenCount(meta, "candidatesTokenCount");
+  const thoughts = readNonNegativeTokenCount(meta, "thoughtsTokenCount");
+  const total = readNonNegativeTokenCount(meta, "totalTokenCount");
+
+  if (
+    prompt === undefined &&
+    cached === undefined &&
+    candidates === undefined &&
+    thoughts === undefined &&
+    total === undefined
+  ) {
+    return null;
+  }
+
+  const promptTokenCount = prompt ?? 0;
+  const cachedContentTokenCount = cached ?? 0;
+  const candidatesTokenCount = candidates ?? 0;
+  const thoughtsTokenCount = thoughts ?? 0;
+  const totalTokenCount =
+    total ?? promptTokenCount + candidatesTokenCount + thoughtsTokenCount;
+
+  return {
+    apiCalls: 1,
+    promptTokenCount,
+    cachedContentTokenCount,
+    candidatesTokenCount,
+    thoughtsTokenCount,
+    totalTokenCount,
+  };
+}
+
+export function addGeminiTokenUsage(
+  a: GeminiTokenUsage,
+  b: GeminiTokenUsage,
+): GeminiTokenUsage {
+  return {
+    apiCalls: a.apiCalls + b.apiCalls,
+    promptTokenCount: a.promptTokenCount + b.promptTokenCount,
+    cachedContentTokenCount:
+      a.cachedContentTokenCount + b.cachedContentTokenCount,
+    candidatesTokenCount: a.candidatesTokenCount + b.candidatesTokenCount,
+    thoughtsTokenCount: a.thoughtsTokenCount + b.thoughtsTokenCount,
+    totalTokenCount: a.totalTokenCount + b.totalTokenCount,
+  };
+}
+
+export function sumGeminiTokenUsage(
+  usages: readonly GeminiTokenUsage[],
+): GeminiTokenUsage {
+  let acc = emptyGeminiTokenUsage();
+  for (const usage of usages) {
+    acc = addGeminiTokenUsage(acc, usage);
+  }
+  return acc;
+}
+
+export function resolveGeminiPricing(model: string): GeminiModelPricing | null {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, "");
+  if (!normalized) return null;
+  for (const entry of GEMINI_MODEL_PRICING_TABLE) {
+    if (
+      normalized === entry.modelPrefix ||
+      normalized.startsWith(`${entry.modelPrefix}-`) ||
+      normalized.startsWith(`${entry.modelPrefix}.`)
+    ) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+export function estimateGeminiCostUsd(
+  usage: GeminiTokenUsage,
+  model: string,
+): GeminiCostEstimate | null {
+  const pricing = resolveGeminiPricing(model);
+  if (!pricing) return null;
+
+  // promptTokenCount includes cachedContentTokenCount in Gemini usageMetadata.
+  const cachedPromptTokens = Math.min(
+    usage.promptTokenCount,
+    usage.cachedContentTokenCount,
+  );
+  const uncachedPromptTokens = Math.max(
+    0,
+    usage.promptTokenCount - cachedPromptTokens,
+  );
+  const outputTokens = usage.candidatesTokenCount + usage.thoughtsTokenCount;
+
+  const inputCostUsd =
+    (uncachedPromptTokens / 1_000_000) * pricing.inputPerMillionUsd;
+  const cachedInputCostUsd =
+    (cachedPromptTokens / 1_000_000) * pricing.cachedInputPerMillionUsd;
+  const outputCostUsd =
+    (outputTokens / 1_000_000) * pricing.outputPerMillionUsd;
+  const totalCostUsd = inputCostUsd + cachedInputCostUsd + outputCostUsd;
+
+  return {
+    model,
+    pricing,
+    uncachedPromptTokens,
+    cachedPromptTokens,
+    outputTokens,
+    inputCostUsd,
+    cachedInputCostUsd,
+    outputCostUsd,
+    totalCostUsd,
+  };
+}
+
+function fmtCount(n: number): string {
+  return n.toLocaleString("en-US");
+}
+
+export function formatUsd(amount: number): string {
+  return `$${amount.toFixed(4)}`;
+}
+
+export function formatTokenUsageLine(
+  usage: GeminiTokenUsage,
+  model: string,
+): string {
+  const cost = estimateGeminiCostUsd(usage, model);
+  const cachePct =
+    usage.promptTokenCount > 0
+      ? ` (${Math.round((Math.min(usage.promptTokenCount, usage.cachedContentTokenCount) / usage.promptTokenCount) * 100)}%)`
+      : "";
+  const est = cost ? formatUsd(cost.totalCostUsd) : "N/A";
+  return `calls=${fmtCount(usage.apiCalls)}, prompt=${fmtCount(usage.promptTokenCount)}, cached=${fmtCount(usage.cachedContentTokenCount)}${cachePct}, candidates=${fmtCount(usage.candidatesTokenCount)}, thoughts=${fmtCount(usage.thoughtsTokenCount)}, total=${fmtCount(usage.totalTokenCount)}, est=${est}`;
+}
+
+export function formatPackUsageSummary(
+  usage: GeminiTokenUsage,
+  model: string,
+): string {
+  const cost = estimateGeminiCostUsd(usage, model);
+  const est = cost ? formatUsd(cost.totalCostUsd) : "N/A";
+  const cachePct =
+    usage.promptTokenCount > 0
+      ? ` (${Math.round((Math.min(usage.promptTokenCount, usage.cachedContentTokenCount) / usage.promptTokenCount) * 100)}%)`
+      : "";
+  return `model=${model} / calls=${fmtCount(usage.apiCalls)} / prompt=${fmtCount(usage.promptTokenCount)} (cached=${fmtCount(usage.cachedContentTokenCount)}${cachePct}) / out=${fmtCount(usage.candidatesTokenCount)}+thought=${fmtCount(usage.thoughtsTokenCount)} / total=${fmtCount(usage.totalTokenCount)} / est=${est}`;
+}
+
+export function formatUsageSummaryReport(summary: AutoEvalSummary): string {
+  const pricingNote = summary.pricing
+    ? `in=$${summary.pricing.inputPerMillionUsd}/M, cached=$${summary.pricing.cachedInputPerMillionUsd}/M, out=$${summary.pricing.outputPerMillionUsd}/M (Standard Paid Tier)`
+    : "unknown model pricing (est=N/A)";
+  const lines: string[] = [
+    "",
+    `=== AI Eval Token Usage & Estimated Cost (${summary.model}) ===`,
+    `Pricing: ${pricingNote}`,
+  ];
+  for (const s of summary.scenarios) {
+    if (s.status === "skip" && s.usage.apiCalls === 0) continue;
+    const statusLabel = s.status.toUpperCase();
+    lines.push(
+      `  ${s.code} [${statusLabel}] ${formatTokenUsageLine(s.usage, summary.model)}`,
+    );
+  }
+  lines.push(
+    `  TOTAL ${formatTokenUsageLine(summary.totalUsage, summary.model)}`,
+  );
+  if (summary.estimatedCost) {
+    const c = summary.estimatedCost;
+    lines.push(
+      `  Cost breakdown: uncached_in=${formatUsd(c.inputCostUsd)} (${fmtCount(c.uncachedPromptTokens)}), cached_in=${formatUsd(c.cachedInputCostUsd)} (${fmtCount(c.cachedPromptTokens)}), out+thought=${formatUsd(c.outputCostUsd)} (${fmtCount(c.outputTokens)})`,
+    );
+  }
+  return lines.join("\n");
 }
 
 function cleanSchemaNode(node: unknown): unknown {
@@ -154,6 +490,7 @@ export function extractGeminiResponse(responseJson: unknown): {
   content: Record<string, unknown>;
   text: string;
   functionCalls: GeminiFunctionCall[];
+  usage: GeminiTokenUsage | null;
 } {
   if (!isPlainObject(responseJson)) {
     throw new Error("Gemini response is not a JSON object");
@@ -196,12 +533,150 @@ export function extractGeminiResponse(responseJson: unknown): {
     content,
     text: textChunks.join("").trim(),
     functionCalls,
+    usage: extractGeminiUsageMetadata(responseJson),
   };
 }
 
 export function redactSecret(text: string, secret: string): string {
   if (!secret) return text;
   return text.replaceAll(secret, "[REDACTED]");
+}
+
+const BEARER_TOKEN_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+
+export function redactSecrets(
+  text: string,
+  secrets: readonly (string | undefined)[] = [],
+): string {
+  let out = text;
+  for (const secret of secrets) {
+    const trimmed = secret?.trim();
+    if (trimmed) {
+      out = redactSecret(out, trimmed);
+    }
+  }
+  return out.replace(BEARER_TOKEN_RE, "$1 [REDACTED]");
+}
+
+function redactValue(
+  value: unknown,
+  secrets: readonly (string | undefined)[],
+  seen: WeakSet<object>,
+): unknown {
+  if (typeof value === "string") {
+    return redactSecrets(value, secrets);
+  }
+  if (typeof value !== "object" || value === null) {
+    return value;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, secrets, seen));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value)) {
+    out[key] = redactValue(val, secrets, seen);
+  }
+  return out;
+}
+
+export function redactTrace(
+  trace: ScenarioTurnTrace,
+  secrets: readonly (string | undefined)[] = [],
+): ScenarioTurnTrace {
+  const seen = new WeakSet<object>();
+  return {
+    userMessage: redactSecrets(trace.userMessage, secrets),
+    assistantText: redactSecrets(trace.assistantText, secrets),
+    ...(trace.newThread ? { newThread: true } : {}),
+    usage: trace.usage,
+    toolCalls: trace.toolCalls.map((call) => ({
+      name: redactSecrets(call.name, secrets),
+      args: redactValue(call.args, secrets, seen) as Record<string, unknown>,
+      ok: call.ok,
+      data: redactValue(call.data, secrets, seen),
+    })),
+  };
+}
+
+function truncateForTrace(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}… [truncated ${text.length - maxChars} chars]`;
+}
+
+function safeJsonForTrace(value: unknown, maxChars: number): string {
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value) ?? String(value);
+  } catch {
+    serialized = String(value);
+  }
+  return truncateForTrace(serialized, maxChars);
+}
+
+export function formatScenarioTrace(params: {
+  readonly code: string;
+  readonly title: string;
+  readonly status: CheckStatus;
+  readonly detail?: string;
+  readonly error?: string;
+  readonly usage: GeminiTokenUsage;
+  readonly model: string;
+  readonly turns: readonly ScenarioTurnTrace[];
+  readonly secrets?: readonly (string | undefined)[];
+  readonly maxArgsChars?: number;
+  readonly maxDataChars?: number;
+  readonly maxTextChars?: number;
+}): string {
+  const secrets = params.secrets ?? [];
+  const maxArgsChars = params.maxArgsChars ?? 600;
+  const maxDataChars = params.maxDataChars ?? 1200;
+  const maxTextChars = params.maxTextChars ?? 1500;
+
+  const lines: string[] = [
+    "",
+    `--- TRACE ${params.code} ${params.title} [${params.status.toUpperCase()}] ---`,
+    `Usage: ${formatTokenUsageLine(params.usage, params.model)}`,
+  ];
+  if (params.detail) {
+    lines.push(`Detail: ${redactSecrets(params.detail, secrets)}`);
+  }
+  if (params.error) {
+    lines.push(`Error: ${redactSecrets(params.error, secrets)}`);
+  }
+  if (params.turns.length === 0) {
+    lines.push("  (no turns recorded)");
+    return lines.join("\n");
+  }
+
+  params.turns.forEach((rawTurn, idx) => {
+    const turn = redactTrace(rawTurn, secrets);
+    const threadNote = turn.newThread ? " (new thread)" : "";
+    lines.push(`  Turn ${idx + 1}${threadNote}:`);
+    lines.push(
+      `    user: ${truncateForTrace(turn.userMessage, maxTextChars)}`,
+    );
+    if (turn.toolCalls.length === 0) {
+      lines.push("    (no tool calls)");
+    } else {
+      for (const call of turn.toolCalls) {
+        const argsText = safeJsonForTrace(call.args, maxArgsChars);
+        const dataText = safeJsonForTrace(call.data, maxDataChars);
+        lines.push(
+          `    -> tool ${call.name}(${argsText}) => ${call.ok ? "ok" : "err"}: ${dataText}`,
+        );
+      }
+    }
+    const assistant = turn.assistantText
+      ? truncateForTrace(turn.assistantText, maxTextChars)
+      : "(empty)";
+    lines.push(`    assistant: ${assistant}`);
+  });
+
+  return lines.join("\n");
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -225,11 +700,12 @@ export async function runGeminiMultiTurn(opts: {
   readonly fetcher?: typeof fetch;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly nowIso?: () => string;
+  readonly onUsage?: (usage: GeminiTokenUsage) => void;
+  readonly onTurnTrace?: (trace: ScenarioTurnTrace) => void;
 }): Promise<ScenarioTurnTrace[]> {
   const apiKey = opts.apiKey.trim();
   if (!apiKey) throw new Error("GEMINI_API_KEY is empty");
-  const model = opts.model.trim();
-  if (!model) throw new Error("Gemini model is empty");
+  const model = validateGeminiModel(opts.model);
 
   const fetcher = opts.fetcher ?? fetch;
   const sleep = opts.sleep ?? defaultSleep;
@@ -302,46 +778,65 @@ export async function runGeminiMultiTurn(opts: {
 
     const toolCalls: ToolCallTrace[] = [];
     let assistantText = "";
+    let turnUsage = emptyGeminiTokenUsage();
+    let completed = false;
 
-    for (let round = 0; round < maxRounds; round++) {
-      const responseJson = await callModel();
-      const extracted = extractGeminiResponse(responseJson);
-      // Preserve candidates[0].content verbatim (including thoughtSignature).
-      contents.push(extracted.content);
-      if (extracted.text) {
-        assistantText = extracted.text;
-      }
-      if (extracted.functionCalls.length === 0) {
-        break;
-      }
+    try {
+      for (let round = 0; round < maxRounds; round++) {
+        const responseJson = await callModel();
+        const extracted = extractGeminiResponse(responseJson);
+        const callUsage = extracted.usage ?? {
+          ...emptyGeminiTokenUsage(),
+          apiCalls: 1,
+        };
+        turnUsage = addGeminiTokenUsage(turnUsage, callUsage);
+        opts.onUsage?.(callUsage);
 
-      const responseParts: Array<Record<string, unknown>> = [];
-      for (const call of extracted.functionCalls) {
-        const result = await opts.executeTool(call.name, call.args);
-        toolCalls.push({
-          name: call.name,
-          args: call.args,
-          ok: result.ok,
-          data: result.data,
-        });
-        responseParts.push({
-          functionResponse: {
+        // Preserve candidates[0].content verbatim (including thoughtSignature).
+        contents.push(extracted.content);
+        if (extracted.text) {
+          assistantText = extracted.text;
+        }
+        if (extracted.functionCalls.length === 0) {
+          break;
+        }
+
+        const responseParts: Array<Record<string, unknown>> = [];
+        for (const call of extracted.functionCalls) {
+          const result = await opts.executeTool(call.name, call.args);
+          toolCalls.push({
             name: call.name,
-            response: result.ok
-              ? { result: result.data }
-              : { error: result.data },
-          },
-        });
+            args: call.args,
+            ok: result.ok,
+            data: result.data,
+          });
+          responseParts.push({
+            functionResponse: {
+              name: call.name,
+              response: result.ok
+                ? { result: result.data }
+                : { error: result.data },
+            },
+          });
+        }
+        contents.push({ role: "user", parts: responseParts });
       }
-      contents.push({ role: "user", parts: responseParts });
+      completed = true;
+    } finally {
+      const trace: ScenarioTurnTrace = {
+        userMessage: turn.text,
+        assistantText,
+        toolCalls,
+        ...(turn.newThread ? { newThread: true } : {}),
+        usage: turnUsage,
+      };
+      traces.push(trace);
+      opts.onTurnTrace?.(trace);
     }
 
-    turn.onTurnComplete?.(nowIso());
-    traces.push({
-      userMessage: turn.text,
-      assistantText,
-      toolCalls,
-    });
+    if (completed) {
+      turn.onTurnComplete?.(nowIso());
+    }
   }
 
   return traces;
@@ -390,6 +885,7 @@ export function toAutoPackResult(
   report: EvalReport,
   opts: {
     readonly target?: string;
+    readonly summary?: string;
     readonly generatedAt?: string;
     readonly scenarioErrors?: ReadonlyMap<string, string>;
   } = {},
@@ -472,9 +968,66 @@ export function toAutoPackResult(
         ? `${EVAL_PACK_TITLE} (${report.client})`
         : EVAL_PACK_TITLE,
       ...(target ? { target } : {}),
+      ...(opts.summary ? { summary: opts.summary } : {}),
       generatedAt,
       items,
     },
     "toAutoPackResult",
   );
+}
+
+export function buildAutoEvalReport(params: {
+  readonly report: EvalReport;
+  readonly pack: ReleaseCheckPackResult;
+  readonly model: string;
+  readonly usageByScenario: ReadonlyMap<string, GeminiTokenUsage>;
+  readonly tracesByScenario: ReadonlyMap<string, readonly ScenarioTurnTrace[]>;
+  readonly scenarioErrors: ReadonlyMap<string, string>;
+  readonly includeAllTraces?: boolean;
+  readonly secrets?: readonly (string | undefined)[];
+}): AutoEvalReport {
+  const secrets = params.secrets ?? [];
+  const packItemById = new Map(params.pack.items.map((item) => [item.id, item]));
+  const totalUsage = sumGeminiTokenUsage([...params.usageByScenario.values()]);
+  const pricing = resolveGeminiPricing(params.model);
+  const estimatedCost = estimateGeminiCostUsd(totalUsage, params.model);
+
+  const scenarios: ScenarioAutoRunMetrics[] = params.report.scenarios.map((s) => {
+    const item = packItemById.get(s.id);
+    const status = item?.status ?? s.status;
+    const error = params.scenarioErrors.get(s.id);
+    const usage = params.usageByScenario.get(s.id) ?? emptyGeminiTokenUsage();
+    const scenarioCost = estimateGeminiCostUsd(usage, params.model);
+    const shouldIncludeTraces =
+      status === "fail" ||
+      status === "manual" ||
+      Boolean(error) ||
+      (Boolean(params.includeAllTraces) && status !== "skip");
+    const rawTraces = params.tracesByScenario.get(s.id);
+
+    return {
+      id: s.id,
+      code: s.code,
+      title: s.title,
+      status,
+      ...(item?.detail ? { detail: redactSecrets(item.detail, secrets) } : {}),
+      ...(error ? { error: redactSecrets(error, secrets) } : {}),
+      usage,
+      estimatedCostUsd: scenarioCost ? scenarioCost.totalCostUsd : null,
+      ...(shouldIncludeTraces && rawTraces
+        ? { traces: rawTraces.map((trace) => redactTrace(trace, secrets)) }
+        : {}),
+    };
+  });
+
+  return {
+    ...params.report,
+    autoRun: {
+      model: params.model,
+      pricing,
+      totalUsage,
+      estimatedCost,
+      scenarios,
+    },
+  };
 }

@@ -239,6 +239,19 @@ bun run eval:auto -- --smoke-only
 # 8 シナリオを自動実行し、Release Check 取り込み用 JSON を出力
 GEMINI_API_KEY=... bun run eval:auto -- --out /tmp/ai-workflow-eval.json
 bun run release:check -- --phase pre --pack /tmp/ai-workflow-eval.json
+
+# モデル切替・全シナリオの会話/ツールトレース出力・詳細レポート JSON 保存
+GEMINI_API_KEY=... bun run eval:auto -- \
+  --model gemini-2.5-flash \
+  --trace-all \
+  --out /tmp/ai-workflow-eval.json \
+  --report-out /tmp/ai-workflow-eval-report.json
 ```
 
-GitHub Actions の **Release Check** では、`run_ai_eval`（既定 `true`）かつ `GEMINI_API_KEY` が設定されているときに自動実行されます。
+標準エラー出力には次が出力されます（`--out` 省略時の標準出力はパック JSON のみ）。
+
+- シナリオ単位および全体の `usageMetadata` 集計（`promptTokenCount` / `cachedContentTokenCount`・キャッシュヒット率 / `candidatesTokenCount` / `thoughtsTokenCount` / `totalTokenCount`）と、モデル単価テーブル（Standard Paid Tier）から算出した概算コスト（USD）
+- `FAIL` または `MANUAL` となったシナリオの会話・ツール呼び出しトレース（シークレット・`Bearer` トークンはマスク済み。`--trace-all` 指定時は全実行シナリオを出力）
+- パック JSON の `summary` フィールドにも合計トークン数・概算コストの 1 行要約が入り、Release Check の「取り込んだ評価パック」欄に表示されます（毎回の実測スコアや金額はリポジトリへコミットしないでください）
+
+GitHub Actions の **Release Check** では、`run_ai_eval`（既定 `true`）かつ `GEMINI_API_KEY` が設定されているときに自動実行されます。`ai_eval_model` 入力で評価用 Gemini モデルを切り替えられます（空欄なら既定 `gemini-helium`）。

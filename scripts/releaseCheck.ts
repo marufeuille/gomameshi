@@ -47,6 +47,7 @@ export interface ReleaseCheckPackResult {
   readonly packId: string;
   readonly title: string;
   readonly target?: string;
+  readonly summary?: string;
   readonly generatedAt?: string;
   readonly items: readonly ReleaseCheckPackItem[];
 }
@@ -93,6 +94,7 @@ export interface LoadedPackMeta {
   readonly packId: string;
   readonly title: string;
   readonly target?: string;
+  readonly summary?: string;
   readonly itemCount: number;
 }
 
@@ -344,6 +346,9 @@ export function parsePackResult(raw: unknown, label: string): ReleaseCheckPackRe
   if (raw.target !== undefined && typeof raw.target !== "string") {
     throw new Error(`${label}: target must be a string if provided`);
   }
+  if (raw.summary !== undefined && typeof raw.summary !== "string") {
+    throw new Error(`${label}: summary must be a string if provided`);
+  }
   if (raw.generatedAt !== undefined && typeof raw.generatedAt !== "string") {
     throw new Error(`${label}: generatedAt must be a string if provided`);
   }
@@ -396,11 +401,17 @@ export function parsePackResult(raw: unknown, label: string): ReleaseCheckPackRe
     });
   }
 
+  const trimmedSummary =
+    typeof raw.summary === "string" && raw.summary.trim()
+      ? raw.summary.trim()
+      : undefined;
+
   return {
     schemaVersion: RELEASE_CHECK_PACK_SCHEMA_VERSION,
     packId: raw.packId,
     title: raw.title.trim(),
     ...(raw.target !== undefined ? { target: raw.target } : {}),
+    ...(trimmedSummary !== undefined ? { summary: trimmedSummary } : {}),
     ...(raw.generatedAt !== undefined ? { generatedAt: raw.generatedAt } : {}),
     items,
   };
@@ -1915,8 +1926,9 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
     lines.push("", "## 取り込んだ評価パック", "");
     for (const pack of report.loadedPacks) {
       const target = pack.target ? ` / target: \`${pack.target}\`` : "";
+      const summary = pack.summary ? ` / ${pack.summary}` : "";
       lines.push(
-        `- \`${pack.packId}\` (${pack.title}) — ${pack.itemCount} 項目${target}`,
+        `- \`${pack.packId}\` (${pack.title}) — ${pack.itemCount} 項目${target}${summary}`,
       );
     }
   }

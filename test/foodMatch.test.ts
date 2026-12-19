@@ -147,6 +147,9 @@ describe("the shared composition table", () => {
     expect(top("オリーブオイル")).toEqual({ name: "オリーブ油", strength: "exact" });
     expect(top("鶏胸肉")?.name).toBe("鶏むね肉（皮なし）");
     expect(top("サバ")).toEqual({ name: "さば（まさば・生）", strength: "exact" });
+    expect(top("オートミール")).toEqual({ name: "えんばく オートミール", strength: "exact" });
+    expect(top("おーとみーる")).toEqual({ name: "えんばく オートミール", strength: "exact" });
+    expect(top("えんばく オートミール")).toEqual({ name: "えんばく オートミール", strength: "exact" });
   });
 
   it("treats a staple's bracketed qualifier as the food itself", () => {
@@ -160,6 +163,7 @@ describe("the shared composition table", () => {
     expect(top("トマト")?.strength).toBe("weak");
     expect(top("豆腐")?.strength).toBe("weak");
     expect(top("そば")?.strength).toBe("weak");
+    expect(top("オートミールクッキー")?.strength).toBe("weak");
     expect(top("水")).toBe(null);
   });
 });
