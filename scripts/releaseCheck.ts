@@ -66,7 +66,7 @@ export const RELEASE_CHECK_PACKS: readonly ReleaseCheckPackDefinition[] = [
     id: "ai-workflow-eval",
     title: "実 AI クライアント記録ワークフロー評価パック（GOMA-270）",
     description:
-      "MCP instructions・ツール説明・記録／栄養計算ロジックの変更時に、dev 環境で実 AI クライアントの振る舞いを確認する評価パック（本体シナリオ・検証スクリプトは別タスクで追加予定）。",
+      "MCP instructions・ツール説明・記録／栄養計算ロジックの変更時に、dev 環境で実 AI クライアントの振る舞いを 9 シナリオで評価する。",
     triggers: [
       "server/src/instructions.ts",
       "server/src/mcp.ts",
@@ -76,9 +76,9 @@ export const RELEASE_CHECK_PACKS: readonly ReleaseCheckPackDefinition[] = [
       "skills/meal-logging/SKILL.md",
     ],
     required: true,
-    implemented: false,
-    doc: "docs/release-check.md#評価パックの追加取り込み",
-    defaultCommand: null,
+    implemented: true,
+    doc: "docs/ai-workflow-eval.md",
+    defaultCommand: "bun run eval:workflow -- verify",
   },
 ];
 

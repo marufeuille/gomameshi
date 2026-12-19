@@ -1,0 +1,47 @@
+{
+  "format": "gomameshi-user-data",
+  "version": 1,
+  "createdAt": "2026-12-19T00:00:00.000Z",
+  "tables": {
+    "foods": [],
+    "meal_logs": [],
+    "settings": [
+      { "key": "target_kcal", "value": "2000" },
+      { "key": "target_protein_g", "value": "120" },
+      { "key": "target_fat_g", "value": "60" },
+      { "key": "target_carbs_g", "value": "245" }
+    ],
+    "target_history": [
+      {
+        "id": 1,
+        "effective_date": "2026-01-01",
+        "kcal": 2000,
+        "protein_g": 120,
+        "fat_g": 60,
+        "carbs_g": 245,
+        "created_at": 1767225600000,
+        "updated_at": 1767225600000
+      }
+    ],
+    "nutrient_targets": [],
+    "recipes": [],
+    "consumption_groups": [],
+    "audit_logs": [],
+    "catalog_food_usage": [],
+    "user_notes": [
+      {
+        "id": 1,
+        "key": "portion.rice",
+        "category": "portion",
+        "content": "ご飯はいつも茶碗1杯 150g",
+        "created_at": 1767225600000,
+        "updated_at": 1767225600000,
+        "deleted_at": null
+      }
+    ]
+  },
+  "sequences": {
+    "target_history": 1,
+    "user_notes": 1
+  }
+}

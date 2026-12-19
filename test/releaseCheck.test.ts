@@ -276,7 +276,7 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     expect(included.map((i) => i.id)).toEqual(["pack.ai-workflow-eval"]);
   });
 
-  it("triggers diff rules, skips package.json-only dependencies, and folds unimplemented ai-workflow-eval into dev-mcp-smoke", () => {
+  it("triggers diff rules, skips package.json-only dependencies, and emits implemented ai-workflow-eval pack", () => {
     const items = buildPreDiffAndPackChecks({
       changedFiles: [
         "drizzle-control/0005_new.sql",
@@ -304,13 +304,14 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     expect(ids).toContain("config.auth");
     expect(ids).toContain("config.wrangler-secrets");
     expect(ids).not.toContain("config.dependencies");
-    expect(ids).not.toContain("pack.ai-workflow-eval");
+    expect(ids).toContain("pack.ai-workflow-eval");
+    expect(items.find((i) => i.id === "pack.ai-workflow-eval")).toMatchObject({
+      required: true,
+      doc: "docs/ai-workflow-eval.md",
+    });
     expect(ids).toContain("pack.dev-mcp-smoke");
     expect(items.find((i) => i.id === "config.public-pages")?.detail).toContain(
       "https://dev.example.app/updates",
-    );
-    expect(items.find((i) => i.id === "pack.dev-mcp-smoke")?.detail).toContain(
-      "server/src/instructions.ts",
     );
   });
 
