@@ -1,0 +1,805 @@
+// Daily Dependabot triage and auto-merge runner for GitHub Actions.
+//
+// Usage:
+//   bun scripts/dependabot-automerge.ts [--dry-run] [--notify-empty] [--repo owner/repo]
+//
+// Env:
+//   GH_TOKEN              GitHub token (Fine-grained PAT with Contents/PR/Workflows write for merge)
+//   GEMINI_API_KEY        Optional (required for major-update review & CI-failure summaries; fail-closed if unset on major PRs)
+//   GEMINI_MODEL          Optional override (default: gemini-helium)
+//   SLACK_WEBHOOK_URL     Optional Slack Incoming Webhook URL
+//   GITHUB_REPOSITORY     Fallback repository name (owner/repo)
+//   GITHUB_STEP_SUMMARY   Optional path to write GitHub Actions job summary Markdown
+
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import {
+  DEFAULT_GEMINI_MODEL,
+  buildHeliumFailureSummaryPayload,
+  buildHeliumMajorReviewPayload,
+  callGeminiHelium,
+  classifyDependabotPr,
+  extractPackageJsonDiff,
+  formatJobSummaryMarkdown,
+  formatPrHoldComment,
+  formatPrReviewComment,
+  formatSlackMessage,
+  hasProcessedMarker,
+  parseGeminiFailureSummary,
+  parseGeminiReviewResult,
+  postSlackWebhook,
+  shouldSendSlackNotification,
+  sortDependabotPrs,
+  type BatchReport,
+  type DependabotPr,
+  type GeminiFailureSummary,
+  type MainVerificationResult,
+  type PrClassification,
+  type PrOutcome,
+} from "./dependabotTriage";
+
+const POLL_INTERVAL_MS = 15_000;
+const MERGEABLE_POLL_ATTEMPTS = 16; // ~4 minutes waiting for Dependabot auto-rebase
+const UPDATE_BRANCH_WAIT_MS = 60_000;
+const RUN_APPEAR_GRACE_MS = 90_000;
+const PR_CI_TIMEOUT_MS = 10 * 60_000;
+const MAIN_CI_TIMEOUT_MS = 12 * 60_000;
+const MAX_USAGE_SNIPPETS_CHARS = 20_000;
+const MAX_FAILED_LOG_LINES = 100;
+const MAX_FAILED_LOG_CHARS = 12_000;
+
+const USAGE_SCAN_ROOTS = [
+  "server",
+  "test",
+  "scripts",
+  "wrangler.jsonc",
+  "vitest.config.ts",
+  "tsconfig.base.json",
+];
+
+interface GhResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+function runGh(args: string[]): GhResult {
+  const proc = Bun.spawnSync(["gh", ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: process.env,
+  });
+  return {
+    ok: proc.exitCode === 0,
+    stdout: proc.stdout.toString("utf8"),
+    stderr: proc.stderr.toString("utf8"),
+    exitCode: proc.exitCode,
+  };
+}
+
+function runGhOrThrow(args: string[], context: string): string {
+  const res = runGh(args);
+  if (!res.ok) {
+    throw new Error(`${context} failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
+  }
+  return res.stdout;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseArgs(argv: string[]): { dryRun: boolean; notifyEmpty: boolean; repo: string | null } {
+  let dryRun = false;
+  let notifyEmpty = false;
+  let repo: string | null = null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--notify-empty") {
+      notifyEmpty = true;
+    } else if (arg === "--repo") {
+      const next = argv[++i];
+      if (!next) throw new Error("--repo requires an owner/repo value");
+      repo = next.trim();
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return { dryRun, notifyEmpty, repo };
+}
+
+function resolveRepo(flagRepo: string | null): string {
+  if (flagRepo) return flagRepo;
+  const envRepo = process.env.GITHUB_REPOSITORY?.trim();
+  if (envRepo) return envRepo;
+  const raw = runGhOrThrow(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], "resolve repo");
+  const resolved = raw.trim();
+  if (!resolved) throw new Error("Could not resolve GitHub repository");
+  return resolved;
+}
+
+interface RawPrItem {
+  number: number;
+  title: string;
+  body: string | null;
+  url: string;
+  headRefName: string;
+  headRefOid: string;
+  baseRefName: string;
+  isDraft: boolean;
+  mergeable: string;
+  mergeStateStatus: string;
+  labels?: Array<{ name: string }>;
+  author?: { login?: string };
+}
+
+function listOpenDependabotPrs(repo: string): DependabotPr[] {
+  const stdout = runGhOrThrow(
+    [
+      "pr",
+      "list",
+      "-R",
+      repo,
+      "--state",
+      "open",
+      "--author",
+      "app/dependabot",
+      "--limit",
+      "30",
+      "--json",
+      "number,title,body,url,headRefName,headRefOid,baseRefName,isDraft,mergeable,mergeStateStatus,labels,author",
+    ],
+    "list open Dependabot PRs",
+  );
+  const parsed = JSON.parse(stdout) as RawPrItem[];
+  return parsed.map((item) => ({
+    number: item.number,
+    title: item.title,
+    body: item.body ?? "",
+    url: item.url,
+    headRefName: item.headRefName,
+    headRefOid: item.headRefOid,
+    baseRefName: item.baseRefName,
+    isDraft: item.isDraft,
+    mergeable: item.mergeable,
+    mergeStateStatus: item.mergeStateStatus,
+    labels: (item.labels ?? []).map((label) => label.name),
+    authorLogin: item.author?.login ?? "",
+  }));
+}
+
+function fetchPrStatus(
+  repo: string,
+  prNumber: number,
+): { headRefOid: string; mergeable: string; mergeStateStatus: string } {
+  const stdout = runGhOrThrow(
+    ["pr", "view", String(prNumber), "-R", repo, "--json", "headRefOid,mergeable,mergeStateStatus"],
+    `view PR #${prNumber}`,
+  );
+  return JSON.parse(stdout) as { headRefOid: string; mergeable: string; mergeStateStatus: string };
+}
+
+function fetchPrChangedFiles(repo: string, prNumber: number): string[] {
+  const stdout = runGhOrThrow(
+    ["pr", "view", String(prNumber), "-R", repo, "--json", "files"],
+    `list files for PR #${prNumber}`,
+  );
+  const parsed = JSON.parse(stdout) as { files?: Array<{ path: string }> };
+  return (parsed.files ?? []).map((file) => file.path);
+}
+
+function fetchPrDiff(repo: string, prNumber: number): string {
+  return runGhOrThrow(["pr", "diff", String(prNumber), "-R", repo], `diff PR #${prNumber}`);
+}
+
+function fetchPrCommentBodies(repo: string, prNumber: number): string[] {
+  const res = runGh([
+    "api",
+    `repos/${repo}/issues/${prNumber}/comments?per_page=100`,
+    "--paginate",
+    "--slurp",
+  ]);
+  if (!res.ok) {
+    console.error(`Warning: failed to read comments for PR #${prNumber}: ${res.stderr.trim()}`);
+    return [];
+  }
+  const pages = JSON.parse(res.stdout) as Array<Array<{ body?: string }>>;
+  const bodies: string[] = [];
+  for (const page of pages) {
+    if (!Array.isArray(page)) continue;
+    for (const comment of page) {
+      if (typeof comment.body === "string") bodies.push(comment.body);
+    }
+  }
+  return bodies;
+}
+
+function postPrComment(repo: string, prNumber: number, body: string): void {
+  const res = runGh(["pr", "comment", String(prNumber), "-R", repo, "--body", body]);
+  if (!res.ok) {
+    console.error(`Warning: failed to comment on PR #${prNumber}: ${res.stderr.trim()}`);
+  }
+}
+
+function getMainSha(repo: string): string {
+  return runGhOrThrow(
+    ["api", `repos/${repo}/git/ref/heads/main`, "--jq", ".object.sha"],
+    "get main SHA",
+  ).trim();
+}
+
+function getAheadByMain(repo: string, headSha: string, mainSha: string): number {
+  const stdout = runGhOrThrow(
+    ["api", `repos/${repo}/compare/${headSha}...${mainSha}`, "--jq", ".ahead_by"],
+    `compare ${headSha.slice(0, 7)}...${mainSha.slice(0, 7)}`,
+  );
+  const value = Number(stdout.trim());
+  return Number.isFinite(value) ? value : 0;
+}
+
+interface WorkflowRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  event: string;
+  html_url: string;
+  created_at: string;
+}
+
+function listRunsForCommit(repo: string, sha: string): WorkflowRun[] {
+  const stdout = runGhOrThrow(
+    ["api", `repos/${repo}/actions/runs?head_sha=${sha}&per_page=30`],
+    `list workflow runs for ${sha.slice(0, 7)}`,
+  );
+  const parsed = JSON.parse(stdout) as { workflow_runs?: WorkflowRun[] };
+  return parsed.workflow_runs ?? [];
+}
+
+function pickLatestRun(
+  runs: WorkflowRun[],
+  workflowName: string,
+  eventFilter?: string,
+): WorkflowRun | null {
+  const matches = runs.filter(
+    (run) => run.name === workflowName && (!eventFilter || run.event === eventFilter),
+  );
+  if (matches.length === 0) return null;
+  matches.sort((a, b) => b.id - a.id);
+  return matches[0] ?? null;
+}
+
+async function waitForWorkflowRuns(
+  repo: string,
+  sha: string,
+  timeoutMs: number,
+  eventFilter?: string,
+): Promise<{ ci: WorkflowRun | null; audit: WorkflowRun | null; timedOut: boolean }> {
+  const startedAt = Date.now();
+  while (true) {
+    const runs = listRunsForCommit(repo, sha);
+    const ci = pickLatestRun(runs, "CI", eventFilter);
+    const audit = pickLatestRun(runs, "Security audit", eventFilter);
+    const elapsed = Date.now() - startedAt;
+
+    if (ci && audit && ci.status === "completed" && audit.status === "completed") {
+      return { ci, audit, timedOut: false };
+    }
+    if ((!ci || !audit) && elapsed >= RUN_APPEAR_GRACE_MS && elapsed >= timeoutMs) {
+      return { ci, audit, timedOut: true };
+    }
+    if (elapsed >= timeoutMs) {
+      return { ci, audit, timedOut: true };
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+}
+
+function fetchFailedLogTail(repo: string, runId: number): string {
+  const res = runGh(["run", "view", String(runId), "-R", repo, "--log-failed"]);
+  const text = res.ok ? res.stdout : res.stderr;
+  const lines = text.trimEnd().split("\n");
+  const tail = lines.slice(-MAX_FAILED_LOG_LINES).join("\n");
+  if (tail.length <= MAX_FAILED_LOG_CHARS) return tail;
+  return tail.slice(-MAX_FAILED_LOG_CHARS);
+}
+
+function collectFiles(targetPath: string, acc: string[]): void {
+  if (!existsSync(targetPath)) return;
+  const stat = statSync(targetPath);
+  if (stat.isFile()) {
+    acc.push(targetPath);
+    return;
+  }
+  if (!stat.isDirectory()) return;
+  for (const entry of readdirSync(targetPath)) {
+    if (entry === "node_modules" || entry === ".git" || entry === "dist") continue;
+    collectFiles(path.join(targetPath, entry), acc);
+  }
+}
+
+function collectUsageSnippets(packageNames: string[]): string {
+  if (packageNames.length === 0) return "";
+  const repoRoot = process.cwd();
+  const files: string[] = [];
+  for (const entry of USAGE_SCAN_ROOTS) {
+    collectFiles(path.join(repoRoot, entry), files);
+  }
+
+  const snippets: string[] = [];
+  let totalChars = 0;
+
+  for (const filePath of files) {
+    if (totalChars >= MAX_USAGE_SNIPPETS_CHARS) break;
+    if (!/\.(?:ts|mts|js|mjs|jsonc?|yml|yaml)$/.test(filePath)) continue;
+    // Skip very large generated type files.
+    if (filePath.endsWith("worker-configuration.d.ts")) continue;
+    const relPath = path.relative(repoRoot, filePath);
+    const content = readFileSync(filePath, "utf8");
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i] ?? "";
+      if (packageNames.some((pkg) => line.includes(pkg))) {
+        const entry = `${relPath}:${i + 1}: ${line.trim().slice(0, 240)}`;
+        snippets.push(entry);
+        totalChars += entry.length + 1;
+        if (totalChars >= MAX_USAGE_SNIPPETS_CHARS) {
+          snippets.push("... (truncated)");
+          break;
+        }
+      }
+    }
+  }
+
+  return snippets.join("\n");
+}
+
+function readPackageJsonDeps(): {
+  dependencies: Record<string, string>;
+  devDependencies: Record<string, string>;
+} {
+  const raw = readFileSync(path.join(process.cwd(), "package.json"), "utf8");
+  const parsed = JSON.parse(raw) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  return {
+    dependencies: parsed.dependencies ?? {},
+    devDependencies: parsed.devDependencies ?? {},
+  };
+}
+
+function writeJobSummary(report: BatchReport): void {
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY?.trim();
+  if (!summaryPath) return;
+  try {
+    appendFileSync(summaryPath, formatJobSummaryMarkdown(report), "utf8");
+  } catch (e) {
+    console.error(`Warning: failed to write GITHUB_STEP_SUMMARY: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+async function waitForMergeable(
+  repo: string,
+  pr: DependabotPr,
+): Promise<{ ok: true; headRefOid: string } | { ok: false; reason: string }> {
+  let current = {
+    headRefOid: pr.headRefOid,
+    mergeable: pr.mergeable,
+    mergeStateStatus: pr.mergeStateStatus,
+  };
+  for (let attempt = 0; attempt < MERGEABLE_POLL_ATTEMPTS; attempt++) {
+    if (current.mergeable === "MERGEABLE") {
+      return { ok: true, headRefOid: current.headRefOid };
+    }
+    if (attempt === MERGEABLE_POLL_ATTEMPTS - 1) break;
+    console.log(
+      `PR #${pr.number} mergeable=${current.mergeable} (attempt ${attempt + 1}/${MERGEABLE_POLL_ATTEMPTS}); waiting 15s...`,
+    );
+    await sleep(POLL_INTERVAL_MS);
+    current = fetchPrStatus(repo, pr.number);
+  }
+  return {
+    ok: false,
+    reason: `コンフリクト解消または mergeable 判定がタイムアウトしました（最終状態: ${current.mergeable}）。`,
+  };
+}
+
+async function updateBranchIfBehindMain(
+  repo: string,
+  prNumber: number,
+  currentHeadSha: string,
+): Promise<string> {
+  const mainSha = getMainSha(repo);
+  const aheadBy = getAheadByMain(repo, currentHeadSha, mainSha);
+  if (aheadBy <= 0) return currentHeadSha;
+
+  console.log(`PR #${prNumber} is ${aheadBy} commit(s) behind main; running update-branch...`);
+  const updateRes = runGh(["pr", "update-branch", String(prNumber), "-R", repo]);
+  if (!updateRes.ok) {
+    console.error(`Warning: update-branch failed for PR #${prNumber}: ${updateRes.stderr.trim()}`);
+    return currentHeadSha;
+  }
+
+  const deadline = Date.now() + UPDATE_BRANCH_WAIT_MS;
+  while (Date.now() < deadline) {
+    await sleep(5_000);
+    const status = fetchPrStatus(repo, prNumber);
+    if (status.headRefOid !== currentHeadSha) {
+      console.log(`PR #${prNumber} updated to ${status.headRefOid.slice(0, 7)}`);
+      return status.headRefOid;
+    }
+  }
+  return fetchPrStatus(repo, prNumber).headRefOid;
+}
+
+async function summarizeFailureIfPossible(
+  pr: DependabotPr,
+  failedRun: WorkflowRun,
+  repo: string,
+  apiKey: string | undefined,
+  model: string,
+): Promise<GeminiFailureSummary | undefined> {
+  if (!apiKey) return undefined;
+  try {
+    const failedLogTail = fetchFailedLogTail(repo, failedRun.id);
+    const payload = buildHeliumFailureSummaryPayload({
+      pr,
+      workflowName: failedRun.name,
+      conclusion: failedRun.conclusion ?? "failure",
+      failedLogTail,
+    });
+    const res = await callGeminiHelium({ apiKey, model, payload });
+    if (res.usage) {
+      console.log(
+        `Gemini failure summary usage for PR #${pr.number}: ${JSON.stringify(res.usage)}`,
+      );
+    }
+    return parseGeminiFailureSummary(res.text);
+  } catch (e) {
+    console.error(
+      `Warning: Gemini failure summary failed for PR #${pr.number}: ${e instanceof Error ? e.message : String(e)}`,
+    );
+    return undefined;
+  }
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs(process.argv.slice(2));
+  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || undefined;
+  const slackWebhookUrl = process.env.SLACK_WEBHOOK_URL?.trim() || undefined;
+
+  const report: BatchReport = {
+    repo: args.repo ?? (process.env.GITHUB_REPOSITORY?.trim() || "unknown"),
+    model,
+    dryRun: args.dryRun,
+    outcomes: [],
+    mainVerification: null,
+    fatalError: null,
+  };
+
+  try {
+    report.repo = resolveRepo(args.repo);
+    console.log(`Checking open Dependabot PRs in ${report.repo} (dryRun=${args.dryRun}, model=${model})`);
+
+    const openPrs = listOpenDependabotPrs(report.repo);
+    if (openPrs.length === 0) {
+      console.log("No open Dependabot PRs found.");
+      writeJobSummary(report);
+      if (shouldSendSlackNotification(report, args.notifyEmpty)) {
+        await postSlackWebhook(slackWebhookUrl, formatSlackMessage(report));
+      }
+      return;
+    }
+
+    const { dependencies, devDependencies } = readPackageJsonDeps();
+    const candidates: Array<{
+      pr: DependabotPr;
+      classification: PrClassification;
+      fullDiff: string;
+      commentBodies: string[];
+    }> = [];
+
+    for (const pr of openPrs) {
+      const changedFiles = fetchPrChangedFiles(report.repo, pr.number);
+      const fullDiff = fetchPrDiff(report.repo, pr.number);
+      const commentBodies = fetchPrCommentBodies(report.repo, pr.number);
+      const classification = classifyDependabotPr(
+        pr,
+        changedFiles,
+        fullDiff,
+        dependencies,
+        devDependencies,
+      );
+      candidates.push({ pr, classification, fullDiff, commentBodies });
+    }
+
+    const sorted = sortDependabotPrs(candidates);
+    let mergedCount = 0;
+
+    for (const item of sorted) {
+      const { pr, classification, fullDiff, commentBodies } = item;
+      console.log(`\nProcessing PR #${pr.number} (${classification.category}): ${pr.title}`);
+
+      if (hasProcessedMarker(commentBodies, pr.headRefOid)) {
+        console.log(`PR #${pr.number} already reviewed at ${pr.headRefOid.slice(0, 7)}; skipping.`);
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: pr.headRefOid,
+          category: classification.category,
+          status: "skipped-already-reviewed",
+          reason: `commit ${pr.headRefOid.slice(0, 7)} は確認済みのためスキップしました。`,
+        });
+        continue;
+      }
+
+      if (classification.rejectReason) {
+        if (!args.dryRun) {
+          postPrComment(report.repo, pr.number, formatPrHoldComment(pr.headRefOid, classification.rejectReason));
+        }
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: pr.headRefOid,
+          category: classification.category,
+          status: args.dryRun ? "dry-run" : "held",
+          reason: classification.rejectReason,
+        });
+        continue;
+      }
+
+      if (args.dryRun) {
+        const runs = listRunsForCommit(report.repo, pr.headRefOid);
+        const ci = pickLatestRun(runs, "CI");
+        const audit = pickLatestRun(runs, "Security audit");
+        let reason = `dry-run: CI=${ci?.conclusion ?? ci?.status ?? "missing"}, audit=${audit?.conclusion ?? audit?.status ?? "missing"}`;
+        if (classification.needsAiReview) {
+          if (!geminiApiKey) {
+            reason += " / major 更新だが GEMINI_API_KEY 未設定のため本番実行では保留になります。";
+          } else {
+            reason += ` / major 更新のため ${model} でレビュー予定です。`;
+          }
+        } else {
+          reason += " / CI・audit 成功なら自動マージ予定です。";
+        }
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: pr.headRefOid,
+          category: classification.category,
+          status: "dry-run",
+          reason,
+        });
+        continue;
+      }
+
+      const mergeableCheck = await waitForMergeable(report.repo, pr);
+      if (!mergeableCheck.ok) {
+        postPrComment(report.repo, pr.number, formatPrHoldComment(pr.headRefOid, mergeableCheck.reason));
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: pr.headRefOid,
+          category: classification.category,
+          status: "held",
+          reason: mergeableCheck.reason,
+        });
+        continue;
+      }
+
+      const headSha = await updateBranchIfBehindMain(report.repo, pr.number, mergeableCheck.headRefOid);
+      const waitRes = await waitForWorkflowRuns(report.repo, headSha, PR_CI_TIMEOUT_MS);
+
+      if (waitRes.timedOut || !waitRes.ci || !waitRes.audit) {
+        const reason = `CI または Security audit の完了待ちがタイムアウトしました（CI=${waitRes.ci?.status ?? "missing"}, audit=${waitRes.audit?.status ?? "missing"}）。`;
+        postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha,
+          category: classification.category,
+          status: "held",
+          reason,
+        });
+        continue;
+      }
+
+      const failedRun =
+        waitRes.ci.conclusion !== "success"
+          ? waitRes.ci
+          : waitRes.audit.conclusion !== "success"
+            ? waitRes.audit
+            : null;
+      if (failedRun) {
+        const reason = `${failedRun.name} が失敗しました（conclusion: ${failedRun.conclusion ?? "unknown"}）。`;
+        const failureSummary = await summarizeFailureIfPossible(
+          pr,
+          failedRun,
+          report.repo,
+          geminiApiKey,
+          model,
+        );
+        postPrComment(
+          report.repo,
+          pr.number,
+          formatPrHoldComment(headSha, reason, failureSummary, model),
+        );
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha,
+          category: classification.category,
+          status: "held",
+          reason,
+          failureSummary,
+        });
+        continue;
+      }
+
+      if (classification.needsAiReview) {
+        if (!geminiApiKey) {
+          const reason = "major 更新のレビューに必要な GEMINI_API_KEY が未設定のため保留しました。";
+          postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+          report.outcomes.push({
+            prNumber: pr.number,
+            title: pr.title,
+            url: pr.url,
+            headSha,
+            category: classification.category,
+            status: "held",
+            reason,
+          });
+          continue;
+        }
+
+        let review;
+        try {
+          const usageSnippets = collectUsageSnippets(
+            classification.packageBumps.map((bump) => bump.name),
+          );
+          const payload = buildHeliumMajorReviewPayload({
+            pr,
+            classification,
+            packageJsonDiff: extractPackageJsonDiff(fullDiff),
+            usageSnippets,
+          });
+          const aiRes = await callGeminiHelium({ apiKey: geminiApiKey, model, payload });
+          if (aiRes.usage) {
+            console.log(`Gemini review usage for PR #${pr.number}: ${JSON.stringify(aiRes.usage)}`);
+          }
+          review = parseGeminiReviewResult(aiRes.text);
+        } catch (e) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          const reason = `${model} による影響分析に失敗したため安全側で保留しました: ${errMsg.slice(0, 240)}`;
+          postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+          report.outcomes.push({
+            prNumber: pr.number,
+            title: pr.title,
+            url: pr.url,
+            headSha,
+            category: classification.category,
+            status: "held",
+            reason,
+          });
+          continue;
+        }
+
+        if (!review.safe_to_merge || review.risk_level === "high") {
+          postPrComment(report.repo, pr.number, formatPrReviewComment(headSha, model, "held", review));
+          report.outcomes.push({
+            prNumber: pr.number,
+            title: pr.title,
+            url: pr.url,
+            headSha,
+            category: classification.category,
+            status: "held",
+            reason: `${model} 判定により保留（risk=${review.risk_level}, safe_to_merge=${review.safe_to_merge}）。`,
+            aiReview: review,
+          });
+          continue;
+        }
+
+        postPrComment(report.repo, pr.number, formatPrReviewComment(headSha, model, "merged", review));
+        const mergeRes = runGh(["pr", "merge", String(pr.number), "-R", report.repo, "--squash"]);
+        if (!mergeRes.ok) {
+          const reason = `自動マージに失敗しました: ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`;
+          postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+          report.outcomes.push({
+            prNumber: pr.number,
+            title: pr.title,
+            url: pr.url,
+            headSha,
+            category: classification.category,
+            status: "held",
+            reason,
+            aiReview: review,
+          });
+          continue;
+        }
+
+        mergedCount++;
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha,
+          category: classification.category,
+          status: "merged",
+          reason: `CI・audit 成功および ${model} 安全判定（${review.risk_level}）のため squash merge しました。`,
+          aiReview: review,
+        });
+        continue;
+      }
+
+      const mergeRes = runGh(["pr", "merge", String(pr.number), "-R", report.repo, "--squash"]);
+      if (!mergeRes.ok) {
+        const reason = `自動マージに失敗しました: ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`;
+        postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha,
+          category: classification.category,
+          status: "held",
+          reason,
+        });
+        continue;
+      }
+
+      mergedCount++;
+      report.outcomes.push({
+        prNumber: pr.number,
+        title: pr.title,
+        url: pr.url,
+        headSha,
+        category: classification.category,
+        status: "merged",
+        reason: "CI・audit 成功のため squash merge しました。",
+      });
+    }
+
+    if (mergedCount > 0 && !args.dryRun) {
+      const mainSha = getMainSha(report.repo);
+      console.log(`\nWaiting for push CI + deploy-dev and Security audit on main (${mainSha.slice(0, 7)})...`);
+      const mainRuns = await waitForWorkflowRuns(report.repo, mainSha, MAIN_CI_TIMEOUT_MS, "push");
+      const mv: MainVerificationResult = {
+        sha: mainSha,
+        ciConclusion: mainRuns.ci?.conclusion ?? mainRuns.ci?.status ?? "missing",
+        ciUrl: mainRuns.ci?.html_url ?? null,
+        auditConclusion: mainRuns.audit?.conclusion ?? mainRuns.audit?.status ?? "missing",
+        auditUrl: mainRuns.audit?.html_url ?? null,
+        ok:
+          !mainRuns.timedOut &&
+          mainRuns.ci?.conclusion === "success" &&
+          mainRuns.audit?.conclusion === "success",
+      };
+      report.mainVerification = mv;
+    }
+  } catch (e) {
+    report.fatalError = e instanceof Error ? e.message : String(e);
+    console.error(`Fatal error: ${report.fatalError}`);
+  }
+
+  writeJobSummary(report);
+  if (shouldSendSlackNotification(report, args.notifyEmpty)) {
+    await postSlackWebhook(slackWebhookUrl, formatSlackMessage(report));
+  }
+
+  if (report.fatalError !== null || (report.mainVerification !== null && !report.mainVerification.ok)) {
+    process.exit(1);
+  }
+}
+
+await main();
