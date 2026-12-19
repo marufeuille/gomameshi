@@ -73,6 +73,16 @@ API トークンの権限:
 - アカウント: Workers Scripts・Workers KV Storage・Workers R2 Storage・Access: Apps and Policies（Edit）、Account Settings（Read）、および saas モードの管理用 D1 マイグレーションを使う場合は D1（Edit）
 - ゾーン（独自ドメインを使う場合）: Workers Routes・DNS（Edit）
 
+#### Dependabot 自動対応ワークフロー（任意）
+
+`.github/workflows/dependabot-automerge.yml` を使う場合のみ設定します（未設定ならワークフローはスキップされます）。本番デプロイ（`target=production`）はこのワークフローから実行しません。
+
+| 名前 | 中身 |
+|---|---|
+| `DEPENDABOT_AUTOMERGE_TOKEN` | 対象リポジトリ限定の Fine-grained PAT（権限: `Contents: Read and write` / `Pull requests: Read and write` / `Workflows: Read and write`）。デフォルトの `GITHUB_TOKEN` ではマージ後の `push` CI（`deploy-dev`）が連鎖発火せず、`.github/workflows/*` の更新 PR もマージできないため別トークンを使います |
+| `GEMINI_API_KEY` | Google AI Studio の API キー（major 更新の破壊的変更レビューおよび CI / audit 失敗ログ要約に使用。未設定の場合、major 更新 PR は安全側で保留になります） |
+| `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL（マージ・保留・エラー時のみ通知。未設定なら通知しません） |
+
 ### Cloudflare のリソース（作成済み、ID は `wrangler.jsonc`）
 
 - KV `gomameshi-saas-oauth`（OAuth のクライアント・トークン。selfhost 時代の `gomameshi-oauth` とは別にしてある）

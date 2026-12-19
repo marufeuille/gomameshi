@@ -1,0 +1,64 @@
+name: Dependabot Automerge
+
+on:
+  schedule:
+    # 毎日 00:23 UTC（09:23 JST）。Security audit（09:17 JST）の直後に回す。
+    - cron: "23 0 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "マージ・コメント・ブランチ更新を行わず判定結果だけ出す"
+        type: boolean
+        default: false
+      notify_empty:
+        description: "対象 PR が 0 件でも Slack に通知する（疎通確認用）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# third-party action は ci.yml と同じく full commit SHA で固定する。
+# シークレットはジョブレベル env: に置かず、必要なステップにだけ付ける。
+# 本番デプロイ（target=production）はこのワークフローから実行しない。
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: dependabot-automerge
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Skip until Dependabot automerge token is set up
+        id: ready
+        env:
+          DEPENDABOT_AUTOMERGE_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN }}
+        run: |
+          if [ -z "$DEPENDABOT_AUTOMERGE_TOKEN" ]; then
+            echo "::notice::DEPENDABOT_AUTOMERGE_TOKEN secret is not set; skipping Dependabot automerge."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          bun-version-file: package.json
+      - name: Triage and automerge Dependabot PRs
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          NOTIFY_EMPTY: ${{ inputs.notify_empty == true }}
+        run: |
+          set --
+          if [ "$DRY_RUN" = "true" ]; then
+            set -- "$@" --dry-run
+          fi
+          if [ "$NOTIFY_EMPTY" = "true" ]; then
+            set -- "$@" --notify-empty
+          fi
+          bun scripts/dependabot-automerge.ts "$@"
