@@ -308,6 +308,7 @@ describe("OAuth + MCP", () => {
       carbsG: 18,
       saltG: 0.3,
       source: "ai",
+      sourceKind: "official",
       sourceName: "メーカー公式",
       sourceUrl: "https://example.com/bar",
       defaultAmount: 1,

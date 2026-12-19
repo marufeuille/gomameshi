@@ -51,6 +51,22 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-19",
+    title: "成分表から導けない市販品をウェブで調べるとき、メーカー公式と類似品を区別できるようにしました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "added",
+        text: "成分表や分解を優先しつつ、ラベルが手に入らない市販品をウェブで調べて登録するときに、メーカー公式ページの公表値か、類似品の公表値かを URL と合わせて残せるようにしました。",
+      },
+      {
+        kind: "improved",
+        text: "類似品から取った値は確信度が低い推定値として記録し、日ごとの合計でも件数と栄養素ごとの内訳が分かるようにしました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-18",
     title: "扱える栄養素を増やし、ラベルに無い値を成分表から推定して埋められるようにしました",
     scope: "all",

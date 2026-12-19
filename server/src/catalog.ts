@@ -140,6 +140,7 @@ function fromMext2023(row: FoodTableRow): CatalogFood {
     blendJson: null,
     sourceName: FOOD_TABLE_SOURCE_NAME,
     sourceUrl: FOOD_TABLE_SOURCE_URL,
+    sourceKind: null,
     tableNo: no,
     defaultAmount: staple?.defaultAmount ?? 100,
     defaultUnit: staple?.defaultUnit ?? "g",

@@ -19,6 +19,7 @@ import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { Actions, httpUrl } from "./actions";
+import { isCatalogFoodId } from "./catalog";
 import { INSTRUCTIONS } from "./instructions";
 import { emptyMicroValues, nutrientDefinitions } from "./nutrients";
 import {
@@ -110,6 +111,22 @@ function failure(message: string) {
 
 function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function assertWritableFoodSource(args: {
+  source: string;
+  sourceName?: string | null;
+  sourceUrl?: string | null;
+  sourceKind?: string | null;
+}): void {
+  if (args.source === "table" || args.source === "blend") {
+    throw new Error("source に table・blend は使えません（配合食品は create_blend_food）");
+  }
+  if (args.source === "ai" && (!args.sourceName?.trim() || !args.sourceUrl || !args.sourceKind)) {
+    throw new Error(
+      "source が ai のときは sourceName・sourceUrl・sourceKind（official または similar）が必要です",
+    );
+  }
 }
 
 function sanitize(value: unknown): unknown {
@@ -347,7 +364,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "期間内の各日の摂取エネルギー・PFC・食塩・微量栄養素・糖質の合計と、その日の目標値を返す。記録のない日は logged=false。期間は最大93日。",
-          "食塩と微量栄養素の合計は、値が分かる品目だけの合計。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値や、分解で埋めた値）を含む品目の数で、どちらも載っていない栄養素は 0 件。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値を含むことを添える。",
+          "食塩と微量栄養素の合計は、値が分かる品目だけの合計。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値や類似品を含むことを添える。",
           "不足かどうかは1日では判断しない。値がそろった日（missing が 0 か少ない日）の週平均で見る。値が無い品目が多い日の少なさは、記録の抜けかもしれない。栄養素の定義は get_nutrient_definitions。",
         ].join("\n"),
       inputSchema: z.object({ startDate: dateStr, endDate: dateStr }),
@@ -654,8 +671,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。報告はこの値をそのまま使う。",
           "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物などの複合料理は、成分表に料理単位の食品があれば food の1品で、無ければ dish で構成要素ごとのグラムと根拠を渡す（だし・水は excluded）。本人が残したと言った分は除く。",
           "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
-          "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素）。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
-          "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値か公式ページの URL） | ほかの候補（本当にありえた別の食品だけ） |",
+          "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素。source が ai のときは citation に kind（official=メーカー公表値 / similar=類似品）・name・url が入る）。basis.confidence が low のときは類似品由来の低確信度なので（lowConfidence がその栄養素）、返答で類似品であること・出典名と URL・確信度が低めであることを利用者に伝える。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
+          "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値、またはメーカー公式／類似品の別と URL） | ほかの候補（本当にありえた別の食品だけ） |",
         ].join("\n"),
       inputSchema: z.object({
         date: dateStr,
@@ -757,8 +774,9 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       title: "食品を登録",
       description:
         [
-          "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI が調べた値。sourceName と sourceUrl 必須）／manual（手入力）。",
-          "市販品は栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。ラベルが手に入らない（外食・廃棄済み）ときは、メーカー公式ページなどを自分で調べ、出典名と URL を付けて登録する（source は ai）。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。",
+          "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI がウェブで調べた値。sourceName・sourceUrl・sourceKind 必須）／manual（手入力）。",
+          "あくまで成分表（resolve_foods / search_foods や log_meal の decomposition）が優先。成分表から導けない市販品（コンビニ商品・プロテインなど）では、栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。",
+          "ラベルが手に入らない（外食・廃棄済み・口頭申告など）ときは、次点としてウェブで探し source=ai で登録する。まずメーカー公式ページの公表値（sourceKind: official）を探し、無ければ類似品の公表値（sourceKind: similar、sourceName にその商品名やページ名、sourceUrl に URL）を代用する。1つの食品で公式値と類似品の値は混ぜない。類似品の値は確信度の低い推定値として記録され、返答ではメーカー公表値か類似品か・出典名と URL・類似品なら確信度が低めであることを利用者に伝える。あとからラベルや公式ページが見つかれば update_food で差し替える。",
           "登録する値は、ラベルか出典のある値だけ。根拠のない推測では埋めない。ラベルに無い微量栄養素は null のまま登録してよい。記録するときに log_meal の decomposition（成分表への分解）で補える。少し調べても妥当な値が無い項目も null でよい。",
         ].join("\n"),
       inputSchema: foodFields,
@@ -767,12 +785,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     (raw) => {
       const args = sanitize(raw) as typeof raw;
       return write("create_food", args, "food", async () => {
-        if (args.source === "table" || args.source === "blend") {
-          throw new Error("source に table・blend は使えません（配合食品は create_blend_food）");
-        }
-        if (args.source === "ai" && (!args.sourceName || !args.sourceUrl)) {
-          throw new Error("source が ai のときは sourceName と sourceUrl が必要です");
-        }
+        assertWritableFoodSource(args);
         const result = await call("upsertFood", args);
         return { result, targetId: result.id };
       });
@@ -784,7 +797,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食品を修正",
       description:
-        "登録済みの食品を丸ごと置き換える（全項目を渡す）。過去の食事記録は記録時の値のままで変わらない。",
+        "登録済みの食品を丸ごと置き換える（全項目を渡す）。source が ai のときは sourceName・sourceUrl・sourceKind が必須。類似品で登録した食品を、あとからラベルやメーカー公式ページの値に差し替えるときにも使える。過去の食事記録は記録時の値のままで変わらない。",
       inputSchema: Actions.upsertFood.request.required({ id: true }),
       annotations: changing,
     },
@@ -793,6 +806,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       return write("update_food", args, "food", async () => {
         const [before] = (await call("getFoodsByIds", { ids: [args.id] })).foods;
         if (!before || before.deletedAt) throw new Error("指定された食品が見つかりません");
+        if (!isCatalogFoodId(args.id)) assertWritableFoodSource(args);
         const result = await call("upsertFood", args);
         return { result: { ...result, before }, targetId: args.id };
       });

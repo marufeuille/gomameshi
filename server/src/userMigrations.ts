@@ -240,6 +240,15 @@ export const USER_MIGRATIONS: UserMigration[] = [
       ...NEW_NUTRIENT_COLUMNS.map((c) => `ALTER TABLE recipes ADD COLUMN totals_${c} REAL`),
     ],
   },
+  {
+    // GOMA-287: distinguish whether an AI-researched food's citation is the
+    // manufacturer's official page ('official') or a similar product
+    // ('similar'), so similar-product values carry lower confidence.
+    tag: "0005_food_source_kind",
+    statements: [
+      `ALTER TABLE foods ADD COLUMN source_kind TEXT`,
+    ],
+  },
 ];
 
 /** The tables a user owns, in an order that imports cleanly. */

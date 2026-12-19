@@ -180,6 +180,9 @@ const blendOut = z.object({
 
 type BlendBasis = z.infer<typeof blendOut>;
 
+const aiSourceKindEnum = z.enum(["official", "similar"]);
+type AiSourceKind = z.infer<typeof aiSourceKindEnum>;
+
 const foodOut = z.object({
   id: z.number(),
   name: z.string(),
@@ -200,6 +203,7 @@ const foodOut = z.object({
   blend: blendOut.nullable(),
   sourceName: z.string().nullable(),
   sourceUrl: z.string().nullable(),
+  sourceKind: aiSourceKindEnum.nullable(),
   tableNo: z.string().nullable(),
   defaultAmount: z.number(),
   defaultUnit: z.string(),
@@ -229,6 +233,7 @@ function toFoodOut(row: FoodRow): z.infer<typeof foodOut> {
     blend: parseBlendJson(row.blendJson),
     sourceName: row.sourceName,
     sourceUrl: row.sourceUrl,
+    sourceKind: row.sourceKind,
     tableNo: row.tableNo,
     defaultAmount: row.defaultAmount,
     defaultUnit: row.defaultUnit,
@@ -369,6 +374,11 @@ function parseAssistNote(json: string | null): AssistNote | null {
 // decomposition: that decomposition — parts and grams for the amount
 //   eaten, the rationale, which earlier entry it was carried over from, and
 //   the check of its energy/PFC against the food's own (label) values.
+// citation: for source = 'ai', the cited kind (official / similar), name and
+//   URL snapshotted at log time.
+// confidence / lowConfidence: set when the entry comes from (or includes) a
+//   similar-product food; lowConfidence lists only the tracked keys whose
+//   value actually came from a similar-product food.
 //
 // Label values always win: decomposition only fills what the food lacks.
 // ---------------------------------------------------------------------------
@@ -412,11 +422,21 @@ const decompositionOut = z.object({
   check: decompositionCheckOut,
 });
 
+const citationOut = z.object({
+  kind: aiSourceKindEnum.nullable(),
+  name: z.string().nullable(),
+  url: z.string().nullable(),
+});
+type Citation = z.infer<typeof citationOut>;
+
 const nutrientBasisOut = z.object({
   source: basisSourceEnum,
   estimated: z.array(trackedKeyZod),
   decomposed: z.array(trackedKeyZod),
   decomposition: decompositionOut.nullable(),
+  citation: citationOut.optional(),
+  confidence: z.enum(["low"]).optional(),
+  lowConfidence: z.array(trackedKeyZod).optional(),
 });
 
 type NutrientBasis = z.infer<typeof nutrientBasisOut>;
@@ -433,8 +453,50 @@ function parseNutrientBasis(json: string | null): NutrientBasis | null {
   }
 }
 
+function isSimilarFood(food: { source: string; sourceKind: string | null }): boolean {
+  return food.source === "ai" && food.sourceKind === "similar";
+}
+
+function foodCitation(food: {
+  source: string;
+  sourceKind: AiSourceKind | null;
+  sourceName: string | null;
+  sourceUrl: string | null;
+}): Citation | undefined {
+  if (food.source !== "ai") return undefined;
+  if (food.sourceKind == null && food.sourceName == null && food.sourceUrl == null) {
+    return undefined;
+  }
+  return {
+    kind: food.sourceKind,
+    name: food.sourceName,
+    url: food.sourceUrl,
+  };
+}
+
+function similarTrackedKeysOf(foods: Iterable<FoodRow>): TrackedKey[] {
+  const out = new Set<TrackedKey>();
+  for (const f of foods) {
+    if (!isSimilarFood(f)) continue;
+    for (const k of TRACKED_KEYS) {
+      if (f[k] != null) out.add(k);
+    }
+  }
+  return [...out];
+}
+
+function confidenceMeta(
+  foods: readonly FoodRow[],
+  snapshot: TrackedValues,
+): { confidence?: "low"; lowConfidence?: TrackedKey[] } {
+  if (!foods.some(isSimilarFood)) return {};
+  const low = knownTracked(similarTrackedKeysOf(foods), snapshot);
+  return low.length > 0 ? { confidence: "low", lowConfidence: low } : { confidence: "low" };
+}
+
 /** The salt / micronutrient keys a food marks as estimates. */
-function estimatedKeysOf(food: { estimatedNutrients: string | null }): TrackedKey[] {
+function estimatedKeysOf(food: FoodRow): TrackedKey[] {
+  if (isSimilarFood(food)) return knownTracked(TRACKED_KEYS, food);
   if (food.estimatedNutrients == null) return [];
   try {
     const raw: unknown = JSON.parse(food.estimatedNutrients);
@@ -748,12 +810,18 @@ const daySummaryOut = z.object({
   // have NO value for it (missing) and how many of the values are
   // estimates (estimated). A key absent from a map counts 0, so a total
   // stands for every entry exactly when the key is absent from missing.
-  coverage: z.object({ missing: countsZod, estimated: countsZod }),
+  coverage: z.object({
+    missing: countsZod,
+    estimated: countsZod,
+    lowConfidence: countsZod,
+  }),
   // 外食フラグ情報： whether the day contains any eating-out entry, and how
   // many. The dashboard syncs these to mark days whose record includes an
   // estimated outside meal.
   hasEatingOut: z.boolean(),
   eatingOutCount: z.number(),
+  // 類似品由来の確信度が低い記録の件数（エネルギー・PFC を含む）。
+  lowConfidenceCount: z.number(),
 });
 
 type DaySummary = z.infer<typeof daySummaryOut>;
@@ -767,9 +835,11 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     hasSalt = false,
     sugar = 0,
     hasSugar = false,
-    eatingOutCount = 0;
+    eatingOutCount = 0,
+    lowConfidenceCount = 0;
   const missing: Record<string, number> = {};
   const estimated: Record<string, number> = {};
+  const lowConfidence: Record<string, number> = {};
   for (const r of rows) {
     kcal += r.kcal;
     p += r.proteinG;
@@ -791,6 +861,10 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     for (const k of basis ? knownTracked(basis.estimated, r) : []) {
       estimated[k] = (estimated[k] ?? 0) + 1;
     }
+    if (basis?.confidence === "low") lowConfidenceCount += 1;
+    for (const k of basis?.lowConfidence ? knownTracked(basis.lowConfidence, r) : []) {
+      lowConfidence[k] = (lowConfidence[k] ?? 0) + 1;
+    }
     if (r.eatingOut === 1) eatingOutCount += 1;
   }
   return {
@@ -806,9 +880,10 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     // is unknown for that nutrient (so "no data" never reads as 0).
     ...sumMicros(rows.map((r) => microsOf(r))),
     sugarG: hasSugar ? round1(sugar) : null,
-    coverage: { missing, estimated },
+    coverage: { missing, estimated, lowConfidence },
     hasEatingOut: eatingOutCount > 0,
     eatingOutCount,
+    lowConfidenceCount,
   };
 }
 
@@ -1611,7 +1686,11 @@ function recipeBasis(
       food.source === "table"
         ? "日本食品標準成分表"
         : food.source === "ai"
-          ? "AI調査（食品マスタ）"
+          ? food.sourceKind === "similar"
+            ? "AI調査・類似品（食品マスタ）"
+            : food.sourceKind === "official"
+              ? "AI調査・メーカー公式（食品マスタ）"
+              : "AI調査（食品マスタ）"
           : food.source === "label"
             ? "栄養成分表示の写真（食品マスタ）"
             : "食品マスタ（手入力）";
@@ -1866,8 +1945,21 @@ const foodInput = z.object({
   saltG: z.number().min(0).max(1000).nullable().optional(),
   ...microInputZod,
   source: z.enum(["table", "label", "manual", "ai", "blend"]),
-  sourceName: z.string().min(1).max(200).nullable().optional(),
-  sourceUrl: httpUrl(1000).nullable().optional(),
+  sourceName: z
+    .string()
+    .min(1)
+    .max(200)
+    .nullable()
+    .optional()
+    .describe("source が ai のとき必須: 出典のページ名や商品名（類似品ならその商品名）"),
+  sourceUrl: httpUrl(1000)
+    .nullable()
+    .optional()
+    .describe("source が ai のとき必須: 出典ページの http(s) URL"),
+  sourceKind: aiSourceKindEnum
+    .nullable()
+    .optional()
+    .describe("source が ai のとき必須: official（メーカー公式ページの公表値）／similar（公式ページが無く、類似品の公表値を代用）"),
   defaultAmount: z.number().positive().max(100000),
   defaultUnit: z.string().min(1).max(10),
   unitGrams: z.number().positive().max(100000).nullable().optional(),
@@ -1996,15 +2088,21 @@ export const Actions = {
           args.source === "ai" || args.source === "table"
             ? (args.sourceUrl ?? null)
             : null,
+        sourceKind: args.source === "ai" ? (args.sourceKind ?? null) : null,
         // A manual edit through this generic form detaches the food from
         // its stored blend basis (the numbers may no longer be the
         // computed ones); saveBlendFood is the path that keeps it.
         blendJson: null,
-        estimatedNutrients: null,
+        estimatedNutrients: null as string | null,
         defaultAmount: args.defaultAmount,
         defaultUnit: args.defaultUnit,
         unitGrams: args.unitGrams ?? null,
       };
+      if (args.source === "ai" && args.sourceKind === "similar") {
+        const similarEstimates = knownTracked(TRACKED_KEYS, values);
+        values.estimatedNutrients =
+          similarEstimates.length > 0 ? JSON.stringify(similarEstimates) : null;
+      }
       if (args.id != null) {
         const updated = await db
           .update(schema.foods)
@@ -2157,6 +2255,7 @@ export const Actions = {
         source: "blend" as const,
         sourceName: basisLine.slice(0, 200),
         sourceUrl: null,
+        sourceKind: null,
         blendJson: stringifyStoredJson({
           note,
           totalGrams: total,
@@ -2339,6 +2438,7 @@ export const Actions = {
         estimated: knownTracked(estimatesOfFoods(lineFoods), snapshot),
         decomposed: [],
         decomposition: null,
+        ...confidenceMeta(lineFoods, snapshot),
       };
       const inserted = await db
         .insert(schema.mealLogs)
@@ -2395,7 +2495,8 @@ export const Actions = {
       if (args.assistNote && args.assistNote.baseFoodName !== food.name) {
         throw new Error("換算メモの基準食品が、記録する食品と一致しません");
       }
-      let snapshot: Snapshot = nutrientsFor(food, args.quantity, args.unit);
+      const ownSnapshot: Snapshot = nutrientsFor(food, args.quantity, args.unit);
+      let snapshot: Snapshot = ownSnapshot;
       let decomposed: TrackedKey[] = [];
       let decomposition: Decomposition | null = null;
       let input: DecompositionIn | null = args.decomposition ?? null;
@@ -2417,11 +2518,14 @@ export const Actions = {
         decomposed = applied.decomposed;
         decomposition = applied.decomposition;
       }
+      const citation = foodCitation(food);
       const basis: NutrientBasis = {
         source: food.source,
         estimated: knownTracked([...estimatedKeysOf(food), ...decomposed], snapshot),
         decomposed,
         decomposition,
+        ...(citation ? { citation } : {}),
+        ...confidenceMeta([food], ownSnapshot),
       };
       const inserted = await db
         .insert(schema.mealLogs)
@@ -2560,11 +2664,13 @@ export const Actions = {
         saltG: hasSalt ? round2(salt) : null,
         ...sumMicros(microList),
       };
+      const usedList = [...usedFoods.values()];
       const basis: NutrientBasis = {
         source: "dish",
-        estimated: knownTracked(estimatesOfFoods(usedFoods.values()), snapshot),
+        estimated: knownTracked(estimatesOfFoods(usedList), snapshot),
         decomposed: [],
         decomposition: null,
+        ...confidenceMeta(usedList, snapshot),
       };
       const inserted = await db
         .insert(schema.mealLogs)
@@ -2709,11 +2815,14 @@ export const Actions = {
         // estimates from the food (even a removed one).
         if (!basis) {
           const food = (await loadFoodsByIds(db, [row.foodId]))[0];
+          const citation = food ? foodCitation(food) : undefined;
           basis = {
             source: food?.source ?? "manual",
             estimated: food ? knownTracked(estimatedKeysOf(food), next) : [],
             decomposed: [],
             decomposition: null,
+            ...(citation ? { citation } : {}),
+            ...(food ? confidenceMeta([food], next) : {}),
           };
         }
         // Back to the food's own values, then refill from the new parts.
@@ -2723,9 +2832,12 @@ export const Actions = {
         next = applied.snapshot;
         const previous = new Set<TrackedKey>(basis.decomposed);
         basis = {
-          source: basis.source,
+          ...basis,
           estimated: knownTracked(
-            [...basis.estimated.filter((k) => !previous.has(k as TrackedKey)) as TrackedKey[], ...applied.decomposed],
+            [
+              ...(basis.estimated.filter((k) => !previous.has(k as TrackedKey)) as TrackedKey[]),
+              ...applied.decomposed,
+            ],
             next,
           ),
           decomposed: applied.decomposed,
@@ -2819,7 +2931,7 @@ export const Actions = {
 
   getDailySummaries: defineAction({
     description:
-      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag. Days without logs return zeros with logged=false.",
+      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, and per-nutrient coverage (missing, estimated, lowConfidence). Days without logs return zeros with logged=false.",
     request: z.object({ startDate: dateStr, endDate: dateStr }),
     response: z.object({ summaries: z.array(daySummaryOut) }),
     async handler(ctx, args) {

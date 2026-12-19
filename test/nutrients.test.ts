@@ -84,6 +84,9 @@ type Basis = {
     parts: Array<{ foodId: number | null; grams: number | null; status: string }>;
     check: { warning: boolean; message: string | null; kcal: { own: number; decomposition: number } };
   };
+  citation?: { kind: "official" | "similar" | null; name: string | null; url: string | null };
+  confidence?: "low";
+  lowConfidence?: string[];
 };
 type Entry = { id: number; kcal: number; saltG: number | null; potassiumMg: number | null; basis: Basis | null } & Record<
   string,
@@ -183,11 +186,13 @@ describe("nutrient definitions", () => {
     expect(entry.cholesterolMg).toBe(185);
   });
 
-  it("adds the new nutrient columns in an append-only migration", () => {
+  it("adds the new nutrient columns and source kind in append-only migrations", () => {
     const m = USER_MIGRATIONS.find((x) => x.tag === "0004_more_nutrients_and_sources");
     expect(m).toBeDefined();
     expect(m!.statements.join("\n")).toContain("ALTER TABLE meal_logs ADD COLUMN nutrient_basis TEXT");
-    expect(USER_MIGRATIONS.at(-1)!.tag).toBe("0004_more_nutrients_and_sources");
+    const m5 = USER_MIGRATIONS.at(-1)!;
+    expect(m5.tag).toBe("0005_food_source_kind");
+    expect(m5.statements).toEqual(["ALTER TABLE foods ADD COLUMN source_kind TEXT"]);
   });
 });
 
@@ -428,5 +433,573 @@ describe("daily coverage", () => {
     expect(s.coverage.missing.saltG).toBeUndefined();
     expect(s.coverage.estimated.saltG).toBeUndefined();
     expect(s.sugarG).not.toBeNull();
+  });
+});
+
+describe("web lookup sources and confidence (GOMA-287)", () => {
+  const EGG_ID = 1_012_004; // 鶏卵 全卵 生 (has parenthesized niacinMg)
+
+  type FoodDetail = {
+    id: number;
+    source: string;
+    sourceKind: "official" | "similar" | null;
+    sourceName: string | null;
+    sourceUrl: string | null;
+    estimatedNutrients: string[];
+  };
+  type DayWithConfidence = {
+    entryCount: number;
+    lowConfidenceCount: number;
+    coverage: {
+      missing: Record<string, number>;
+      estimated: Record<string, number>;
+      lowConfidence: Record<string, number>;
+    };
+  };
+
+  it("validates sourceKind/sourceName/sourceUrl for ai foods on create and update, preserving catalog error", async () => {
+    const user = "web-validate";
+    const base = {
+      name: "テスト市販品",
+      basisType: "serving",
+      basisLabel: "1個あたり",
+      kcal: 200,
+      proteinG: 20,
+      fatG: 5,
+      carbsG: 15,
+      defaultAmount: 1,
+      defaultUnit: "個",
+    };
+
+    const missingKind = await tool(user, "create_food", {
+      ...base,
+      source: "ai",
+      sourceName: "公式ページ",
+      sourceUrl: "https://example.com/item",
+    });
+    expect(missingKind.isError).toBe(true);
+    expect(missingKind.text).toContain("sourceKind");
+
+    const blankName = await tool(user, "create_food", {
+      ...base,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "   ",
+      sourceUrl: "https://example.com/item",
+    });
+    expect(blankName.isError).toBe(true);
+
+    const missingUrl = await tool(user, "create_food", {
+      ...base,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似プロテイン",
+    });
+    expect(missingUrl.isError).toBe(true);
+
+    for (const badSource of ["table", "blend"] as const) {
+      const bad = await tool(user, "create_food", { ...base, source: badSource });
+      expect(bad.isError).toBe(true);
+    }
+
+    const valid = await tool<{ id: number }>(user, "create_food", {
+      ...base,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "公式ページ",
+      sourceUrl: "https://example.com/item",
+    });
+    expect(valid.isError).toBe(false);
+
+    const badUpdate = await tool(user, "update_food", {
+      id: valid.data.id,
+      ...base,
+      source: "ai",
+      sourceName: "公式ページ",
+      sourceUrl: "https://example.com/item",
+    });
+    expect(badUpdate.isError).toBe(true);
+    expect(badUpdate.text).toContain("sourceKind");
+
+    const badUpdateSource = await tool(user, "update_food", {
+      id: valid.data.id,
+      ...base,
+      source: "blend",
+    });
+    expect(badUpdateSource.isError).toBe(true);
+
+    const catalogUpdate = await tool(user, "update_food", {
+      id: EGG_ID,
+      ...base,
+      source: "ai",
+    });
+    expect(catalogUpdate.isError).toBe(true);
+    expect(catalogUpdate.text).toContain("公式マスタ");
+  });
+
+  it("records official web values without low-confidence marks", async () => {
+    const user = "web-official";
+    const date = shift(todayJst(), -1);
+    const created = await tool<{ id: number }>(user, "create_food", {
+      name: "公式プロテインバー",
+      basisType: "serving",
+      basisLabel: "1本（40g）あたり",
+      kcal: 180,
+      proteinG: 15,
+      fatG: 7,
+      carbsG: 14,
+      saltG: 0.4,
+      ironMg: 1.5,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "メーカー公式サイト",
+      sourceUrl: "https://example.com/official-bar",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(created.isError).toBe(false);
+
+    const got = await tool<{ foods: FoodDetail[] }>(user, "get_foods", { ids: [created.data.id] });
+    expect(got.data.foods[0]).toMatchObject({
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "メーカー公式サイト",
+      sourceUrl: "https://example.com/official-bar",
+      estimatedNutrients: [],
+    });
+
+    const logged = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "snack",
+      items: [{ type: "food", foodId: created.data.id, quantity: 1, unit: "本" }],
+    });
+    const entry = logged.data.entries[0]!;
+    expect(entry.basis!.citation).toEqual({
+      kind: "official",
+      name: "メーカー公式サイト",
+      url: "https://example.com/official-bar",
+    });
+    expect(entry.basis!.confidence).toBeUndefined();
+    expect(entry.basis!.lowConfidence).toBeUndefined();
+    expect(entry.basis!.estimated).toEqual([]);
+
+    const day = await tool<{ summaries: DayWithConfidence[] }>(user, "get_daily_summaries", {
+      startDate: date,
+      endDate: date,
+    });
+    expect(day.data.summaries[0]!.lowConfidenceCount).toBe(0);
+    expect(day.data.summaries[0]!.coverage.estimated).toEqual({});
+    expect(day.data.summaries[0]!.coverage.lowConfidence).toEqual({});
+  });
+
+  it("marks similar-product foods and logs as low confidence, including kcal/PFC-only items", async () => {
+    const user = "web-similar";
+    const date = shift(todayJst(), -2);
+    const withMicros = await tool<{ id: number }>(user, "create_food", {
+      name: "類似品ベースのプロテイン",
+      basisType: "serving",
+      basisLabel: "1杯（30g）あたり",
+      kcal: 120,
+      proteinG: 22,
+      fatG: 1.5,
+      carbsG: 4,
+      saltG: 0.3,
+      ironMg: 2.0,
+      calciumMg: null,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似メーカー ホエイプロテイン",
+      sourceUrl: "https://example.com/similar-whey",
+      defaultAmount: 1,
+      defaultUnit: "杯",
+      unitGrams: 30,
+    });
+    const pfcOnly = await tool<{ id: number }>(user, "create_food", {
+      name: "類似品ベースの惣菜",
+      basisType: "serving",
+      basisLabel: "1パックあたり",
+      kcal: 250,
+      proteinG: 12,
+      fatG: 10,
+      carbsG: 28,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似惣菜",
+      sourceUrl: "https://example.com/similar-deli",
+      defaultAmount: 1,
+      defaultUnit: "パック",
+    });
+
+    const got = await tool<{ foods: FoodDetail[] }>(user, "get_foods", {
+      ids: [withMicros.data.id, pfcOnly.data.id],
+    });
+    const f1 = got.data.foods.find((f) => f.id === withMicros.data.id)!;
+    const f2 = got.data.foods.find((f) => f.id === pfcOnly.data.id)!;
+    expect(f1.sourceKind).toBe("similar");
+    expect(f1.estimatedNutrients).toEqual(["saltG", "ironMg"]);
+    expect(f2.sourceKind).toBe("similar");
+    expect(f2.estimatedNutrients).toEqual([]);
+
+    const logged = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "breakfast",
+      items: [
+        { type: "food", foodId: withMicros.data.id, quantity: 1, unit: "杯" },
+        { type: "food", foodId: pfcOnly.data.id, quantity: 1, unit: "パック" },
+      ],
+    });
+    const [e1, e2] = logged.data.entries;
+    expect(e1!.basis).toMatchObject({
+      source: "ai",
+      citation: {
+        kind: "similar",
+        name: "類似メーカー ホエイプロテイン",
+        url: "https://example.com/similar-whey",
+      },
+      confidence: "low",
+      estimated: ["saltG", "ironMg"],
+      lowConfidence: ["saltG", "ironMg"],
+    });
+    expect(e2!.basis!.confidence).toBe("low");
+    expect(e2!.basis!.lowConfidence).toBeUndefined();
+    expect(e2!.basis!.estimated).toEqual([]);
+
+    const day = await tool<{ summaries: DayWithConfidence[] }>(user, "get_daily_summaries", {
+      startDate: date,
+      endDate: date,
+    });
+    expect(day.data.summaries[0]!.lowConfidenceCount).toBe(2);
+    expect(day.data.summaries[0]!.coverage.lowConfidence).toEqual({ saltG: 1, ironMg: 1 });
+    expect(day.data.summaries[0]!.coverage.estimated).toEqual({ saltG: 1, ironMg: 1 });
+  });
+
+  it("keeps decomposed keys out of lowConfidence and preserves citation/confidence on updates", async () => {
+    const user = "web-decomp";
+    const date = todayJst();
+    const similar = await tool<{ id: number }>(user, "create_food", {
+      name: "類似おにぎり",
+      basisType: "serving",
+      basisLabel: "1個（110g）あたり",
+      kcal: 180,
+      proteinG: 4.5,
+      fatG: 0.8,
+      carbsG: 38,
+      saltG: 1.1,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似鮭おにぎり",
+      sourceUrl: "https://example.com/similar-onigiri",
+      defaultAmount: 1,
+      defaultUnit: "個",
+      unitGrams: 110,
+    });
+
+    const logged = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [
+        {
+          type: "food",
+          foodId: similar.data.id,
+          quantity: 1,
+          unit: "個",
+          decomposition: { rationale: "110gの内訳", parts: ONIGIRI_PARTS },
+        },
+      ],
+    });
+    const entry = logged.data.entries[0]!;
+    expect(entry.basis!.decomposed).toContain("potassiumMg");
+    expect(entry.basis!.estimated).toContain("potassiumMg");
+    expect(entry.basis!.estimated).toContain("saltG");
+    expect(entry.basis!.lowConfidence).toEqual(["saltG"]);
+    expect(entry.basis!.lowConfidence).not.toContain("potassiumMg");
+    expect(entry.basis!.confidence).toBe("low");
+    expect(entry.basis!.citation?.kind).toBe("similar");
+
+    // Replacing decomposition preserves citation, confidence, and lowConfidence.
+    const replaced = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: entry.id,
+      decomposition: {
+        rationale: "具を調整",
+        parts: [
+          { partName: "ご飯", foodId: RICE_ID, grams: 95, rationale: "調整", status: "counted" },
+          { partName: "海苔", foodId: NORI_ID, grams: 1, rationale: "同じ", status: "counted" },
+          { partName: "鮭", foodId: SALMON_ID, grams: 14, rationale: "調整", status: "counted" },
+        ],
+      },
+    });
+    expect(replaced.isError).toBe(false);
+    expect(replaced.data.entry.basis!.citation?.kind).toBe("similar");
+    expect(replaced.data.entry.basis!.confidence).toBe("low");
+    expect(replaced.data.entry.basis!.lowConfidence).toEqual(["saltG"]);
+
+    // Scaling quantity also preserves citation, confidence, and lowConfidence.
+    const scaled = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: entry.id,
+      quantity: 2,
+    });
+    expect(scaled.data.entry.basis!.citation?.kind).toBe("similar");
+    expect(scaled.data.entry.basis!.confidence).toBe("low");
+    expect(scaled.data.entry.basis!.lowConfidence).toEqual(["saltG"]);
+  });
+
+  it("replaces a similar food with official or label values without altering past logs", async () => {
+    const user = "web-replace";
+    const date = todayJst();
+    const created = await tool<{ id: number }>(user, "create_food", {
+      name: "差し替え対象バー",
+      basisType: "serving",
+      basisLabel: "1本あたり",
+      kcal: 200,
+      proteinG: 15,
+      fatG: 8,
+      carbsG: 18,
+      saltG: 0.4,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似バー",
+      sourceUrl: "https://example.com/similar-bar",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+
+    const beforeLog = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "snack",
+      items: [{ type: "food", foodId: created.data.id, quantity: 1, unit: "本" }],
+    });
+    const oldLogId = beforeLog.data.entries[0]!.id;
+
+    // Replace with official.
+    const updOfficial = await tool(user, "update_food", {
+      id: created.data.id,
+      name: "差し替え対象バー",
+      basisType: "serving",
+      basisLabel: "1本あたり",
+      kcal: 210,
+      proteinG: 16,
+      fatG: 7,
+      carbsG: 19,
+      saltG: 0.3,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "公式バー",
+      sourceUrl: "https://example.com/official-bar",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(updOfficial.isError).toBe(false);
+    const afterOfficialFood = await tool<{ foods: FoodDetail[] }>(user, "get_foods", {
+      ids: [created.data.id],
+    });
+    expect(afterOfficialFood.data.foods[0]).toMatchObject({
+      source: "ai",
+      sourceKind: "official",
+      estimatedNutrients: [],
+    });
+
+    const afterOfficialLog = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "snack",
+      items: [{ type: "food", foodId: created.data.id, quantity: 1, unit: "本" }],
+    });
+    expect(afterOfficialLog.data.entries[0]!.basis!.citation?.kind).toBe("official");
+    expect(afterOfficialLog.data.entries[0]!.basis!.confidence).toBeUndefined();
+
+    // Replace with label clears sourceKind/sourceName/sourceUrl.
+    const updLabel = await tool(user, "update_food", {
+      id: created.data.id,
+      name: "差し替え対象バー",
+      basisType: "serving",
+      basisLabel: "1本あたり",
+      kcal: 205,
+      proteinG: 16,
+      fatG: 7,
+      carbsG: 18,
+      saltG: 0.3,
+      source: "label",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(updLabel.isError).toBe(false);
+    const afterLabelFood = await tool<{ foods: FoodDetail[] }>(user, "get_foods", {
+      ids: [created.data.id],
+    });
+    expect(afterLabelFood.data.foods[0]).toMatchObject({
+      source: "label",
+      sourceKind: null,
+      sourceName: null,
+      sourceUrl: null,
+      estimatedNutrients: [],
+    });
+
+    // Past log snapshot keeps its original similar citation & low confidence.
+    const logs = await tool<{ entries: Entry[] }>(user, "list_meal_logs", {
+      startDate: date,
+      endDate: date,
+    });
+    const oldEntry = logs.data.entries.find((e) => e.id === oldLogId)!;
+    expect(oldEntry.basis!.citation?.kind).toBe("similar");
+    expect(oldEntry.basis!.confidence).toBe("low");
+    expect(oldEntry.basis!.lowConfidence).toEqual(["saltG"]);
+  });
+
+  it("propagates lowConfidence accurately for recipes and dishes without tainting non-similar nutrients", async () => {
+    const user = "web-composite";
+    const date = shift(todayJst(), -1);
+    const similar = await tool<{ id: number }>(user, "create_food", {
+      name: "類似パウダー",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 400,
+      proteinG: 70,
+      fatG: 5,
+      carbsG: 15,
+      ironMg: 5.0,
+      niacinMg: null,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似パウダー参考",
+      sourceUrl: "https://example.com/similar-powder",
+      defaultAmount: 30,
+      defaultUnit: "g",
+    });
+    const official = await tool<{ id: number }>(user, "create_food", {
+      name: "公式パウダー",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 390,
+      proteinG: 72,
+      fatG: 4,
+      carbsG: 14,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "公式パウダーページ",
+      sourceUrl: "https://example.com/official-powder",
+      defaultAmount: 30,
+      defaultUnit: "g",
+    });
+
+    const simRecipe = await tool<{ id: number }>(user, "create_recipe", {
+      title: "卵と類似パウダー",
+      servings: 1,
+      ingredients: [
+        { name: "卵", foodId: EGG_ID, grams: 50 },
+        { name: "類似パウダー", foodId: similar.data.id, grams: 30 },
+      ],
+    });
+    const offRecipe = await tool<{ id: number }>(user, "create_recipe", {
+      title: "公式パウダーシェイク",
+      servings: 1,
+      ingredients: [{ name: "公式パウダー", foodId: official.data.id, grams: 30 }],
+    });
+
+    const recipes = await tool<{
+      recipes: Array<{ id: number; basis: Array<{ label: string }> }>;
+    }>(user, "list_recipes", {});
+    expect(recipes.data.recipes.find((r) => r.id === simRecipe.data.id)!.basis.map((b) => b.label)).toContain(
+      "AI調査・類似品（食品マスタ）",
+    );
+    expect(recipes.data.recipes.find((r) => r.id === offRecipe.data.id)!.basis.map((b) => b.label)).toContain(
+      "AI調査・メーカー公式（食品マスタ）",
+    );
+
+    const logged = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "breakfast",
+      items: [
+        { type: "recipe", recipeId: simRecipe.data.id, servings: 1 },
+        { type: "recipe", recipeId: offRecipe.data.id, servings: 1 },
+        {
+          type: "dish",
+          dishName: "卵と類似パウダー料理",
+          originalText: "卵と類似パウダーを混ぜたもの",
+          rationale: "テスト",
+          parts: [
+            { partName: "卵", foodId: EGG_ID, grams: 50, rationale: "テスト", status: "counted" },
+            { partName: "類似パウダー", foodId: similar.data.id, grams: 30, rationale: "テスト", status: "counted" },
+          ],
+        },
+      ],
+    });
+    const [recipeEntry, officialEntry, dishEntry] = logged.data.entries;
+    for (const e of [recipeEntry!, dishEntry!]) {
+      expect(e.basis!.confidence).toBe("low");
+      expect(e.basis!.estimated).toContain("niacinMg");
+      expect(e.basis!.estimated).toContain("ironMg");
+      expect(e.basis!.lowConfidence).toContain("ironMg");
+      expect(e.basis!.lowConfidence).not.toContain("niacinMg");
+    }
+    expect(officialEntry!.basis!.confidence).toBeUndefined();
+    expect(officialEntry!.basis!.lowConfidence).toBeUndefined();
+
+    const day = await tool<{ summaries: DayWithConfidence[] }>(user, "get_daily_summaries", {
+      startDate: date,
+      endDate: date,
+    });
+    expect(day.data.summaries[0]!.lowConfidenceCount).toBe(2);
+    expect(day.data.summaries[0]!.coverage.lowConfidence.ironMg).toBe(2);
+    expect(day.data.summaries[0]!.coverage.lowConfidence.niacinMg).toBeUndefined();
+    expect(day.data.summaries[0]!.coverage.estimated.niacinMg).toBe(2);
+  });
+
+  it("handles legacy source='ai' rows without source_kind and legacy nutrient_basis JSON", async () => {
+    const user = "web-legacy";
+    const date = shift(todayJst(), -1);
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    let foodId = 0;
+    await runInDurableObject(stub, async (_instance, state) => {
+      const now = Date.now();
+      state.storage.sql.exec(
+        `INSERT INTO foods
+          (name, basis_type, basis_label, kcal, protein_g, fat_g, carbs_g, salt_g,
+           source, source_name, source_url, source_kind, default_amount, default_unit, unit_grams, created_at, updated_at)
+         VALUES ('旧AI食品', 'serving', '1個あたり', 150, 10, 5, 16, 0.5,
+                 'ai', '旧ページ', 'https://example.com/old', NULL, 1, '個', 100, ?, ?)`,
+        now,
+        now,
+      );
+      foodId = state.storage.sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").one().id;
+      state.storage.sql.exec(
+        `INSERT INTO meal_logs
+          (date, slot, food_id, food_name, quantity, unit, kcal, protein_g, fat_g, carbs_g, salt_g, nutrient_basis, created_at)
+         VALUES (?, 'lunch', ?, '旧AI食品', 1, '個', 150, 10, 5, 16, 0.5, ?, ?)`,
+        date,
+        foodId,
+        JSON.stringify({ v: 1, data: { source: "ai", estimated: [], decomposed: [], decomposition: null } }),
+        now,
+      );
+    });
+
+    const recipe = await tool<{ id: number }>(user, "create_recipe", {
+      title: "旧AIレシピ",
+      servings: 1,
+      ingredients: [{ name: "旧AI食品", foodId, grams: 100 }],
+    });
+    expect(recipe.isError).toBe(false);
+    const recipes = await tool<{
+      recipes: Array<{ id: number; basis: Array<{ label: string }> }>;
+    }>(user, "list_recipes", {});
+    expect(recipes.data.recipes.find((r) => r.id === recipe.data.id)!.basis.map((b) => b.label)).toEqual([
+      "AI調査（食品マスタ）",
+    ]);
+
+    const logs = await tool<{ entries: Entry[] }>(user, "list_meal_logs", {
+      startDate: date,
+      endDate: date,
+    });
+    expect(logs.data.entries[0]!.basis).toEqual({
+      source: "ai",
+      estimated: [],
+      decomposed: [],
+      decomposition: null,
+    });
+
+    const day = await tool<{ summaries: DayWithConfidence[] }>(user, "get_daily_summaries", {
+      startDate: date,
+      endDate: date,
+    });
+    expect(day.data.summaries[0]!.lowConfidenceCount).toBe(0);
+    expect(day.data.summaries[0]!.coverage.lowConfidence).toEqual({});
   });
 });
