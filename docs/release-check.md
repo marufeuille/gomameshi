@@ -81,11 +81,17 @@ bun run release:check -- --phase post
 | `server/src/oauth.ts`, `saasAuth.ts`, `google.ts`, `session.ts`, `turnstile.ts`, `accountRoutes.ts`, `access.ts` | 認証・アカウント確認 | 必須 |
 | `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認 | 必須 |
 | `bun.lock` | 依存パッケージ更新確認 | 任意 |
-| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（`implemented: false` の間は単独項目を出さず `dev で AI クライアントから 1 回記録・参照を試す` に統合） | 必須 |
+| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（手順: [docs/ai-workflow-eval.md](ai-workflow-eval.md)） | 必須 |
 
 ## 評価パックの追加・取り込み
 
-手動・半自動の評価パック（例: 実 AI クライアント向けシナリオ評価パック / GOMA-270）は、共通の結果 JSON（`schemaVersion: 1`）を `--pack <file.json>` で渡すと、リリースチェックの表・Summary・Slack に同じ `PASS` / `FAIL` / `MANUAL` / `SKIP` 形式で合流します。
+手動・半自動の評価パック（例: [実 AI クライアント記録ワークフロー評価パック / GOMA-270](ai-workflow-eval.md)）は、共通の結果 JSON（`schemaVersion: 1`）を `--pack <file.json>` で渡すと、リリースチェックの表・Summary・Slack に同じ `PASS` / `FAIL` / `MANUAL` / `SKIP` 形式で合流します。
+
+```sh
+# 評価パックの検証 JSON を出力してリリースチェックに渡す
+bun run eval:workflow -- verify --export /tmp/export.json --audit /tmp/audit.json --rubric /tmp/rubric.json --pack-out /tmp/pack.json
+bun run release:check -- --phase pre --pack /tmp/pack.json
+```
 
 ### 結果 JSON 形式（`schemaVersion: 1`）
 

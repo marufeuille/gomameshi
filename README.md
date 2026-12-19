@@ -93,6 +93,9 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `scripts/release-check.ts` | 本番リリース前チェック・本番デプロイ後スモークの CLI（`bun run release:check`） |
 | `scripts/releaseCheck.ts` | リリースチェックのロジック・評価パック形式・HTTP スモーク・通知整形 |
 | `docs/release-check.md` | 本番リリースチェックと評価パック（`schemaVersion: 1`）の手順 |
+| `scripts/eval-workflow.ts` | 実 AI クライアント向け記録ワークフロー評価パックの CLI（`bun run eval:workflow`） |
+| `scripts/evalWorkflow.ts` | 評価パックの 9 シナリオ定義・自動検証・パック合算・プロンプト生成ロジック |
+| `docs/ai-workflow-eval.md` | 評価パック（GOMA-270）の実行・初期化・採点ルーブリック手順 |
 | `scripts/gen-changelog.ts` | `server/src/releaseNotes.ts` から `CHANGELOG.md` を生成（`bun run gen:changelog`） |
 | `scripts/restore-control-sql.ts` | R2 の管理用 D1 JSON バックアップからリストア SQL を生成 |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
