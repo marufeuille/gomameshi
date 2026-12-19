@@ -1,0 +1,754 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  RELEASE_CHECK_PACK_SCHEMA_VERSION,
+  buildPostManualChecks,
+  buildPreDiffAndPackChecks,
+  evaluateCiAndDevDeploy,
+  evaluateSecurityAudit,
+  extractWranglerTarget,
+  formatMarkdownReport,
+  formatSlackMessage,
+  isSafeGitRef,
+  matchesTrigger,
+  normalizeOrigin,
+  parseJsonc,
+  parsePackResult,
+  runHttpSmokeChecks,
+  selectLatestProductionDeploySha,
+  summarizeReport,
+  type ReleaseCheckPackResult,
+  type ReleaseCheckReport,
+} from "../scripts/releaseCheck";
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function htmlResponse(body: string, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(body, {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8", ...headers },
+  });
+}
+
+function textResponse(body: string, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(body, {
+    status,
+    headers: { "content-type": "text/plain; charset=utf-8", ...headers },
+  });
+}
+
+function makePack(overrides: Partial<ReleaseCheckPackResult> = {}): ReleaseCheckPackResult {
+  return {
+    schemaVersion: RELEASE_CHECK_PACK_SCHEMA_VERSION,
+    packId: "ai-workflow-eval",
+    title: "実 AI クライアント記録ワークフロー評価パック",
+    target: "https://dev.example.app/mcp",
+    generatedAt: "2026-12-19T00:00:00Z",
+    items: [
+      { id: "s1", title: "確定入力の即時記録", status: "pass" },
+      { id: "s2", title: "曖昧入力への質問", status: "pass" },
+    ],
+    ...overrides,
+  };
+}
+
+function makeReport(overrides: Partial<ReleaseCheckReport> = {}): ReleaseCheckReport {
+  return {
+    phase: "pre",
+    environment: "dev",
+    mode: "saas",
+    origin: "https://dev.example.app",
+    headSha: "1234567890abcdef1234567890abcdef12345678",
+    baseSha: "abcdef1234567890abcdef1234567890abcdef12",
+    latestReleaseId: "2026-12-19",
+    generatedAt: "2026-12-19T00:00:00.000Z",
+    runUrl: "https://github.com/example/gomameshi/actions/runs/123",
+    commits: [{ sha: "1234567890abcdef", shortSha: "1234567", subject: "test commit" }],
+    changedFiles: ["server/src/instructions.ts"],
+    items: [
+      { id: "http.mcp-unauthorized", title: "POST /mcp", category: "http", status: "pass" },
+    ],
+    loadedPacks: [],
+    ...overrides,
+  };
+}
+
+describe("parseJsonc / extractWranglerTarget / normalizeOrigin", () => {
+  it("strips comments and trailing commas while preserving URLs inside strings", () => {
+    const raw = `{
+      // top comment
+      "vars": {
+        "APP_MODE": "saas",
+        "MCP_RESOURCE_URL": "https://app.example/mcp", /* inline */
+      },
+      "env": {
+        "dev": {
+          "vars": {
+            "APP_MODE": "saas",
+            "MCP_RESOURCE_URL": "https://dev.example/mcp",
+          },
+        },
+      },
+    }`;
+    const parsed = parseJsonc(raw);
+    expect(extractWranglerTarget(parsed, "production")).toEqual({
+      origin: "https://app.example",
+      mode: "saas",
+      resourceUrl: "https://app.example/mcp",
+    });
+    expect(extractWranglerTarget(parsed, "dev")).toEqual({
+      origin: "https://dev.example",
+      mode: "saas",
+      resourceUrl: "https://dev.example/mcp",
+    });
+  });
+
+  it("treats missing APP_MODE as selfhost", () => {
+    const parsed = { vars: { MCP_RESOURCE_URL: "https://self.example/mcp" } };
+    expect(extractWranglerTarget(parsed, "production").mode).toBe("selfhost");
+  });
+
+  it("allows https origins and localhost http only", () => {
+    expect(normalizeOrigin("https://app.example/mcp")).toBe("https://app.example");
+    expect(normalizeOrigin("http://localhost:8787/mcp")).toBe("http://localhost:8787");
+    expect(normalizeOrigin("http://127.0.0.1:8787")).toBe("http://127.0.0.1:8787");
+    expect(() => normalizeOrigin("http://app.example")).toThrow();
+    expect(() => normalizeOrigin("not-a-url")).toThrow();
+  });
+});
+
+describe("isSafeGitRef", () => {
+  it("accepts normal refs and rejects option-like or traversal refs", () => {
+    expect(isSafeGitRef("HEAD")).toBe(true);
+    expect(isSafeGitRef("origin/main")).toBe(true);
+    expect(isSafeGitRef("8c3c15e")).toBe(true);
+    expect(isSafeGitRef("HEAD~1")).toBe(true);
+    expect(isSafeGitRef("--upload-pack=evil")).toBe(false);
+    expect(isSafeGitRef("a..b")).toBe(false);
+    expect(isSafeGitRef("bad ref")).toBe(false);
+    expect(isSafeGitRef("")).toBe(false);
+  });
+});
+
+describe("parsePackResult", () => {
+  it("accepts a valid schemaVersion 1 pack", () => {
+    const pack = parsePackResult(makePack(), "eval.json");
+    expect(pack.packId).toBe("ai-workflow-eval");
+    expect(pack.items).toHaveLength(2);
+  });
+
+  it("rejects invalid schemaVersion, empty fields, invalid status, and duplicate ids", () => {
+    expect(() =>
+      parsePackResult({ ...makePack(), schemaVersion: 2 }, "bad.json"),
+    ).toThrow(/schemaVersion/);
+    expect(() =>
+      parsePackResult({ ...makePack(), packId: "BAD ID!" }, "bad.json"),
+    ).toThrow(/packId/);
+    expect(() =>
+      parsePackResult({ ...makePack(), title: "   " }, "bad.json"),
+    ).toThrow(/title/);
+    expect(() =>
+      parsePackResult(
+        {
+          ...makePack(),
+          items: [{ id: "a", title: "item", status: "unknown" }],
+        },
+        "bad.json",
+      ),
+    ).toThrow(/status/);
+    expect(() =>
+      parsePackResult(
+        {
+          ...makePack(),
+          items: [
+            { id: "dup", title: "one", status: "pass" },
+            { id: "dup", title: "two", status: "fail" },
+          ],
+        },
+        "bad.json",
+      ),
+    ).toThrow(/duplicate/);
+  });
+});
+
+describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
+  it("matches exact files and directory prefixes", () => {
+    expect(matchesTrigger("drizzle-control/0005.sql", "drizzle-control/")).toBe(true);
+    expect(matchesTrigger("drizzle/0001.sql", "drizzle-control/")).toBe(false);
+    expect(matchesTrigger("server/src/mcp.ts", "server/src/mcp.ts")).toBe(true);
+    expect(matchesTrigger("server/src/mcpGate.ts", "server/src/mcp.ts")).toBe(false);
+  });
+
+  it("returns no diff or smoke items when hasDiff is false unless packs are explicit", () => {
+    expect(
+      buildPreDiffAndPackChecks({
+        changedFiles: ["server/src/instructions.ts"],
+        hasDiff: false,
+        includePacks: [],
+        includeAllPacks: false,
+        packResults: [],
+      }),
+    ).toEqual([]);
+
+    const included = buildPreDiffAndPackChecks({
+      changedFiles: [],
+      hasDiff: false,
+      includePacks: ["ai-workflow-eval"],
+      includeAllPacks: false,
+      packResults: [],
+    });
+    expect(included.map((i) => i.id)).toEqual(["pack.ai-workflow-eval"]);
+  });
+
+  it("triggers diff rules and ai-workflow-eval placeholder on relevant changes", () => {
+    const items = buildPreDiffAndPackChecks({
+      changedFiles: [
+        "drizzle-control/0005_new.sql",
+        "server/src/userMigrations.ts",
+        "server/src/publicPages.ts",
+        "server/src/billing.ts",
+        "server/src/oauth.ts",
+        "server/src/instructions.ts",
+        "wrangler.jsonc",
+        "package.json",
+      ],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [],
+    });
+    const ids = items.map((i) => i.id);
+    expect(ids).toContain("config.d1-migrations");
+    expect(ids).toContain("config.userdb-migrations");
+    expect(ids).toContain("config.public-pages");
+    expect(ids).toContain("config.release-notes-needed");
+    expect(ids).toContain("config.billing");
+    expect(ids).toContain("config.auth");
+    expect(ids).toContain("config.wrangler-secrets");
+    expect(ids).toContain("config.dependencies");
+    expect(ids).toContain("pack.ai-workflow-eval");
+    expect(ids).toContain("pack.dev-mcp-smoke");
+  });
+
+  it("switches release-notes-needed to release-notes when releaseNotes.ts changes", () => {
+    const items = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/mcp.ts", "server/src/releaseNotes.ts", "CHANGELOG.md"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [],
+    });
+    const ids = items.map((i) => i.id);
+    expect(ids).toContain("config.release-notes");
+    expect(ids).not.toContain("config.release-notes-needed");
+  });
+
+  it("replaces placeholder with loaded pack items and suppresses dev-mcp-smoke when all pass", () => {
+    const items = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/instructions.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [makePack()],
+    });
+    const ids = items.map((i) => i.id);
+    expect(ids).not.toContain("pack.ai-workflow-eval");
+    expect(ids).toContain("pack.ai-workflow-eval.s1");
+    expect(ids).toContain("pack.ai-workflow-eval.s2");
+    expect(ids).not.toContain("pack.dev-mcp-smoke");
+  });
+
+  it("keeps dev-mcp-smoke when loaded eval pack has non-pass items, and merges unregistered packs", () => {
+    const items = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/instructions.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: true,
+      packResults: [
+        makePack({
+          items: [
+            { id: "s1", title: "確定入力", status: "pass" },
+            { id: "s2", title: "曖昧入力", status: "fail" },
+          ],
+        }),
+        {
+          schemaVersion: 1,
+          packId: "custom-check",
+          title: "カスタムパック",
+          items: [{ id: "c1", title: "追加チェック", status: "manual" }],
+        },
+      ],
+    });
+    const ids = items.map((i) => i.id);
+    expect(ids).toContain("pack.dev-mcp-smoke");
+    expect(ids).toContain("pack.custom-check.c1");
+  });
+
+  it("throws on unknown --include-pack id or duplicate loaded pack id", () => {
+    expect(() =>
+      buildPreDiffAndPackChecks({
+        changedFiles: [],
+        hasDiff: false,
+        includePacks: ["does-not-exist"],
+        includeAllPacks: false,
+        packResults: [],
+      }),
+    ).toThrow(/Unknown pack id/);
+
+    expect(() =>
+      buildPreDiffAndPackChecks({
+        changedFiles: [],
+        hasDiff: false,
+        includePacks: [],
+        includeAllPacks: false,
+        packResults: [makePack(), makePack()],
+      }),
+    ).toThrow(/Duplicate pack result/);
+  });
+
+  it("provides optional observability check in post phase", () => {
+    const post = buildPostManualChecks();
+    expect(post).toHaveLength(1);
+    expect(post[0]?.id).toBe("config.prod-observability");
+    expect(post[0]?.status).toBe("manual");
+    expect(post[0]?.required).toBe(false);
+  });
+});
+
+describe("GitHub Actions evaluation helpers", () => {
+  it("selects the latest run with a successful deploy job", () => {
+    const sha = selectLatestProductionDeploySha([
+      {
+        headSha: "dev-only-sha",
+        jobs: [
+          { name: "check", conclusion: "success" },
+          { name: "deploy-dev", conclusion: "success" },
+          { name: "deploy", conclusion: "skipped" },
+        ],
+      },
+      {
+        headSha: "prod-sha-1",
+        jobs: [
+          { name: "check", conclusion: "success" },
+          { name: "deploy", conclusion: "success" },
+        ],
+      },
+      {
+        headSha: "prod-sha-0",
+        jobs: [{ name: "deploy", conclusion: "success" }],
+      },
+    ]);
+    expect(sha).toBe("prod-sha-1");
+  });
+
+  it("evaluates CI + deploy-dev statuses", () => {
+    expect(
+      evaluateCiAndDevDeploy(
+        {
+          status: "completed",
+          conclusion: "success",
+          jobs: [
+            { name: "check", conclusion: "success" },
+            { name: "deploy-dev", conclusion: "success" },
+          ],
+        },
+        "1234567",
+      ).status,
+    ).toBe("pass");
+
+    expect(
+      evaluateCiAndDevDeploy(
+        {
+          status: "completed",
+          conclusion: "failure",
+          jobs: [
+            { name: "check", conclusion: "success" },
+            { name: "deploy-dev", conclusion: "failure" },
+          ],
+        },
+        "1234567",
+      ).status,
+    ).toBe("fail");
+
+    expect(
+      evaluateCiAndDevDeploy(
+        {
+          status: "completed",
+          conclusion: "success",
+          jobs: [
+            { name: "check", conclusion: "success" },
+            { name: "deploy-dev", conclusion: "skipped" },
+          ],
+        },
+        "1234567",
+      ).status,
+    ).toBe("manual");
+
+    expect(evaluateCiAndDevDeploy(null, "1234567").status).toBe("manual");
+  });
+
+  it("evaluates Security audit statuses", () => {
+    expect(evaluateSecurityAudit(null, false).status).toBe("skip");
+    expect(
+      evaluateSecurityAudit({ status: "completed", conclusion: "success" }, true).status,
+    ).toBe("pass");
+    expect(
+      evaluateSecurityAudit({ status: "completed", conclusion: "failure" }, true).status,
+    ).toBe("fail");
+    expect(
+      evaluateSecurityAudit({ status: "in_progress", conclusion: null }, false).status,
+    ).toBe("manual");
+  });
+});
+
+describe("runHttpSmokeChecks", () => {
+  it("passes dev machine checks + Access guard and skips pages without Access token (never leaking location)", async () => {
+    const secretLocation =
+      "https://secret-tenant.cloudflareaccess.com/cdn-cgi/access/login/dev.example.app?meta=SECRET_TOKEN_VALUE";
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname === "/mcp") {
+        return new Response("Unauthorized", {
+          status: 401,
+          headers: {
+            "www-authenticate":
+              'Bearer realm="OAuth", resource_metadata="https://dev.example.app/.well-known/oauth-protected-resource/mcp"',
+          },
+        });
+      }
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return jsonResponse({ resource: "https://dev.example.app/mcp" });
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          issuer: "https://dev.example.app",
+          authorization_endpoint: "https://dev.example.app/authorize",
+          token_endpoint: "https://dev.example.app/token",
+        });
+      }
+      if (url.pathname === "/") {
+        return new Response("", {
+          status: 302,
+          headers: { location: secretLocation },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const items = await runHttpSmokeChecks({
+      environment: "dev",
+      mode: "saas",
+      origin: "https://dev.example.app",
+      resourceUrl: "https://dev.example.app/mcp",
+      expectedReleaseId: "2026-12-19",
+      fetcher,
+    });
+
+    const byId = new Map(items.map((i) => [i.id, i]));
+    expect(byId.get("http.mcp-unauthorized")?.status).toBe("pass");
+    expect(byId.get("http.oauth-protected-resource")?.status).toBe("pass");
+    expect(byId.get("http.oauth-authorization-server")?.status).toBe("pass");
+    expect(byId.get("http.dev-access-guard")?.status).toBe("pass");
+    expect(byId.get("http.dev-pages")?.status).toBe("skip");
+    const serialized = JSON.stringify(items);
+    expect(serialized).not.toContain("secret-tenant");
+    expect(serialized).not.toContain("SECRET_TOKEN_VALUE");
+  });
+
+  it("fails dev Access guard if root returns 200 without auth", async () => {
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname === "/mcp") {
+        return new Response("", {
+          status: 401,
+          headers: { "www-authenticate": 'Bearer resource_metadata="x"' },
+        });
+      }
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return jsonResponse({ resource: "https://dev.example.app/mcp" });
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          issuer: "a",
+          authorization_endpoint: "b",
+          token_endpoint: "c",
+        });
+      }
+      return htmlResponse("<h1>open</h1>", 200);
+    }) as unknown as typeof fetch;
+
+    const items = await runHttpSmokeChecks({
+      environment: "dev",
+      mode: "saas",
+      origin: "https://dev.example.app",
+      resourceUrl: "https://dev.example.app/mcp",
+      expectedReleaseId: null,
+      fetcher,
+    });
+    expect(items.find((i) => i.id === "http.dev-access-guard")?.status).toBe("fail");
+  });
+
+  it("requires noindex on dev pages when Access Service Token is provided", async () => {
+    const seenHeaders: Array<{ path: string; hasClientId: boolean }> = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const headers = new Headers(init?.headers);
+      seenHeaders.push({
+        path: url.pathname + url.search,
+        hasClientId: headers.has("CF-Access-Client-Id"),
+      });
+      if (url.pathname === "/mcp") {
+        return new Response("", {
+          status: 401,
+          headers: { "www-authenticate": 'Bearer resource_metadata="x"' },
+        });
+      }
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return jsonResponse({ resource: "https://dev.example.app/mcp" });
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          issuer: "a",
+          authorization_endpoint: "b",
+          token_endpoint: "c",
+        });
+      }
+      if (url.pathname === "/" && url.search === "") {
+        return new Response("", {
+          status: 302,
+          headers: { location: "https://team.cloudflareaccess.com/cdn-cgi/access/login/dev.example.app" },
+        });
+      }
+      if (url.pathname === "/" && url.search === "?ref=release-check") {
+        // intentionally missing X-Robots-Tag: noindex
+        return htmlResponse("<h1>dev</h1>", 200);
+      }
+      if (url.pathname === "/updates") {
+        return htmlResponse('<article id="2026-12-19"></article>', 200, {
+          "x-robots-tag": "noindex, nofollow",
+        });
+      }
+      if (url.pathname === "/robots.txt") {
+        return textResponse("User-agent: *\nSitemap: https://dev.example.app/sitemap.xml\n", 200, {
+          "x-robots-tag": "noindex, nofollow",
+        });
+      }
+      if (url.pathname === "/sitemap.xml") {
+        return textResponse("<url><loc>https://dev.example.app/</loc></url>", 200, {
+          "x-robots-tag": "noindex, nofollow",
+        });
+      }
+      return htmlResponse("<p>ok</p>", 200, { "x-robots-tag": "noindex, nofollow" });
+    }) as unknown as typeof fetch;
+
+    const items = await runHttpSmokeChecks({
+      environment: "dev",
+      mode: "saas",
+      origin: "https://dev.example.app",
+      resourceUrl: "https://dev.example.app/mcp",
+      expectedReleaseId: "2026-12-19",
+      accessClientId: "id-value",
+      accessClientSecret: "secret-value",
+      fetcher,
+    });
+
+    expect(seenHeaders.find((h) => h.path === "/")?.hasClientId).toBe(false);
+    expect(seenHeaders.find((h) => h.path === "/?ref=release-check")?.hasClientId).toBe(true);
+    const byId = new Map(items.map((i) => [i.id, i]));
+    expect(byId.get("http.dev-access-guard")?.status).toBe("pass");
+    expect(byId.get("http.landing")?.status).toBe("fail");
+    expect(byId.get("http.landing")?.detail).toContain("noindex");
+    expect(byId.get("http.updates")?.status).toBe("pass");
+    expect(byId.get("http.public-pages")?.status).toBe("pass");
+    expect(JSON.stringify(items)).not.toContain("secret-value");
+  });
+
+  it("checks production saas pages, rejects noindex leaks and missing release id", async () => {
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname === "/mcp") {
+        return new Response("", {
+          status: 401,
+          headers: { "www-authenticate": 'Bearer resource_metadata="x"' },
+        });
+      }
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return jsonResponse({ resource: "https://app.example/mcp" });
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          issuer: "a",
+          authorization_endpoint: "b",
+          token_endpoint: "c",
+        });
+      }
+      if (url.pathname === "/") {
+        return htmlResponse("<h1>LP</h1>", 200, { "x-robots-tag": "noindex, nofollow" });
+      }
+      if (url.pathname === "/updates") {
+        return htmlResponse('<article id="2026-12-15"></article>', 200);
+      }
+      if (url.pathname === "/robots.txt") {
+        return textResponse("User-agent: *\nSitemap: https://app.example/sitemap.xml\n", 200);
+      }
+      if (url.pathname === "/sitemap.xml") {
+        return textResponse("<url><loc>https://app.example/</loc></url>", 200);
+      }
+      return htmlResponse("<p>ok</p>", 200);
+    }) as unknown as typeof fetch;
+
+    const items = await runHttpSmokeChecks({
+      environment: "production",
+      mode: "saas",
+      origin: "https://app.example",
+      resourceUrl: "https://app.example/mcp",
+      expectedReleaseId: "2026-12-19",
+      fetcher,
+    });
+    const byId = new Map(items.map((i) => [i.id, i]));
+    expect(byId.get("http.landing")?.status).toBe("fail");
+    expect(byId.get("http.updates")?.status).toBe("fail");
+    expect(byId.get("http.public-pages")?.status).toBe("pass");
+    expect(byId.get("http.robots")?.status).toBe("pass");
+    expect(byId.get("http.sitemap")?.status).toBe("pass");
+  });
+
+  it("treats cf-mitigated as fail on /mcp and as manual on browser pages", async () => {
+    const fetcher = vi.fn(async () => {
+      return new Response("challenge", {
+        status: 403,
+        headers: { "cf-mitigated": "challenge" },
+      });
+    }) as unknown as typeof fetch;
+
+    const items = await runHttpSmokeChecks({
+      environment: "production",
+      mode: "saas",
+      origin: "https://app.example",
+      resourceUrl: "https://app.example/mcp",
+      expectedReleaseId: null,
+      fetcher,
+    });
+    const byId = new Map(items.map((i) => [i.id, i]));
+    expect(byId.get("http.mcp-unauthorized")?.status).toBe("fail");
+    expect(byId.get("http.oauth-protected-resource")?.status).toBe("fail");
+    expect(byId.get("http.oauth-authorization-server")?.status).toBe("fail");
+    expect(byId.get("http.landing")?.status).toBe("manual");
+    expect(byId.get("http.updates")?.status).toBe("manual");
+    expect(byId.get("http.public-pages")?.status).toBe("manual");
+    expect(byId.get("http.robots")?.status).toBe("manual");
+    expect(byId.get("http.sitemap")?.status).toBe("manual");
+  });
+
+  it("retries transient HTTP failures and succeeds on retry", async () => {
+    let mcpCalls = 0;
+    const sleep = vi.fn(async () => {});
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname === "/mcp") {
+        mcpCalls++;
+        if (mcpCalls === 1) return new Response("err", { status: 502 });
+        return new Response("", {
+          status: 401,
+          headers: { "www-authenticate": 'Bearer resource_metadata="x"' },
+        });
+      }
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return jsonResponse({ resource: "https://self.example/mcp" });
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          issuer: "a",
+          authorization_endpoint: "b",
+          token_endpoint: "c",
+        });
+      }
+      if (url.pathname === "/robots.txt") {
+        return textResponse("User-agent: *\nDisallow: /\n", 200);
+      }
+      return textResponse("selfhost", 200);
+    }) as unknown as typeof fetch;
+
+    const items = await runHttpSmokeChecks({
+      environment: "production",
+      mode: "selfhost",
+      origin: "https://self.example",
+      resourceUrl: "https://self.example/mcp",
+      expectedReleaseId: null,
+      retries: 2,
+      retryDelayMs: 10,
+      sleep,
+      fetcher,
+    });
+    const byId = new Map(items.map((i) => [i.id, i]));
+    expect(mcpCalls).toBe(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(byId.get("http.mcp-unauthorized")?.status).toBe("pass");
+    expect(byId.get("http.saas-pages")?.status).toBe("skip");
+  });
+});
+
+describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
+  it("computes counts and formats escaped Markdown and Slack messages with truncation", () => {
+    const items = [
+      { id: "ok", title: "OK <tag> & | pipe", category: "http" as const, status: "pass" as const },
+      ...Array.from({ length: 11 }, (_, idx) => ({
+        id: `m${idx}`,
+        title: `確認 ${idx} <x> & y`,
+        category: "config" as const,
+        status: idx === 0 ? ("fail" as const) : ("manual" as const),
+        required: idx < 2,
+        detail: "行1\n行2 | 区切り",
+      })),
+    ];
+    const report = makeReport({
+      items,
+      loadedPacks: [{ packId: "ai-workflow-eval", title: "評価パック", itemCount: 2 }],
+    });
+    const summary = summarizeReport(report);
+    expect(summary).toEqual({
+      pass: 1,
+      fail: 1,
+      manual: 10,
+      skip: 0,
+      requiredFail: 1,
+      requiredManual: 1,
+      total: 12,
+    });
+
+    const md = formatMarkdownReport(report);
+    expect(md).toContain("OK <tag> & \\| pipe");
+    expect(md).toContain("行1 行2 \\| 区切り");
+    expect(md).toContain("## 手動・評価パック チェックリスト");
+    expect(md).toContain("- [ ] 【必須】 確認 1 <x> & y");
+    expect(md).toContain("## 取り込んだ評価パック");
+
+    const slack = formatSlackMessage(report);
+    expect(slack.startsWith(":x:")).toBe(true);
+    expect(slack).toContain("確認 0 &lt;x&gt; &amp; y");
+    expect(slack).toContain("...他 1 件");
+    expect(slack).toContain("<https://github.com/example/gomameshi/actions/runs/123|GitHub Actions の結果を見る>");
+  });
+
+  it("uses clipboard icon when only required manual items remain and checkmark when clean", () => {
+    const manualOnly = makeReport({
+      items: [{ id: "m1", title: "手動確認", category: "pack", status: "manual", required: true }],
+    });
+    expect(formatSlackMessage(manualOnly).startsWith(":clipboard:")).toBe(true);
+
+    const clean = makeReport({
+      phase: "post",
+      environment: "production",
+      items: [
+        { id: "p1", title: "HTTP", category: "http", status: "pass" },
+        { id: "m1", title: "任意", category: "config", status: "manual", required: false },
+      ],
+    });
+    expect(formatSlackMessage(clean).startsWith(":white_check_mark:")).toBe(true);
+    expect(formatSlackMessage(clean)).toContain("最新リリース: `2026-12-19`");
+  });
+});

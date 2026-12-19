@@ -188,6 +188,11 @@ jobs:
             echo "::warning::Access is not configured; the consent page will refuse everyone until it is."
           fi
           bunx wrangler deploy "$@"
+      - name: Run production smoke check
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: bun scripts/release-check.ts --phase post --wait-seconds 5 --retries 3 --retry-delay-ms 3000 --notify-slack
       # ライフサイクル設定はデプロイを止めるほどではないが、失敗したまま緑にはしない。
       - name: Fail if backups have no expiry rule
         if: steps.ready.outputs.ok == 'true' && steps.lifecycle.outcome == 'failure'
