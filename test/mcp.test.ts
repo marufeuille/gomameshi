@@ -282,6 +282,9 @@ describe("OAuth + MCP", () => {
         "delete_food",
         "create_recipe",
         "set_target",
+        "get_reference_intakes",
+        "set_nutrient_target",
+        "delete_nutrient_target",
         "list_audit_logs",
         "get_profile",
         "set_note",
@@ -766,7 +769,12 @@ describe("get_profile legal revision notice", () => {
   });
 
   it("advertises notice guidance in get_profile tool description and includes/omits notice in response", async () => {
-    expect(LEGAL_REVISION_NOTICE).toBeNull();
+    expect(LEGAL_REVISION_NOTICE).toEqual({
+      effectiveDate: "2026-12-19",
+      targets: ["privacy"],
+      summary:
+        "食塩・微量栄養素などの目標保存への対応に伴い、取得・保存する情報の「目標 PFC」を「目標（PFC・栄養素）」に改定しました。",
+    });
 
     // Helper that invokes the real MCP handler against UserDb SQLite storage.
     async function callMcp<T = Record<string, unknown>>(

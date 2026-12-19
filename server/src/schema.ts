@@ -180,10 +180,34 @@ export const settings = sqliteTable("settings", {
 export const targetHistory = sqliteTable("target_history", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   effectiveDate: text("effective_date").notNull().unique(),
-  kcal: real("kcal").notNull(),
-  proteinG: real("protein_g").notNull(),
-  fatG: real("fat_g").notNull(),
-  carbsG: real("carbs_g").notNull(),
+  kcal: real("kcal"),
+  proteinG: real("protein_g"),
+  fatG: real("fat_g"),
+  carbsG: real("carbs_g"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// nutrient_targets: dated targets for salt, 糖質 and micronutrients
+// （微量栄養素・食塩などの目標の履歴）. Kept separate from target_history
+// so the external body-composition dashboard's view of PFC history stays
+// unchanged. Each row carries a lower bound (minValue), an upper bound
+// (maxValue, exclusive when maxExclusive = 1), or both, plus where the
+// number came from.
+export const nutrientTargets = sqliteTable("nutrient_targets", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  nutrient: text("nutrient").notNull(),
+  effectiveDate: text("effective_date").notNull(),
+  minValue: real("min_value"),
+  maxValue: real("max_value"),
+  maxExclusive: integer("max_exclusive").notNull().default(0),
+  source: text("source", {
+    enum: ["user", "dri_2025_rda", "dri_2025_ai", "dri_2025_dg"],
+  }).notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -322,4 +346,13 @@ export const releaseReadState = sqliteTable("release_read_state", {
   id: integer("id").primaryKey(),
   lastSeenId: text("last_seen_id").notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// target_guide_state: single-row internal flag recording that the one-time
+// first-use target guidance (`get_profile.targetGuide`) has been delivered.
+// Intentionally excluded from USER_TABLES so it is not exported in
+// snapshots and does not block `isEmpty()` for snapshot imports.
+export const targetGuideState = sqliteTable("target_guide_state", {
+  id: integer("id").primaryKey(),
+  shownAt: integer("shown_at", { mode: "timestamp_ms" }).notNull(),
 });

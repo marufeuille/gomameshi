@@ -21,7 +21,17 @@ import { z } from "zod";
 import { Actions, httpUrl } from "./actions";
 import { isCatalogFoodId } from "./catalog";
 import { INSTRUCTIONS } from "./instructions";
-import { emptyMicroValues, nutrientDefinitions } from "./nutrients";
+import {
+  NUTRIENT_TARGET_ROUND,
+  emptyMicroValues,
+  nutrientDefinitions,
+  type NutrientTargetKey,
+} from "./nutrients";
+import {
+  REFERENCE_NUTRIENT_KEYS,
+  lookupReferenceIntakes,
+  type ReferenceNutrientKey,
+} from "./referenceIntakes";
 import {
   LEGAL_REVISION_NOTICE,
   profileLegalNotice,
@@ -154,11 +164,92 @@ interface Pfc {
   carbsG: number | null;
 }
 
-interface LoggedEntry {
-  kcal: number;
-  proteinG: number;
-  fatG: number;
-  carbsG: number;
+interface NutrientTargetEntry {
+  id: number;
+  nutrient: NutrientTargetKey;
+  effectiveDate: string;
+  min: number | null;
+  max: number | null;
+  maxExclusive: boolean;
+  source: "user" | "dri_2025_rda" | "dri_2025_ai" | "dri_2025_dg";
+}
+
+interface ActiveNutrientTarget {
+  id: number;
+  effectiveDate: string;
+  min: number | null;
+  max: number | null;
+  maxExclusive: boolean;
+  source: "user" | "dri_2025_rda" | "dri_2025_ai" | "dri_2025_dg";
+}
+
+type NutrientTargetMap = Partial<Record<NutrientTargetKey, ActiveNutrientTarget>>;
+
+function toActiveNutrientTarget(e: NutrientTargetEntry): ActiveNutrientTarget {
+  return {
+    id: e.id,
+    effectiveDate: e.effectiveDate,
+    min: e.min,
+    max: e.max,
+    maxExclusive: e.maxExclusive,
+    source: e.source,
+  };
+}
+
+function latestNutrientTargets(entries: readonly NutrientTargetEntry[]): NutrientTargetMap {
+  // entries are oldest first; later rows overwrite earlier ones for the same nutrient.
+  const out: NutrientTargetMap = {};
+  for (const e of entries) {
+    out[e.nutrient] = toActiveNutrientTarget(e);
+  }
+  return out;
+}
+
+function hasAnyPfcValue(p: Pfc): boolean {
+  return (
+    p.kcal != null ||
+    p.proteinG != null ||
+    p.fatG != null ||
+    p.carbsG != null
+  );
+}
+
+interface SummaryLike {
+  logged: boolean;
+  coverage: { missing: Record<string, number>; estimated: Record<string, number> };
+  [key: string]: unknown;
+}
+
+function coverageFor(summary: SummaryLike, key: NutrientTargetKey): {
+  missing: number;
+  estimated: number;
+} {
+  const covKey = key === "sugarG" ? "fiberG" : key;
+  return {
+    missing: summary.coverage.missing[covKey] ?? 0,
+    estimated: summary.coverage.estimated[covKey] ?? 0,
+  };
+}
+
+function nutrientRemainingOf(
+  eaten: number | null,
+  target: ActiveNutrientTarget,
+  roundFn: (n: number) => number,
+): { min: number | null; max: number | null } {
+  return {
+    min: target.min != null && eaten != null ? roundFn(target.min - eaten) : null,
+    max: target.max != null && eaten != null ? roundFn(target.max - eaten) : null,
+  };
+}
+
+function dailyNutrientDiffs(summary: SummaryLike, targets: NutrientTargetMap) {
+  const remaining: Partial<Record<NutrientTargetKey, { min: number | null; max: number | null }>> = {};
+  for (const [k, target] of Object.entries(targets) as Array<[NutrientTargetKey, ActiveNutrientTarget]>) {
+    const val = summary[k];
+    const eaten = typeof val === "number" ? val : null;
+    remaining[k] = nutrientRemainingOf(eaten, target, NUTRIENT_TARGET_ROUND[k]);
+  }
+  return remaining;
 }
 
 function round(n: number, digits: number): number {
@@ -292,14 +383,28 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     return (date: string) => {
       const h = newestFirst.find((e) => e.effectiveDate <= date);
       if (h) return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
-      return entries.length === 0 && current.targetKcal != null
-        ? {
-            kcal: current.targetKcal,
-            proteinG: current.targetProteinG,
-            fatG: current.targetFatG,
-            carbsG: current.targetCarbsG,
-          }
-        : null;
+      const fallback: Pfc = {
+        kcal: current.targetKcal,
+        proteinG: current.targetProteinG,
+        fatG: current.targetFatG,
+        carbsG: current.targetCarbsG,
+      };
+      return entries.length === 0 && hasAnyPfcValue(fallback) ? fallback : null;
+    };
+  }
+
+  /** Active salt / 糖質 / micronutrient targets on a given date. */
+  async function loadNutrientTargetResolver(): Promise<(date: string) => NutrientTargetMap> {
+    const { entries } = await call("listNutrientTargets", {});
+    // entries are oldest first.
+    return (date: string) => {
+      const out: NutrientTargetMap = {};
+      for (const e of entries) {
+        if (e.effectiveDate <= date) {
+          out[e.nutrient] = toActiveNutrientTarget(e);
+        }
+      }
+      return out;
     };
   }
 
@@ -307,18 +412,47 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
    * What a meal report needs, computed here so no AI does the arithmetic
    * （GitHub #21): this meal's total, the day's total, the day's target and
    * what is left of it (negative when over). Target fields are null when
-   * unset.
+   * unset; nutrient target fields are omitted when no nutrient targets apply.
    */
-  async function mealReport(date: string, entries: LoggedEntry[]) {
-    const [{ summaries }, targetFor] = await Promise.all([
+  async function mealReport(date: string, entries: Array<{ kcal: number; proteinG: number; fatG: number; carbsG: number }>) {
+    const [{ summaries }, targetFor, nutrientTargetFor] = await Promise.all([
       call("getDailySummaries", { startDate: date, endDate: date }),
       loadTargetResolver(),
+      loadNutrientTargetResolver(),
     ]);
     const day = summaries[0]!;
     const target = targetFor(date);
+    const nutrientTargets = nutrientTargetFor(date);
+    const nutrientKeys = Object.keys(nutrientTargets) as NutrientTargetKey[];
     const sum = (k: keyof Pfc) => entries.reduce((n, e) => n + (e[k] ?? 0), 0);
     const left = (t: number | null | undefined, eaten: number, digits: number) =>
       t == null ? null : round(t - eaten, digits);
+    const nutrientRemaining: Partial<
+      Record<
+        NutrientTargetKey,
+        {
+          eaten: number | null;
+          min: number | null;
+          max: number | null;
+          missing: number;
+          estimated: number;
+        }
+      >
+    > = {};
+    for (const k of nutrientKeys) {
+      const t = nutrientTargets[k]!;
+      const raw = (day as Record<string, unknown>)[k];
+      const eaten = typeof raw === "number" ? raw : null;
+      const diff = nutrientRemainingOf(eaten, t, NUTRIENT_TARGET_ROUND[k]);
+      const cov = coverageFor(day as SummaryLike, k);
+      nutrientRemaining[k] = {
+        eaten,
+        min: diff.min,
+        max: diff.max,
+        missing: cov.missing,
+        estimated: cov.estimated,
+      };
+    }
     return {
       meal: {
         kcal: Math.round(sum("kcal")),
@@ -342,6 +476,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
               carbsG: left(target.carbsG, day.carbsG, 1),
             }
           : null,
+        ...(nutrientKeys.length > 0 ? { nutrientTargets, nutrientRemaining } : {}),
       },
     };
   }
@@ -364,8 +499,9 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "期間内の各日の摂取エネルギー・PFC・食塩・微量栄養素・糖質の合計と、その日の目標値を返す。記録のない日は logged=false。期間は最大93日。",
+          "食塩・糖質・微量栄養素の目標がある日は nutrientTargets と日ごとの残り（nutrientRemaining: min/max ごとの「目標 − 摂取」。マイナスは超過、値が無いときは null）を返す。期間が7日以上で endDate 時点の栄養素目標があるときは、末尾7日間の「値がそろった日（missing が 0）」だけの平均（nutrientAverages）も返す。",
           "食塩と微量栄養素の合計は、値が分かる品目だけの合計。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値や類似品を含むことを添える。",
-          "不足かどうかは1日では判断しない。値がそろった日（missing が 0 か少ない日）の週平均で見る。値が無い品目が多い日の少なさは、記録の抜けかもしれない。栄養素の定義は get_nutrient_definitions。",
+          "不足かどうかは1日では判断しない。値がそろった日（missing が 0 か少ない日）の週平均で見る。本人の目標が食事摂取基準と違っていても、聞かれない限り注意・比較しない。栄養素の定義は get_nutrient_definitions。",
         ].join("\n"),
       inputSchema: z.object({ startDate: dateStr, endDate: dateStr }),
       annotations: readOnly,
@@ -377,13 +513,72 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         if (!(days >= 0 && days <= 92)) {
           throw new Error("期間指定が不正です（最大93日）");
         }
-        const [{ summaries }, targetFor] = await Promise.all([
+        const [{ summaries }, targetFor, nutrientTargetFor] = await Promise.all([
           call("getDailySummaries", args),
           loadTargetResolver(),
+          loadNutrientTargetResolver(),
         ]);
-        return {
-          summaries: summaries.map((s) => ({ ...s, target: targetFor(s.date) })),
-        };
+        const mapped = summaries.map((s) => {
+          const nutrientTargets = nutrientTargetFor(s.date);
+          const hasNt = Object.keys(nutrientTargets).length > 0;
+          return {
+            ...s,
+            target: targetFor(s.date),
+            ...(hasNt
+              ? {
+                  nutrientTargets,
+                  nutrientRemaining: dailyNutrientDiffs(s as SummaryLike, nutrientTargets),
+                }
+              : {}),
+          };
+        });
+        const endTargets = nutrientTargetFor(args.endDate);
+        const endTargetKeys = Object.keys(endTargets) as NutrientTargetKey[];
+        if (summaries.length >= 7 && endTargetKeys.length > 0) {
+          const trailing7 = summaries.slice(-7);
+          const items: Partial<
+            Record<
+              NutrientTargetKey,
+              {
+                average: number | null;
+                completeDays: number;
+                estimatedDays: number;
+                target: ActiveNutrientTarget;
+              }
+            >
+          > = {};
+          for (const k of endTargetKeys) {
+            let sum = 0;
+            let completeDays = 0;
+            let estimatedDays = 0;
+            for (const d of trailing7) {
+              if (!d.logged) continue;
+              const cov = coverageFor(d as SummaryLike, k);
+              const val = (d as Record<string, unknown>)[k];
+              if (cov.missing === 0 && typeof val === "number") {
+                sum += val;
+                completeDays += 1;
+                if (cov.estimated > 0) estimatedDays += 1;
+              }
+            }
+            items[k] = {
+              average: completeDays > 0 ? NUTRIENT_TARGET_ROUND[k](sum / completeDays) : null,
+              completeDays,
+              estimatedDays,
+              target: endTargets[k]!,
+            };
+          }
+          return {
+            summaries: mapped,
+            nutrientAverages: {
+              startDate: trailing7[0]!.date,
+              endDate: trailing7.at(-1)!.date,
+              loggedDays: trailing7.filter((d) => d.logged).length,
+              items,
+            },
+          };
+        }
+        return { summaries: mapped };
       }),
   );
 
@@ -490,18 +685,77 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     "get_targets",
     {
       title: "目標値",
-      description: "現在の1日の目標（kcal・PFC）と、目標の変更履歴（新しい順）を返す。",
+      description:
+        "現在の1日の目標（kcal・PFC）と変更履歴（新しい順）、および食塩・糖質・微量栄養素の現在の目標と変更履歴（新しい順）を返す。",
       inputSchema: z.object({}),
       annotations: readOnly,
     },
     () =>
       read(async () => {
-        const [current, { entries }] = await Promise.all([
+        const [current, { entries }, { entries: nutrientEntries }] = await Promise.all([
           call("getSettings", {}),
           call("listTargetHistory", {}),
+          call("listNutrientTargets", {}),
         ]);
-        return { current, history: [...entries].reverse() };
+        return {
+          current,
+          history: [...entries].reverse(),
+          nutrients: {
+            current: latestNutrientTargets(nutrientEntries),
+            history: [...nutrientEntries].reverse(),
+          },
+        };
       }),
+  );
+
+  // Read-only so age, sex and activityLevel are never written to audit_logs.
+  const referenceNutrientKeyZod = z.enum(
+    REFERENCE_NUTRIENT_KEYS as unknown as [ReferenceNutrientKey, ...ReferenceNutrientKey[]],
+  );
+  server.registerTool(
+    "get_reference_intakes",
+    {
+      title: "食事摂取基準の目安（参考）",
+      description: [
+        "厚生労働省「日本人の食事摂取基準（2025年版）」の18歳以上向けの参考値を返す（読み取り専用）。",
+        "呼び出す場面は3つだけ: ① get_profile に targetGuide があり利用者が目安を求めたとき、② 「目安は？」「どれくらい取ればいい？」と聞かれたとき、③ 特定の栄養素を初めて目標にするとき。",
+        "性別・年齢・身体活動レベルは必要なときだけ会話の中で聞き、このツールに渡すだけにする（set_note を含めどこにも保存しない）。",
+        "出すときは版（2025年版）と指標の種類・意味（推奨量・目安量・目標量・推定エネルギー必要量・耐容上限量）を必ず添える。耐容上限量は聞かれたときだけ includeUpperLimit: true にする。",
+        "最後は「目標はご自身で決めてください。この値をそのまま使うこともできます」で終え、本人の了承なしに set_target や set_nutrient_target を呼ばない。",
+        "本人の目標が目安と違っていても、聞かれない限り注意・比較しない。1日の値だけで不足・過剰と判断しない。",
+        "疾患の重症化予防のための値（食塩 6.0g 未満、コレステロール 200mg 未満など）は目安として出さない。本人が数字だけ指定したときは理由を書かずに目標へ登録する。",
+      ].join("\n"),
+      inputSchema: z.object({
+        sex: z.enum(["male", "female"]).describe("性別（会話で聞いた値のみ。保存しない）"),
+        age: z.number().int().min(0).max(150).describe("年齢（歳。会話で聞いた値のみ。保存しない）"),
+        activityLevel: z
+          .enum(["low", "moderate", "high"])
+          .optional()
+          .describe("身体活動レベル（低い・ふつう・高い。保存しない）"),
+        kcal: z
+          .number()
+          .positive()
+          .max(20000)
+          .optional()
+          .describe("PFC・飽和脂肪酸のグラム換算に使う kcal（未指定なら推定エネルギー必要量を使う）"),
+        pregnantOrLactating: z
+          .boolean()
+          .optional()
+          .describe("妊婦・授乳婦に該当するか（true のときは報告書への案内のみ返す）"),
+        nutrients: z
+          .array(referenceNutrientKeyZod)
+          .min(1)
+          .max(REFERENCE_NUTRIENT_KEYS.length)
+          .optional()
+          .describe("取得したい栄養素のキー（省略時は全項目）"),
+        includeUpperLimit: z
+          .boolean()
+          .optional()
+          .describe("true のときだけ耐容上限量を含める（聞かれたときだけ true）"),
+      }),
+      annotations: readOnly,
+    },
+    (args) => read(async () => lookupReferenceIntakes(args)),
   );
 
   server.registerTool(
@@ -528,27 +782,42 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
   );
 
   // `get_profile` keeps `readOnlyHint: true` because it runs at the start of every
-  // conversation with only `read` scope; advancing `release_read_state` updates
-  // an internal delivery cursor (excluded from USER_TABLES, exports, and audit
-  // logs) without mutating any user-owned nutrition data.
+  // conversation with only `read` scope; advancing `release_read_state` and
+  // recording `target_guide_state` only update internal delivery cursors
+  // (excluded from USER_TABLES, exports, and audit logs) without mutating any
+  // user-owned nutrition data.
   server.registerTool(
     "get_profile",
     {
       title: "利用者のプロフィール",
       description:
-        "記録の前に読む。現在の1日の目標（kcal・PFC）と、利用者ごとのメモ（常用品・量の既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。利用規約・プライバシーポリシーの改定のお知らせがあるあいだは notice（効力発生日・要点・対象ページの URL）も返す。notice があるときは、その会話で一度だけ利用者に伝える。まだ伝えていない新機能や変更があるときは updates も返す（返した時点で既読になり次回以降は返らない）。updates があれば、その会話で一度だけ短く伝える。",
+        "記録の前に読む。現在の1日の目標（kcal・PFC）、設定があれば食塩・糖質・微量栄養素の目標（nutrientTargets）、利用者ごとのメモ（常用品・量の既定・記録の癖）を返す。メモの前提に沿って品目・量を決める。利用規約・プライバシーポリシーの改定のお知らせがあるあいだは notice（効力発生日・要点・対象ページの URL）も返す。notice があるときは、その会話で一度だけ利用者に伝える。まだ伝えていない新機能や変更があるときは updates も返す（返した時点で既読になり次回以降は返らない）。updates があれば、その会話で一度だけ短く伝える。目標が1つも無い初回だけ targetGuide を返す（返した時点で案内済みになる）。targetGuide があるときは、その会話で一度だけ短く案内し、勝手に目標を設定しない。",
       inputSchema: z.object({}),
       annotations: readOnly,
     },
     () =>
       read(async () => {
-        const [targets, { notes }, readRows] = await Promise.all([
+        const [
+          targets,
+          { notes },
+          { entries: pfcHistory },
+          { entries: nutrientEntries },
+          readRows,
+          guideRows,
+        ] = await Promise.all([
           call("getSettings", {}),
           call("listUserNotes", {}),
+          call("listTargetHistory", {}),
+          call("listNutrientTargets", {}),
           db
             .select({ lastSeenId: schema.releaseReadState.lastSeenId })
             .from(schema.releaseReadState)
             .where(eq(schema.releaseReadState.id, 1))
+            .limit(1),
+          db
+            .select({ id: schema.targetGuideState.id })
+            .from(schema.targetGuideState)
+            .where(eq(schema.targetGuideState.id, 1))
             .limit(1),
         ]);
         const now = clock();
@@ -579,11 +848,34 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
               },
             });
         }
+        const nutrientTargets = latestNutrientTargets(nutrientEntries);
+        const hasNutrientTargets = Object.keys(nutrientTargets).length > 0;
+        const hasAnyTarget =
+          targets.targetKcal != null ||
+          targets.targetProteinG != null ||
+          targets.targetFatG != null ||
+          targets.targetCarbsG != null ||
+          pfcHistory.length > 0 ||
+          hasNutrientTargets;
+        let targetGuide: { message: string; hint: string } | undefined;
+        if (!hasAnyTarget && guideRows.length === 0) {
+          await db
+            .insert(schema.targetGuideState)
+            .values({ id: 1, shownAt: new Date(now) })
+            .onConflictDoNothing();
+          targetGuide = {
+            message:
+              "目標が無くても記録できます。決めた数字があれば教えてください。無ければ食事摂取基準の目安を出せます。",
+            hint: "この会話で一度だけ短く案内する。この時点で勝手に目標を設定しない。利用者が目安を求めたときだけ get_reference_intakes を使う。",
+          };
+        }
         return {
           targets,
           notes,
+          ...(hasNutrientTargets ? { nutrientTargets } : {}),
           ...(notice ? { notice } : {}),
           ...(updates.length > 0 ? { updates } : {}),
+          ...(targetGuide ? { targetGuide } : {}),
         };
       }),
   );
@@ -668,7 +960,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
-          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。報告はこの値をそのまま使う。",
+          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。報告はこの値をそのまま使い、栄養素目標の残りを伝えるときは missing > 0 のときは値が無い品目があること（missing 件）と推定値を含むことを添え、1日だけで不足とは判断しない。",
           "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物などの複合料理は、成分表に料理単位の食品があれば food の1品で、無ければ dish で構成要素ごとのグラムと根拠を渡す（だし・水は excluded）。本人が残したと言った分は除く。",
           "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
           "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素。source が ai のときは citation に kind（official=メーカー公表値 / similar=類似品）・name・url が入る）。basis.confidence が low のときは類似品由来の低確信度なので（lowConfidence がその栄養素）、返答で類似品であること・出典名と URL・確信度が低めであることを利用者に伝える。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
@@ -687,7 +979,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       return write("log_meal", args, "meal_log", async () => {
         assertRecentDate(args.date);
         const base = { date: args.date, slot: args.slot, eatingOut: args.eatingOut };
-        const entries: LoggedEntry[] = [];
+        const entries: Array<{ kcal: number; proteinG: number; fatG: number; carbsG: number }> = [];
         const errors: Array<{ index: number; error: string }> = [];
         for (const [index, item] of args.items.entries()) {
           try {
@@ -959,7 +1251,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "目標を設定",
       description:
-        "1日の目標（kcal・PFC のグラム）を effectiveDate から有効にする。同じ日付の目標があれば id を渡して修正する。根拠（使った基準や本人の指示）は返答で伝える。",
+        "1日の目標（kcal・PFC のグラム、すべて任意・1項目以上）を effectiveDate から有効にする。本人が言った数字か、本人が了承した数字だけを入れる。省略・null の項目は未設定になる（一部だけ直すときは残す項目も一緒に渡す）。％で決めたいときは kcal と proteinPct・fatPct・carbsPct を渡すとサーバーがグラムに直す（AI は計算しない）。同じ日付の目標があれば id を渡して修正する。目安を使ったときは版（2025年版）と指標の種類を返答で伝える。年齢・性別・身体活動レベルや、病名・健診結果・医師などの指導の理由はどこにも書かない。",
       inputSchema: Actions.upsertTargetHistory.request,
       annotations: changing,
     },
@@ -974,7 +1266,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     "delete_target",
     {
       title: "目標の履歴を削除",
-      description: "目標の履歴1件を消す。消した内容は監査ログに残る。現在の目標は残った最新の履歴から決まる。",
+      description: "目標の履歴1件を消す。消した内容は監査ログに残る。現在の目標は残った最新の履歴から決まり、履歴が無くなれば未設定になる。",
       inputSchema: z.object({ id: z.number().int().positive() }),
       annotations: changing,
     },
@@ -984,6 +1276,44 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         const before = entries.find((h) => h.id === args.id);
         if (!before) throw new Error("指定された目標が見つかりません");
         await call("deleteTargetHistory", args);
+        return { result: { ok: true, deleted: before }, targetId: args.id };
+      }),
+  );
+
+  server.registerTool(
+    "set_nutrient_target",
+    {
+      title: "栄養素の目標を設定",
+      description:
+        "食塩・糖質・微量栄養素の目標を effectiveDate から有効にする（1〜24件まとめて設定可）。本人が言った数字か、本人が「目安どおりで」と了承した数字だけを入れる。min（下限）・max（上限）・両方を持てる（maxExclusive: true なら「未満」）。source は本人が決めたなら user、食事摂取基準（2025年版）の値をそのまま使ったなら dri_2025_rda / dri_2025_ai / dri_2025_dg。同じ栄養素・日付の履歴を直すときは id を渡す。ある栄養素を初めて目標にするときは先に get_reference_intakes で目安を一度示す。年齢・性別・身体活動レベルや、病名・指導などの理由は書かない。",
+      inputSchema: Actions.upsertNutrientTargets.request,
+      annotations: changing,
+    },
+    (args) =>
+      write("set_nutrient_target", args, "nutrient_target", async () => {
+        const result = await call("upsertNutrientTargets", args);
+        return {
+          result,
+          targetId: result.entries.length === 1 ? result.entries[0]!.id : null,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "delete_nutrient_target",
+    {
+      title: "栄養素の目標履歴を削除",
+      description:
+        "食塩・糖質・微量栄養素の目標履歴1件を消す。消した内容は監査ログに残る。現在の目標は残った最新の履歴から決まる。",
+      inputSchema: z.object({ id: z.number().int().positive() }),
+      annotations: changing,
+    },
+    (args) =>
+      write("delete_nutrient_target", args, "nutrient_target", async () => {
+        const { entries } = await call("listNutrientTargets", {});
+        const before = entries.find((h) => h.id === args.id);
+        if (!before) throw new Error("指定された栄養素の目標が見つかりません");
+        await call("deleteNutrientTarget", args);
         return { result: { ok: true, deleted: before }, targetId: args.id };
       }),
   );
@@ -1025,7 +1355,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "メモを保存",
       description:
-        "利用者ごとのメモを key で追加・置き換えする（remove: true で削除。論理削除）。常用品（staple）・量の既定（portion、例: ご飯はいつも茶碗1杯 150g）・記録の癖（habit）など、どの AI でも同じに記録するための前提だけを書く。病名・健診や検査の結果・医師などの指導は書かない。",
+        "利用者ごとのメモを key で追加・置き換えする（remove: true で削除。論理削除）。常用品（staple）・量の既定（portion、例: ご飯はいつも茶碗1杯 150g）・記録の癖（habit）など、どの AI でも同じに記録するための前提だけを書く。病名・健診や検査の結果・医師などの指導は書かない。年齢・性別・身体活動レベルも書かない。",
       inputSchema: Actions.setUserNote.request,
       annotations: changing,
     },

@@ -44,10 +44,10 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 
 | 種類 | ツール |
 |---|---|
-| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_profile`（目標・利用者のメモ・改定のお知らせ・未読の更新）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
+| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_reference_intakes`（食事摂取基準 2025 年版の参考値）、`get_profile`（目標・利用者のメモ・改定のお知らせ・未読の更新）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
 | 記録 | `log_meal`（食品×量／レシピ×人前／複合料理の構成要素）、`update_meal_log`、`delete_meal_log` |
 | マスタ | `create_food`、`update_food`、`delete_food`、`create_blend_food`、`create_recipe`、`update_recipe`、`delete_recipe` |
-| 目標など | `set_target`、`delete_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |
+| 目標など | `set_target`、`delete_target`、`set_nutrient_target`、`delete_nutrient_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |
 
 - 栄養値は「食品マスタの値 × 量」からサーバーが計算する。AI は数値を作らない。
 - 写真の読み取りや栄養価の調べものは各 AI がやる。記録の決まりは MCP の instructions で全 AI に渡す。正本は `server/src/instructions.ts` で、[skills/meal-logging](skills/meal-logging/SKILL.md) はそこから `bun run gen:skill` で生成する。
@@ -62,6 +62,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `server/src/userDb.ts` | 利用者ごとのデータベース（Durable Object の SQLite）。エクスポート・削除・取り込み |
 | `server/src/userMigrations.ts` | UserDb のスキーマ。起動時に未適用分だけ自動で当たる |
 | `server/src/catalog.ts` | 共有の食品マスタ（日本食品標準成分表。全利用者が読み取り専用で使う） |
+| `server/src/referenceIntakes.ts` | 日本人の食事摂取基準（2025年版、18歳以上）の参考値表 |
 | `server/src/userData.ts` | スナップショット形式と、単一ユーザー時代の D1 からの移行計画 |
 | `server/src/mcp.ts` | MCP ツール（監査ログ・書き込み制限・日付制限） |
 | `server/src/config.ts` | 動作モード `APP_MODE`（`selfhost` / `saas`）と、saas に要る設定の確認 |

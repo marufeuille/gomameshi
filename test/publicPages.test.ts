@@ -250,6 +250,7 @@ describe("public pages in saas mode", () => {
       expect(html).toContain(`<strong>${rev.date}</strong>: ${rev.summary}`);
     }
     expect(html).toContain("メールアドレス・氏名は取得・保存しません");
+    expect(html).toContain("目標（PFC・栄養素）");
     expect(html).toContain("HMAC-SHA256");
     expect(html).toContain("要配慮個人情報は取得・保存しません");
     expect(html).toContain("Cloudflare");
@@ -539,9 +540,15 @@ describe("legal revision notice", () => {
     expect(privacyOnly?.documents).toEqual([LEGAL_DOCUMENTS.privacy]);
   });
 
-  it("shows no legal-notice banner by default when LEGAL_REVISION_NOTICE is null", async () => {
-    expect(LEGAL_REVISION_NOTICE).toBeNull();
-    const lpHtml = await (await call("/")).text();
+  it("configures the GOMA-285 privacy revision notice and hides the banner when null", async () => {
+    expect(LEGAL_REVISION_NOTICE).toEqual({
+      effectiveDate: "2026-12-19",
+      targets: ["privacy"],
+      summary:
+        "食塩・微量栄養素などの目標保存への対応に伴い、取得・保存する情報の「目標 PFC」を「目標（PFC・栄養素）」に改定しました。",
+    });
+    const nullProvider = createProviderWithNotice(null, () => Date.parse("2026-12-19T12:00:00+09:00"));
+    const lpHtml = await (await callProvider(nullProvider, "/")).text();
     expect(lpHtml).not.toContain('class="notice-box legal-notice"');
 
     const r = await signInWithGoogle(env.DB, PEPPER, `notice-default-${crypto.randomUUID()}`);
@@ -549,8 +556,16 @@ describe("legal revision notice", () => {
     const { setCookie } = await createSession(env.DB, r.account.id);
     const cookie = setCookie.split(";")[0]!;
 
-    const accountHtml = await (await call("/account", { headers: { cookie } })).text();
+    const accountHtml = await (await callProvider(nullProvider, "/account", { headers: { cookie } })).text();
     expect(accountHtml).not.toContain('class="notice-box legal-notice"');
+
+    const activeProvider = createProviderWithNotice(
+      LEGAL_REVISION_NOTICE,
+      () => Date.parse("2026-12-19T12:00:00+09:00"),
+    );
+    const lpActive = await (await callProvider(activeProvider, "/")).text();
+    expect(lpActive).toContain('class="notice-box legal-notice"');
+    expect(lpActive).toContain("目標（PFC・栄養素）");
   });
 
   it("shows the configured notice on / and /account before and after the effective date, then hides it", async () => {

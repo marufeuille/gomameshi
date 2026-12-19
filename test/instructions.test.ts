@@ -8,9 +8,9 @@ describe("meal-logging rules", () => {
   });
 
   it("keeps the instructions short, since every MCP session sends them", () => {
-    // 1,546 characters before GitHub #22; tool-specific steps live in the
-    // tool descriptions instead.
-    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(900);
+    // 1,546 characters before GitHub #22; raised from 900 to 1,050 in GOMA-285
+    // for user-chosen target & no-saved-demographics rules.
+    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(1050);
   });
 
   it("says when to record at once and when to confirm first (GitHub #20)", () => {
@@ -19,11 +19,13 @@ describe("meal-logging rules", () => {
   });
 
   it("tells the AI to relay get_profile notice and updates once per conversation", () => {
-    expect(INSTRUCTIONS).toMatch(/notice.*updates.*その会話で一度だけ/);
+    expect(INSTRUCTIONS).toMatch(/notice.*updates.*targetGuide.*その会話で一度だけ/);
   });
 
-  it("never asks for sensitive health information", () => {
+  it("never asks for sensitive health information or saves demographics", () => {
     expect(INSTRUCTIONS).toContain("病名・健診や検査の結果・医師などの指導や診療の内容は、どのツールの引数にも書かない");
+    expect(INSTRUCTIONS).toContain("年齢・性別・身体活動レベル");
+    expect(INSTRUCTIONS).toContain("get_reference_intakes");
   });
 
   it("prioritizes the composition table and decomposition before official/similar web lookup", () => {

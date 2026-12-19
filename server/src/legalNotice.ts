@@ -46,7 +46,12 @@ export interface LegalRevisionNotice {
  * };
  * ```
  */
-export const LEGAL_REVISION_NOTICE: LegalRevisionNotice | null = null;
+export const LEGAL_REVISION_NOTICE: LegalRevisionNotice | null = {
+  effectiveDate: "2026-12-19",
+  targets: ["privacy"],
+  summary:
+    "食塩・微量栄養素などの目標保存への対応に伴い、取得・保存する情報の「目標 PFC」を「目標（PFC・栄養素）」に改定しました。",
+};
 
 const ISO_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 

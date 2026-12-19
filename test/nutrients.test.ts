@@ -187,12 +187,12 @@ describe("nutrient definitions", () => {
   });
 
   it("adds the new nutrient columns and source kind in append-only migrations", () => {
-    const m = USER_MIGRATIONS.find((x) => x.tag === "0004_more_nutrients_and_sources");
-    expect(m).toBeDefined();
-    expect(m!.statements.join("\n")).toContain("ALTER TABLE meal_logs ADD COLUMN nutrient_basis TEXT");
-    const m5 = USER_MIGRATIONS.at(-1)!;
-    expect(m5.tag).toBe("0005_food_source_kind");
-    expect(m5.statements).toEqual(["ALTER TABLE foods ADD COLUMN source_kind TEXT"]);
+    const i4 = USER_MIGRATIONS.findIndex((x) => x.tag === "0004_more_nutrients_and_sources");
+    const i5 = USER_MIGRATIONS.findIndex((x) => x.tag === "0005_food_source_kind");
+    expect(i4).toBeGreaterThanOrEqual(0);
+    expect(USER_MIGRATIONS[i4]!.statements.join("\n")).toContain("ALTER TABLE meal_logs ADD COLUMN nutrient_basis TEXT");
+    expect(i5).toBeGreaterThan(i4);
+    expect(USER_MIGRATIONS[i5]!.statements).toEqual(["ALTER TABLE foods ADD COLUMN source_kind TEXT"]);
   });
 });
 
