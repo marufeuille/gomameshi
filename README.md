@@ -95,6 +95,8 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `docs/release-check.md` | 本番リリースチェックと評価パック（`schemaVersion: 1`）の手順 |
 | `scripts/eval-workflow.ts` | 実 AI クライアント向け記録ワークフロー評価パックの CLI（`bun run eval:workflow`） |
 | `scripts/evalWorkflow.ts` | 評価パックの 9 シナリオ定義・自動検証・パック合算・プロンプト生成ロジック |
+| `scripts/eval-auto.ts` | Gemini API で 8 シナリオを自動実行し採点 JSON を出す CLI（`bun run eval:auto`） |
+| `scripts/evalAuto.ts` | `eval-auto.ts` 用の Gemini マルチターン・スキーマ変換・パック変換ロジック |
 | `docs/ai-workflow-eval.md` | 評価パック（GOMA-270）の実行・初期化・採点ルーブリック手順 |
 | `scripts/gen-changelog.ts` | `server/src/releaseNotes.ts` から `CHANGELOG.md` を生成（`bun run gen:changelog`） |
 | `scripts/restore-control-sql.ts` | R2 の管理用 D1 JSON バックアップからリストア SQL を生成 |

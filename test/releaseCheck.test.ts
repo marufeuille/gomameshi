@@ -276,7 +276,7 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     expect(included.map((i) => i.id)).toEqual(["pack.ai-workflow-eval"]);
   });
 
-  it("triggers diff rules, skips package.json-only dependencies, and emits implemented ai-workflow-eval pack", () => {
+  it("triggers diff rules, skips package.json-only dependencies, and folds userMigrations into dev-mcp-smoke alongside ai-workflow-eval", () => {
     const items = buildPreDiffAndPackChecks({
       changedFiles: [
         "drizzle-control/0005_new.sql",
@@ -297,7 +297,7 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     });
     const ids = items.map((i) => i.id);
     expect(ids).toContain("config.d1-migrations");
-    expect(ids).toContain("config.userdb-migrations");
+    expect(ids).not.toContain("config.userdb-migrations");
     expect(ids).toContain("config.public-pages");
     expect(ids).toContain("config.release-notes-needed");
     expect(ids).toContain("config.billing");
@@ -310,9 +310,40 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
       doc: "docs/ai-workflow-eval.md",
     });
     expect(ids).toContain("pack.dev-mcp-smoke");
+    expect(items.find((i) => i.id === "pack.dev-mcp-smoke")?.okCriteria).toContain(
+      "DB 移行確認",
+    );
     expect(items.find((i) => i.id === "config.public-pages")?.detail).toContain(
       "https://dev.example.app/updates",
     );
+  });
+
+  it("treats ai-workflow-eval with skip (e.g. S03) as passed and keeps existing-account check when userMigrations changed", () => {
+    const evalWithSkip = makePack({
+      items: [
+        { id: "s01", title: "S01", status: "pass" },
+        { id: "s03", title: "S03", status: "skip" },
+      ],
+    });
+    const withoutMigration = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/instructions.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [evalWithSkip],
+    });
+    expect(withoutMigration.map((i) => i.id)).not.toContain("pack.dev-mcp-smoke");
+
+    const withMigration = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/userMigrations.ts", "server/src/instructions.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [evalWithSkip],
+    });
+    const smoke = withMigration.find((i) => i.id === "pack.dev-mcp-smoke");
+    expect(smoke).toBeDefined();
+    expect(smoke?.title).toContain("既存アカウント");
   });
 
   it("triggers config.dependencies on bun.lock changes", () => {
@@ -871,29 +902,40 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
 
     const slack = formatSlackMessage(report);
     expect(slack.startsWith(":x:")).toBe(true);
-    expect(slack).toContain("• NG: 確認 0 &lt;x&gt; &amp; y");
-    expect(slack).toContain("• 確認: 確認 1 &lt;x&gt; &amp; y");
+    expect(slack).toContain("*NG（修正が必要）:*");
+    expect(slack).toContain("• *確認 0 &lt;x&gt; &amp; y*");
+    expect(slack).toContain("*あなたが手でやること（未完了）:*");
+    expect(slack).toContain("• *確認 1 &lt;x&gt; &amp; y*");
     expect(slack).not.toContain("確認 6"); // optional manual omitted in Slack
-    expect(slack).toContain("...他 1 件");
     expect(slack).toContain("<https://github.com/example/gomameshi/actions/runs/123|詳細（Linear 起票用テンプレあり）>");
     expect(slack).toContain("<https://github.com/example/gomameshi/compare/abcdef1...1234567|差分>");
     expect(slack).not.toContain("本番デプロイ");
   });
 
-  it("folds auto checks when clean, uses warning for needs-review, and shows deploy link on Slack", () => {
+  it("folds auto checks when clean, uses warning for needs-review, and shows okCriteria on Slack", () => {
     const manualOnly = makeReport({
       items: [
         { id: "p1", title: "HTTP", category: "http", status: "pass" },
-        { id: "m1", title: "手動確認", category: "pack", status: "manual", required: true },
+        {
+          id: "m1",
+          title: "公開ページを目視",
+          category: "config",
+          status: "manual",
+          required: true,
+          okCriteria: "dev の /updates が崩れず出ていれば OK",
+        },
         { id: "m2", title: "任意確認", category: "config", status: "manual", required: false },
       ],
     });
     const manualMd = formatMarkdownReport(manualOnly);
     expect(manualMd).toContain(":warning: 自動チェックは OK（確認 1 件）");
+    expect(manualMd).toContain("dev の /updates が崩れず出ていれば OK");
     expect(manualMd).toContain("<details>\n<summary>自動チェック結果");
     expect(manualMd).not.toContain("Linear チケット起票用テンプレート");
     const manualSlack = formatSlackMessage(manualOnly);
     expect(manualSlack.startsWith(":warning:")).toBe(true);
+    expect(manualSlack).toContain("手動確認 1 件");
+    expect(manualSlack).toContain("• *公開ページを目視* — dev の /updates が崩れず出ていれば OK");
     expect(manualSlack).toContain("<https://github.com/example/gomameshi/actions/workflows/ci.yml|本番デプロイ>");
     expect(manualSlack).not.toContain("任意確認");
 

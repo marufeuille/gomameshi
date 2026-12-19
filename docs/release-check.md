@@ -73,7 +73,7 @@ bun run release:check -- --phase post
 | 変更パス | チェック項目 | 必須 |
 | --- | --- | --- |
 | `drizzle-control/` | 管理用 D1 マイグレーション確認 | 必須 |
-| `server/src/userMigrations.ts` | UserDb マイグレーション確認 | 必須 |
+| `server/src/userMigrations.ts` | （`dev で AI クライアントから 1 回試す` に統合。自動評価パック通過時も既存アカウント確認を残す） | 必須 |
 | `server/src/publicPages.ts`, `articles.ts`, `legalNotice.ts`, `styles.ts`, `html.ts`, `heroImageData.ts` | 公開ページ表示確認（`releaseNotes.ts` と両方変更時は 1 行に統合） | 必須 |
 | `server/src/releaseNotes.ts`, `CHANGELOG.md` | リリースノート確認（`publicPages.ts` 等と両方変更時は 1 行に統合） | 必須 |
 | `server/src/`（`releaseNotes.ts` 未変更時） | リリースノート追記要否の確認 | 任意 |
@@ -81,7 +81,7 @@ bun run release:check -- --phase post
 | `server/src/oauth.ts`, `saasAuth.ts`, `google.ts`, `session.ts`, `turnstile.ts`, `accountRoutes.ts`, `access.ts` | 認証・アカウント確認 | 必須 |
 | `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認 | 必須 |
 | `bun.lock` | 依存パッケージ更新確認 | 任意 |
-| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（手順: [docs/ai-workflow-eval.md](ai-workflow-eval.md)） | 必須 |
+| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（Actions の `run_ai_eval: true` かつ `GEMINI_API_KEY` 設定時は `bun scripts/eval-auto.ts` で 8 シナリオ自動評価。手順: [docs/ai-workflow-eval.md](ai-workflow-eval.md)） | 必須 |
 
 ## 評価パックの追加・取り込み
 
@@ -127,7 +127,7 @@ bun run release:check -- --phase pre --pack /tmp/pack.json
 - `items[].id`: パック内で一意
 - `--pack` で指定した `packId` が対象パック（例: `ai-workflow-eval`）と一致すると、既定の `MANUAL` プレースホルダーは結果 JSON の各項目に置き換わります
 - `--include-pack` / `--include-all-packs` で明示指定した場合や、`implemented: true` に変更したパックは単独の `MANUAL` 項目として出力されます
-- `ai-workflow-eval` の全項目が `pass` のときは、常設の `dev で AI クライアントから 1 回記録・参照を試す` を自動的に省略します
+- `ai-workflow-eval` が取り込まれており、`pass` が 1 件以上かつ全項目が `pass` または `skip`（Web 検索必須の S03 など）のときは、`dev で AI クライアントから 1 回試す` を自動的に省略します（`server/src/userMigrations.ts` に変更がある場合は「既存アカウントでの 1 回確認」に切り替えて残します）
 - 未登録の `packId` を渡した場合も、そのままチェック結果に合流します
 
 ### 新しいパックを登録する
