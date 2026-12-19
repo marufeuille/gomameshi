@@ -226,7 +226,7 @@ rsvg-convert -w 800 docs/ai-workflow-eval/fixtures/s05-nutrition-label.svg -o do
 3. ツール返り値の動的ヒント: 状態依存の注意（`missing` 件数、推定値・類似品、初回案内、`notice` など）。
 4. バリデーション / サーバー計算（`server/src/actions.ts` など）: 機械的に弾ける不正入力やスキーマ不備。
 
-将来、API 経由の自動マルチターン評価ハーネスを導入する場合は、`.github/workflows/release-check.yml` 内で同じ `schemaVersion: 1` の結果 JSON を生成し、`bun scripts/release-check.ts --pack <file.json>` に渡すことでそのままリリーステストへ組み込めます。
+将来、API 経由の自動マルチターン評価ハーネスを導入する場合は、`.github/workflows/release.yml` 内で同じ `schemaVersion: 1` の結果 JSON を生成し、`bun scripts/release-check.ts --pack <file.json>` に渡すことでそのままリリーステストへ組み込めます。
 
 ### Gemini 自動実行ランナー（`bun run eval:auto`）
 
@@ -254,4 +254,4 @@ GEMINI_API_KEY=... bun run eval:auto -- \
 - `FAIL` または `MANUAL` となったシナリオの会話・ツール呼び出しトレース（シークレット・`Bearer` トークンはマスク済み。`--trace-all` 指定時は全実行シナリオを出力）
 - パック JSON の `summary` フィールドにも合計トークン数・概算コストの 1 行要約が入り、Release Check の「取り込んだ評価パック」欄に表示されます（毎回の実測スコアや金額はリポジトリへコミットしないでください）
 
-GitHub Actions の **Release Check** では、`run_ai_eval`（既定 `true`）かつ `GEMINI_API_KEY` が設定されているときに自動実行されます。`ai_eval_model` 入力で評価用 Gemini モデルを切り替えられます（空欄なら既定 `gemini-helium`）。
+GitHub Actions の **Release** では、`run_ai_eval`（既定 `true`）かつ `GEMINI_API_KEY` が設定されているときに自動実行されます。`ai_eval_model` 入力で評価用 Gemini モデルを切り替えられます（空欄なら既定 `gemini-helium`）。

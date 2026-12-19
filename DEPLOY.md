@@ -4,14 +4,13 @@
 
 1. PR を出すと CI（typecheck・テスト）が走る
 2. `main` にマージすると、CI のあと `deploy-dev` ジョブが **dev**（Worker `gomameshi-dev`）にデプロイする
-3. 本番前に GitHub Actions → **Release Check** を手動実行し、差分チェック・`dev` スモーク・必要な評価パックを確認する（詳細は [docs/release-check.md](docs/release-check.md)）
-4. **本番**（Worker `gomameshi`）へは手動でだけ出す: GitHub の Actions → CI →「Run workflow」で `target` に `production` を選ぶ（デプロイ直後に本番スモークが自動で走る）
+3. **本番**（Worker `gomameshi`）へは GitHub Actions → **Release** を手動実行し、`check` と事前チェック（差分・`dev` スモーク・必要な評価パック）を通過させたあと、`production` Environment を承認（**Approve and deploy**）して出す（デプロイ直後に本番スモークが自動で走る。非常口や事前チェックのみの実行は [docs/release-check.md](docs/release-check.md)）
 
 ## 環境
 
 | 環境 | Worker | 設定 | URL | デプロイ |
 |---|---|---|---|---|
-| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル（`APP_MODE=saas`） | `https://gomameshi.app` | 手動（`target: production`） |
+| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル（`APP_MODE=saas`） | `https://gomameshi.app` | 手動（`Release` ワークフロー＋`production` 承認） |
 | dev | `gomameshi-dev` | `wrangler.jsonc` の `env.dev`（`APP_MODE=saas`） | `https://dev.gomameshi.app` | `main` へのマージで自動 |
 
 dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ごとに別なので、dev から本番のデータには触れない。dev のデータは使い捨てでよい。
@@ -57,7 +56,7 @@ dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ご
 | `selfhost`（既定。未設定・空も同じ） | 持ち主1人（Workers Free プラン可） | Cloudflare Access | UserDb `selfhost` 1つ |
 | `saas` | Google でサインインした人 | Google ログイン＋ブラウザのセッション | 利用者ごとの UserDb ＋ 管理用 D1（`DB`） |
 
-それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` はトップレベル（本番）も `env.dev` も `saas` の設定（本番へのデプロイは手動の `target: production` だけなので、`main` にマージしただけでは本番には出ない）。セルフホストで使う場合は、トップレベルの `APP_MODE` を `"selfhost"` に戻す。以下、「saas モードで動かす」まではセルフホストの手順。
+それ以外の値のあいだは、同意画面も `/mcp` も全員を断る。このリポジトリの `wrangler.jsonc` はトップレベル（本番）も `env.dev` も `saas` の設定（本番へのデプロイは `Release` ワークフローの手動実行と `production` 承認だけなので、`main` にマージしただけでは本番には出ない）。セルフホストで使う場合は、トップレベルの `APP_MODE` を `"selfhost"` に戻す。以下、「saas モードで動かす」まではセルフホストの手順。
 
 2つのモードで同じ KV（`OAUTH_KV`）を使い回さない（モードを切り替えるときは KV も分ける）。
 
@@ -76,7 +75,7 @@ API トークンの権限:
 
 #### Dependabot 自動対応ワークフロー（任意）
 
-`.github/workflows/dependabot-automerge.yml` を使う場合のみ設定します（未設定ならワークフローはスキップされます）。本番デプロイ（`target=production`）はこのワークフローから実行しません。
+`.github/workflows/dependabot-automerge.yml` を使う場合のみ設定します（未設定ならワークフローはスキップされます）。本番デプロイはこのワークフローから実行しません。
 
 | 名前 | 中身 |
 |---|---|
@@ -84,9 +83,14 @@ API トークンの権限:
 | `GEMINI_API_KEY` | Google AI Studio の API キー（major 更新の破壊的変更レビューおよび CI / audit 失敗ログ要約に使用。未設定の場合、major 更新 PR は安全側で保留になります） |
 | `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL（マージ・保留・エラー時のみ通知。未設定なら通知しません） |
 
-#### リリースチェック（任意）
+#### リリース（`.github/workflows/release.yml`）
 
-`.github/workflows/release-check.yml` と本番デプロイ後スモークで使います（未設定でもチェック自体は動作します）。
+GitHub の **Settings → Environments → `production`** を作成し、以下を設定することを推奨します。
+
+- Required reviewers: 本番デプロイを承認できる人（1 人運用なら `Prevent self-review` は OFF）
+- Deployment branches and tags: `main` ブランチのみ
+
+以下は `.github/workflows/release.yml` の事前チェックと本番デプロイ後スモークで使います（未設定でもチェック自体は動作します）。
 
 | 名前 | 中身 |
 |---|---|

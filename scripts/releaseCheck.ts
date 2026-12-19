@@ -114,6 +114,8 @@ export interface ReleaseCheckReport {
   readonly changedFiles: readonly string[];
   readonly items: readonly ReleaseCheckItem[];
   readonly loadedPacks: readonly LoadedPackMeta[];
+  readonly approvalPending?: boolean;
+  readonly emergencyReason?: string | null;
 }
 
 export interface ReportSummary {
@@ -285,12 +287,12 @@ export function resolveDocUrl(
 
 export function buildRepoLinks(
   report: Pick<ReleaseCheckReport, "repo" | "serverUrl" | "baseSha" | "headSha">,
-): { compareUrl: string | null; ciWorkflowUrl: string | null } {
+): { compareUrl: string | null; releaseWorkflowUrl: string | null } {
   if (!report.repo || !isSafeRepo(report.repo)) {
-    return { compareUrl: null, ciWorkflowUrl: null };
+    return { compareUrl: null, releaseWorkflowUrl: null };
   }
   const base = safeGitHubBase(report.serverUrl);
-  const ciWorkflowUrl = `${base}/${report.repo}/actions/workflows/ci.yml`;
+  const releaseWorkflowUrl = `${base}/${report.repo}/actions/workflows/release.yml`;
   let compareUrl: string | null = null;
   if (
     report.baseSha &&
@@ -301,7 +303,7 @@ export function buildRepoLinks(
   ) {
     compareUrl = `${base}/${report.repo}/compare/${report.baseSha.slice(0, 7)}...${report.headSha.slice(0, 7)}`;
   }
-  return { compareUrl, ciWorkflowUrl };
+  return { compareUrl, releaseWorkflowUrl };
 }
 
 export function formatJstTimestamp(iso: string): string {
@@ -1775,10 +1777,13 @@ function verdictHeadline(
 export function formatMarkdownReport(report: ReleaseCheckReport): string {
   const summary = summarizeReport(report);
   const verdict = computeVerdict(report);
-  const { compareUrl, ciWorkflowUrl } = buildRepoLinks(report);
-  const ciLink = ciWorkflowUrl
-    ? `[CI ワークフロー](${ciWorkflowUrl})`
-    : "Actions → CI";
+  const { compareUrl, releaseWorkflowUrl } = buildRepoLinks(report);
+  const releaseLink = releaseWorkflowUrl
+    ? `[Release ワークフロー](${releaseWorkflowUrl})`
+    : "Actions → Release";
+  const runLink = report.runUrl
+    ? `[この実行](${report.runUrl})`
+    : "この実行";
   const phaseLabel =
     report.phase === "pre" ? "本番リリース前チェック" : "本番デプロイ後スモーク";
 
@@ -1789,13 +1794,17 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
         nextAction = "下の NG 項目を修正して `main` へマージしてください。";
         break;
       case "needs-review":
-        nextAction = `下の ${summary.requiredManual} 件を確認したら、${ciLink} で \`target: production\` を実行してください。`;
+        nextAction = report.approvalPending
+          ? `下の ${summary.requiredManual} 件を確認したら、${runLink} の **Review deployments** から \`production\` を承認（Approve and deploy）してください。`
+          : `下の ${summary.requiredManual} 件を確認したら、${releaseLink} を実行して \`production\` を承認してください。`;
         break;
       case "no-changes":
         nextAction = "本番へ出す変更はありません。";
         break;
       case "ready":
-        nextAction = `${ciLink} で \`target: production\` を実行できます。`;
+        nextAction = report.approvalPending
+          ? `${runLink} の **Review deployments** から \`production\` を承認（Approve and deploy）できます。`
+          : `${releaseLink} を実行して \`production\` を承認できます。`;
         break;
     }
   } else {
@@ -1830,6 +1839,12 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
     `- **対象**: ${headText}${diffSuffix}`,
     `- **環境**: \`${report.environment}\` (${report.origin}) / 最新リリースノート: ${releaseText} / ${formatJstTimestamp(report.generatedAt)}`,
   ];
+  const emergencyReason = report.emergencyReason?.trim();
+  if (report.phase === "post" && emergencyReason) {
+    lines.push(
+      `- **非常口（リリースチェック省略）**: ${truncateText(emergencyReason, 200)}`,
+    );
+  }
 
   const failItems = report.items.filter((item) => item.status === "fail");
   const requiredManualItems = report.items.filter(
@@ -1984,7 +1999,7 @@ function truncateText(text: string, maxChars: number): string {
 export function formatSlackMessage(report: ReleaseCheckReport): string {
   const summary = summarizeReport(report);
   const verdict = computeVerdict(report);
-  const { compareUrl, ciWorkflowUrl } = buildRepoLinks(report);
+  const { compareUrl, releaseWorkflowUrl } = buildRepoLinks(report);
 
   let icon: string;
   let heading: string;
@@ -2052,6 +2067,12 @@ export function formatSlackMessage(report: ReleaseCheckReport): string {
       : `自動チェック OK ${autoPass} 件`,
   );
   lines.push(meta.join(" / "));
+  const emergencyReason = report.emergencyReason?.trim();
+  if (report.phase === "post" && emergencyReason) {
+    lines.push(
+      `:rotating_light: *非常口（リリースチェック省略）*: ${escapeSlackText(truncateText(emergencyReason, 160))}`,
+    );
+  }
 
   const failItems = report.items.filter((item) => item.status === "fail");
   const requiredManualItems = report.items.filter(
@@ -2084,7 +2105,13 @@ export function formatSlackMessage(report: ReleaseCheckReport): string {
   }
 
   const slackLinks: string[] = [];
-  if (report.runUrl) {
+  const showApprovalLink =
+    report.phase === "pre" &&
+    verdict !== "blocked" &&
+    verdict !== "no-changes";
+  if (report.approvalPending && showApprovalLink && report.runUrl) {
+    slackLinks.push(`<${report.runUrl}|確認・本番デプロイ承認>`);
+  } else if (report.runUrl) {
     const label =
       autoFail > 0 ? "詳細（Linear 起票用テンプレあり）" : "詳細";
     slackLinks.push(`<${report.runUrl}|${label}>`);
@@ -2092,13 +2119,8 @@ export function formatSlackMessage(report: ReleaseCheckReport): string {
   if (report.phase === "pre" && compareUrl) {
     slackLinks.push(`<${compareUrl}|差分>`);
   }
-  if (
-    report.phase === "pre" &&
-    ciWorkflowUrl &&
-    verdict !== "blocked" &&
-    verdict !== "no-changes"
-  ) {
-    slackLinks.push(`<${ciWorkflowUrl}|本番デプロイ>`);
+  if (showApprovalLink && (!report.approvalPending || !report.runUrl) && releaseWorkflowUrl) {
+    slackLinks.push(`<${releaseWorkflowUrl}|本番リリース>`);
   }
   if (slackLinks.length > 0) {
     lines.push(slackLinks.join(" | "));

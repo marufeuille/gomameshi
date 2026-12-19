@@ -128,7 +128,7 @@
     // "selfhost"（Cloudflare Access の持ち主1人だけ）か "saas"（Google でサインインした誰でも）。
     // 未設定・空は "selfhost"。それ以外の値のあいだは、同意画面も /mcp も全員を断る。
     // "saas" で使う D1（DB）とシークレットは DEPLOY.md を参照。
-    // 本番は "saas"。本番へのデプロイは Actions の手動実行（target: production）だけなので、
+    // 本番は "saas"。本番へのデプロイは Release ワークフローの手動実行＋production 承認だけなので、
     // この値を main にマージしても、その操作をするまで本番には出ない。
     "APP_MODE": "saas",
     // MCP クライアントがつなぐ URL。トークンはこのリソース宛てにだけ発行する。

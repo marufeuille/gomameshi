@@ -20,7 +20,7 @@ permissions:
 
 # third-party action は ci.yml と同じく full commit SHA で固定する。
 # シークレットはジョブレベル env: に置かず、必要なステップにだけ付ける。
-# 本番デプロイ（target=production）はこのワークフローから実行しない。
+# 本番デプロイはこのワークフローから実行しない（.github/workflows/release.yml を使用）。
 jobs:
   automerge:
     runs-on: ubuntu-latest

@@ -905,7 +905,7 @@ export function formatSlackMessage(report: BatchReport): string {
       `• Security audit: ${mv.auditConclusion ?? "unknown"}${mv.auditUrl ? ` (<${mv.auditUrl}|詳細>)` : ""}`,
     );
     if (merged.length > 0 && mv.ok) {
-      lines.push("• 本番反映が必要な場合は GitHub Actions → CI → Run workflow (`target=production`) を手動実行してください。");
+      lines.push("• 本番反映が必要な場合は GitHub Actions → Release → Run workflow を手動実行し、`production` を承認してください。");
     }
   }
 

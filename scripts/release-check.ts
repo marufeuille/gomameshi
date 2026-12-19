@@ -7,7 +7,7 @@
 //     [--pack <file.json> ...] [--include-pack <id> ...] [--include-all-packs]
 //     [--skip-http] [--skip-ci] [--wait-seconds <n>] [--retries <n>]
 //     [--retry-delay-ms <n>] [--format markdown|json] [--json-out <path>]
-//     [--notify-slack] [--strict-manual]
+//     [--notify-slack] [--strict-manual] [--approval-pending] [--emergency-reason <text>]
 //
 // Env:
 //   GH_TOKEN / GITHUB_TOKEN        GitHub token for `gh` (auto-detecting base SHA & CI status)
@@ -73,6 +73,8 @@ Options:
   --json-out <path>              Write full JSON report to file
   --notify-slack                 Post summary to SLACK_WEBHOOK_URL if set
   --strict-manual                Exit non-zero when required manual items remain
+  --approval-pending             Indicate production approval is pending on this run
+  --emergency-reason <text>      Record reason when pre-release check was bypassed
   -h, --help                     Show this help`;
 
 function fail(message: string): never {
@@ -102,6 +104,8 @@ interface CliArgs {
   jsonOut: string | null;
   notifySlack: boolean;
   strictManual: boolean;
+  approvalPending: boolean;
+  emergencyReason: string | null;
 }
 
 function parseNonNegativeInt(raw: string, flag: string): number {
@@ -141,6 +145,8 @@ function parseArgs(argv: string[]): CliArgs {
   let jsonOut: string | null = null;
   let notifySlack = false;
   let strictManual = false;
+  let approvalPending = false;
+  let emergencyReason: string | null = null;
 
   const takeValue = (idx: number, flag: string): string => {
     const next = argv[idx];
@@ -209,6 +215,11 @@ function parseArgs(argv: string[]): CliArgs {
       notifySlack = true;
     } else if (arg === "--strict-manual") {
       strictManual = true;
+    } else if (arg === "--approval-pending") {
+      approvalPending = true;
+    } else if (arg === "--emergency-reason") {
+      const val = takeValue(++i, arg).trim();
+      emergencyReason = val || null;
     } else {
       fail(`unknown option: ${arg}`);
     }
@@ -236,6 +247,8 @@ function parseArgs(argv: string[]): CliArgs {
     jsonOut,
     notifySlack,
     strictManual,
+    approvalPending,
+    emergencyReason,
   };
 }
 
@@ -316,33 +329,35 @@ function fetchWorkflowJobs(repo: string, runId: number): RawWorkflowJob[] | null
 }
 
 function detectLatestProductionDeploySha(repo: string): string | null {
-  const res = runCmd(
-    [
-      "gh",
-      "api",
-      `repos/${repo}/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&status=success&per_page=20`,
-    ],
-    ghEnv(),
-  );
-  if (!res.ok) {
-    console.error(`Warning: failed to query ci.yml runs: ${res.stderr.trim()}`);
-    return null;
-  }
-  let runs: RawWorkflowRun[] = [];
-  try {
-    const parsed = JSON.parse(res.stdout) as { workflow_runs?: RawWorkflowRun[] };
-    runs = Array.isArray(parsed.workflow_runs) ? parsed.workflow_runs : [];
-  } catch {
-    return null;
-  }
+  for (const workflowFile of ["release.yml", "ci.yml"]) {
+    const res = runCmd(
+      [
+        "gh",
+        "api",
+        `repos/${repo}/actions/workflows/${workflowFile}/runs?event=workflow_dispatch&branch=main&status=success&per_page=20`,
+      ],
+      ghEnv(),
+    );
+    if (!res.ok) {
+      console.error(`Warning: failed to query ${workflowFile} runs: ${res.stderr.trim()}`);
+      continue;
+    }
+    let runs: RawWorkflowRun[] = [];
+    try {
+      const parsed = JSON.parse(res.stdout) as { workflow_runs?: RawWorkflowRun[] };
+      runs = Array.isArray(parsed.workflow_runs) ? parsed.workflow_runs : [];
+    } catch {
+      continue;
+    }
 
-  const withJobs: Array<{ headSha: string; jobs: RawWorkflowJob[] }> = [];
-  for (const run of runs) {
-    const jobs = fetchWorkflowJobs(repo, run.id);
-    if (!jobs) continue;
-    withJobs.push({ headSha: run.head_sha, jobs });
-    const found = selectLatestProductionDeploySha(withJobs);
-    if (found) return found;
+    const withJobs: Array<{ headSha: string; jobs: RawWorkflowJob[] }> = [];
+    for (const run of runs) {
+      const jobs = fetchWorkflowJobs(repo, run.id);
+      if (!jobs) continue;
+      withJobs.push({ headSha: run.head_sha, jobs });
+      const found = selectLatestProductionDeploySha(withJobs);
+      if (found) return found;
+    }
   }
   return null;
 }
@@ -694,6 +709,8 @@ async function main(): Promise<void> {
     changedFiles,
     items,
     loadedPacks,
+    approvalPending: args.approvalPending,
+    emergencyReason: args.emergencyReason,
   };
 
   const markdown = formatMarkdownReport(report);
