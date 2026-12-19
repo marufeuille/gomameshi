@@ -24,14 +24,25 @@ import path from "node:path";
 import {
   DEFAULT_AUTO_SCENARIO_IDS,
   DEFAULT_EVAL_AUTO_MODEL,
+  addGeminiTokenUsage,
+  buildAutoEvalReport,
   buildAutoRubric,
-  redactSecret,
+  emptyGeminiTokenUsage,
+  formatPackUsageSummary,
+  formatScenarioTrace,
+  formatTokenUsageLine,
+  formatUsageSummaryReport,
+  redactSecrets,
   runGeminiMultiTurn,
+  sumGeminiTokenUsage,
   toAutoPackResult,
   toGeminiFunctionDeclarations,
+  validateGeminiModel,
+  type GeminiTokenUsage,
   type InlineImageData,
   type McpToolDefinition,
   type MultiTurnUserMessage,
+  type ScenarioTurnTrace,
 } from "./evalAuto";
 import {
   EVAL_PACK_DOC,
@@ -58,6 +69,7 @@ Options:
   --model <name>                 Gemini model (default: GEMINI_MODEL or ${DEFAULT_EVAL_AUTO_MODEL})
   --scenarios <id[,id...]>       Comma-separated scenario IDs (default: 8 automatable scenarios)
   --date <YYYY-MM-DD>            Base date D0 in JST (default: today JST)
+  --trace-all                    Print conversation and tool traces for all executed scenarios (default: fail/manual only)
   --smoke-only                   Verify local wrangler dev, OAuth, MCP, scheduled backup, and R2 snapshot only
   --no-fail-exit                 Exit 0 even when one or more scenarios fail
   -h, --help                     Show this help`;
@@ -109,11 +121,7 @@ function writePackResult(pack: ReleaseCheckPackResult, outPath: string | null): 
 }
 
 function sanitizeSecrets(text: string, secrets: readonly (string | undefined)[]): string {
-  let out = text;
-  for (const s of secrets) {
-    if (s && s.trim()) out = redactSecret(out, s.trim());
-  }
-  return out;
+  return redactSecrets(text, secrets);
 }
 
 function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -430,6 +438,7 @@ function parseArgs(argv: string[]) {
   let model = process.env.GEMINI_MODEL?.trim() || DEFAULT_EVAL_AUTO_MODEL;
   let rawScenarios: string | null = null;
   let baseDate = todayJst();
+  let traceAll = false;
   let smokeOnly = false;
   let noFailExit = false;
 
@@ -442,6 +451,8 @@ function parseArgs(argv: string[]) {
     }
     if (arg === "--smoke-only") {
       smokeOnly = true;
+    } else if (arg === "--trace-all") {
+      traceAll = true;
     } else if (arg === "--no-fail-exit") {
       noFailExit = true;
     } else if (arg === "--out") {
@@ -461,7 +472,22 @@ function parseArgs(argv: string[]) {
   if (!isValidIsoDate(baseDate)) {
     fail(`invalid --date (expected YYYY-MM-DD): ${baseDate}`);
   }
-  return { outPath, reportOutPath, model, rawScenarios, baseDate, smokeOnly, noFailExit };
+  let validatedModel: string;
+  try {
+    validatedModel = validateGeminiModel(model);
+  } catch (e) {
+    fail(e instanceof Error ? e.message : String(e));
+  }
+  return {
+    outPath,
+    reportOutPath,
+    model: validatedModel,
+    rawScenarios,
+    baseDate,
+    traceAll,
+    smokeOnly,
+    noFailExit,
+  };
 }
 
 async function main(): Promise<void> {
@@ -550,9 +576,14 @@ async function main(): Promise<void> {
 
     const beforeConfirmAtByScenario = new Map<string, string>();
     const scenarioErrors = new Map<string, string>();
+    const usageByScenario = new Map<string, GeminiTokenUsage>();
+    const tracesByScenario = new Map<string, ScenarioTurnTrace[]>();
 
     for (const scenario of selectedScenarios) {
       console.error(`Running ${scenario.code} ${scenario.title}...`);
+      let scenarioUsage = emptyGeminiTokenUsage();
+      const scenarioTraces: ScenarioTurnTrace[] = [];
+      let hadError = false;
       try {
         const userTurns: MultiTurnUserMessage[] = scenario.turns.map((turn, idx) => ({
           text: renderPrompt(turn.prompt, args.baseDate),
@@ -574,17 +605,34 @@ async function main(): Promise<void> {
           functionDeclarations,
           userTurns,
           executeTool: async (name, toolArgs) => client.callTool(name, toolArgs),
+          onUsage: (callUsage) => {
+            scenarioUsage = addGeminiTokenUsage(scenarioUsage, callUsage);
+          },
+          onTurnTrace: (trace) => {
+            scenarioTraces.push(trace);
+          },
         });
         if (scenario.supportsBeforeConfirmAt) {
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
       } catch (e) {
+        hadError = true;
         const msg = sanitizeSecrets(
           e instanceof Error ? e.message : String(e),
           [apiKey, token],
         );
         scenarioErrors.set(scenario.id, msg.slice(0, 240));
         console.error(`  -> ERROR: ${msg.slice(0, 240)}`);
+      } finally {
+        usageByScenario.set(scenario.id, scenarioUsage);
+        tracesByScenario.set(scenario.id, scenarioTraces);
+        if (!hadError) {
+          console.error(`  -> ${formatTokenUsageLine(scenarioUsage, args.model)}`);
+        } else if (scenarioUsage.apiCalls > 0) {
+          console.error(
+            `  -> partial usage: ${formatTokenUsageLine(scenarioUsage, args.model)}`,
+          );
+        }
       }
     }
 
@@ -610,22 +658,63 @@ async function main(): Promise<void> {
       client: args.model,
       target: targetLabel,
     });
-    if (args.reportOutPath) {
-      writeTextFile(args.reportOutPath, `${JSON.stringify(report, null, 2)}\n`);
-    }
-
+    const totalUsage = sumGeminiTokenUsage([...usageByScenario.values()]);
+    const packSummary = formatPackUsageSummary(totalUsage, args.model);
     const pack = toAutoPackResult(report, {
       target: targetLabel,
+      summary: packSummary,
       scenarioErrors,
     });
+    const autoReport = buildAutoEvalReport({
+      report,
+      pack,
+      model: args.model,
+      usageByScenario,
+      tracesByScenario,
+      scenarioErrors,
+      includeAllTraces: args.traceAll,
+      secrets: [apiKey, token],
+    });
+    if (args.reportOutPath) {
+      writeTextFile(args.reportOutPath, `${JSON.stringify(autoReport, null, 2)}\n`);
+    }
+
+    console.error(formatUsageSummaryReport(autoReport.autoRun));
+    const scenarioMetricById = new Map(
+      autoReport.autoRun.scenarios.map((s) => [s.id, s]),
+    );
+    for (const item of pack.items) {
+      const shouldPrintTrace =
+        item.status === "fail" ||
+        item.status === "manual" ||
+        (args.traceAll && item.status !== "skip");
+      if (!shouldPrintTrace) continue;
+      const metric = scenarioMetricById.get(item.id);
+      if (!metric) continue;
+      console.error(
+        formatScenarioTrace({
+          code: metric.code,
+          title: metric.title,
+          status: item.status,
+          detail: metric.detail,
+          error: metric.error,
+          usage: metric.usage,
+          model: args.model,
+          turns: metric.traces ?? [],
+          secrets: [apiKey, token],
+        }),
+      );
+    }
+
     writePackResult(pack, args.outPath);
 
     const passCount = pack.items.filter((i) => i.status === "pass").length;
     const failCount = pack.items.filter((i) => i.status === "fail").length;
+    const manualCount = pack.items.filter((i) => i.status === "manual").length;
     const skipCount = pack.items.filter((i) => i.status === "skip").length;
     if (args.outPath) {
       console.error(
-        `Wrote ${args.outPath} (PASS ${passCount} / FAIL ${failCount} / SKIP ${skipCount})`,
+        `Wrote ${args.outPath} (PASS ${passCount} / FAIL ${failCount} / MANUAL ${manualCount} / SKIP ${skipCount})`,
       );
     }
     if (failCount > 0 && !args.noFailExit) {

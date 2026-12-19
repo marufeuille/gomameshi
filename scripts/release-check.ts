@@ -488,6 +488,7 @@ async function main(): Promise<void> {
     packId: p.packId,
     title: p.title,
     ...(p.target !== undefined ? { target: p.target } : {}),
+    ...(p.summary !== undefined ? { summary: p.summary } : {}),
     itemCount: p.items.length,
   }));
 

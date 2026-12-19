@@ -208,9 +208,19 @@ describe("isSafeGitRef / isSafeRepo / URL and JST helpers", () => {
 
 describe("parsePackResult", () => {
   it("accepts a valid schemaVersion 1 pack", () => {
-    const pack = parsePackResult(makePack(), "eval.json");
+    const pack = parsePackResult(
+      { ...makePack(), summary: "  tokens=1,234 / est=$0.0123  " },
+      "eval.json",
+    );
     expect(pack.packId).toBe("ai-workflow-eval");
+    expect(pack.summary).toBe("tokens=1,234 / est=$0.0123");
     expect(pack.items).toHaveLength(2);
+  });
+
+  it("rejects non-string summary", () => {
+    expect(() =>
+      parsePackResult({ ...makePack(), summary: 123 }, "bad.json"),
+    ).toThrow(/summary/);
   });
 
   it("rejects invalid schemaVersion, empty fields, invalid status, and duplicate ids", () => {
@@ -868,7 +878,14 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
     ];
     const report = makeReport({
       items,
-      loadedPacks: [{ packId: "ai-workflow-eval", title: "評価パック", itemCount: 2 }],
+      loadedPacks: [
+        {
+          packId: "ai-workflow-eval",
+          title: "評価パック",
+          itemCount: 2,
+          summary: "calls=10 / total=50,000 / est=$0.0420",
+        },
+      ],
     });
     const summary = summarizeReport(report);
     expect(summary).toEqual({
@@ -893,6 +910,7 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
       "[手順](https://github.com/example/gomameshi/blob/1234567890abcdef1234567890abcdef12345678/docs/release-check.md)",
     );
     expect(md).toContain("<details open>");
+    expect(md).toContain("calls=10 / total=50,000 / est=$0.0420");
     expect(md).toContain("OK <tag> & \\| pipe");
     expect(md).toContain("行1 行2 \\| 区切り \\\\ slash");
     expect(md).not.toContain("| ✅ OK | 差分 |");

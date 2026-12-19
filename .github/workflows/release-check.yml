@@ -13,6 +13,11 @@ on:
         type: boolean
         required: false
         default: true
+      ai_eval_model:
+        description: "AI 自動評価に使う Gemini モデル（空欄なら既定 gemini-helium）"
+        type: string
+        required: false
+        default: ""
       include_packs:
         description: "強制的に含める評価パック ID（カンマ区切り、例: ai-workflow-eval）"
         type: string
@@ -70,6 +75,7 @@ jobs:
         if: steps.ai_eval.outputs.enabled == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.ai_eval_model }}
           WRANGLER_SEND_METRICS: "false"
         run: bun scripts/eval-auto.ts --out /tmp/ai-workflow-eval.json --no-fail-exit
       - name: Run pre-release check
