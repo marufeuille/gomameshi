@@ -70,6 +70,13 @@ export const foods = sqliteTable("foods", {
   // values were taken from. Null for other sources.
   sourceName: text("source_name"),
   sourceUrl: text("source_url"),
+  // For source = 'ai' foods: whether the cited page is the manufacturer's
+  // official publication ('official') or a similar product used as a
+  // fallback ('similar'). Null for other sources and for legacy rows saved
+  // before this distinction existed.
+  sourceKind: text("source_kind", {
+    enum: ["official", "similar"],
+  }),
   // Composition-table number （食品番号）. Always null for foods created
   // here; kept for rows carried over from the single-user database.
   tableNo: text("table_no"),

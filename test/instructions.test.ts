@@ -25,4 +25,8 @@ describe("meal-logging rules", () => {
   it("never asks for sensitive health information", () => {
     expect(INSTRUCTIONS).toContain("病名・健診や検査の結果・医師などの指導や診療の内容は、どのツールの引数にも書かない");
   });
+
+  it("prioritizes the composition table and decomposition before official/similar web lookup", () => {
+    expect(INSTRUCTIONS).toMatch(/成分表.*分解.*公式.*類似品/);
+  });
 });
