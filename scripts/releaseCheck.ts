@@ -1481,7 +1481,10 @@ export function summarizeReport(report: ReleaseCheckReport): ReportSummary {
 }
 
 function escapeMdCell(text: string): string {
-  return text.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+  return text
+    .replace(/\\/g, "\\\\")
+    .replace(/\r?\n/g, " ")
+    .replace(/\|/g, "\\|");
 }
 
 function statusBadge(status: CheckStatus): string {

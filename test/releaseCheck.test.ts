@@ -702,7 +702,7 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
         category: "config" as const,
         status: idx === 0 ? ("fail" as const) : ("manual" as const),
         required: idx < 2,
-        detail: "行1\n行2 | 区切り",
+        detail: "行1\n行2 | 区切り \\ slash",
       })),
     ];
     const report = makeReport({
@@ -722,7 +722,7 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
 
     const md = formatMarkdownReport(report);
     expect(md).toContain("OK <tag> & \\| pipe");
-    expect(md).toContain("行1 行2 \\| 区切り");
+    expect(md).toContain("行1 行2 \\| 区切り \\\\ slash");
     expect(md).toContain("## 手動・評価パック チェックリスト");
     expect(md).toContain("- [ ] 【必須】 確認 1 <x> & y");
     expect(md).toContain("## 取り込んだ評価パック");
