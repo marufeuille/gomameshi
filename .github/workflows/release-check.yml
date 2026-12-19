@@ -58,7 +58,7 @@ jobs:
           SKIP_HTTP: ${{ inputs.skip_http == true }}
           NOTIFY_SLACK: ${{ inputs.notify_slack == true }}
         run: |
-          set -- --phase pre
+          set -- --phase pre --wait-ci-seconds 180
           if [ -n "$BASE_REF" ]; then
             set -- "$@" --base "$BASE_REF"
           fi

@@ -3,16 +3,21 @@ import {
   RELEASE_CHECK_PACK_SCHEMA_VERSION,
   buildPostManualChecks,
   buildPreDiffAndPackChecks,
+  buildRepoLinks,
+  computeVerdict,
   evaluateCiAndDevDeploy,
   evaluateSecurityAudit,
   extractWranglerTarget,
+  formatJstTimestamp,
   formatMarkdownReport,
   formatSlackMessage,
   isSafeGitRef,
+  isSafeRepo,
   matchesTrigger,
   normalizeOrigin,
   parseJsonc,
   parsePackResult,
+  resolveDocUrl,
   runHttpSmokeChecks,
   selectLatestProductionDeploySha,
   summarizeReport,
@@ -67,6 +72,8 @@ function makeReport(overrides: Partial<ReleaseCheckReport> = {}): ReleaseCheckRe
     latestReleaseId: "2026-12-19",
     generatedAt: "2026-12-19T00:00:00.000Z",
     runUrl: "https://github.com/example/gomameshi/actions/runs/123",
+    repo: "example/gomameshi",
+    serverUrl: "https://github.com",
     commits: [{ sha: "1234567890abcdef", shortSha: "1234567", subject: "test commit" }],
     changedFiles: ["server/src/instructions.ts"],
     items: [
@@ -121,7 +128,7 @@ describe("parseJsonc / extractWranglerTarget / normalizeOrigin", () => {
   });
 });
 
-describe("isSafeGitRef", () => {
+describe("isSafeGitRef / isSafeRepo / URL and JST helpers", () => {
   it("accepts normal refs and rejects option-like or traversal refs", () => {
     expect(isSafeGitRef("HEAD")).toBe(true);
     expect(isSafeGitRef("origin/main")).toBe(true);
@@ -131,6 +138,71 @@ describe("isSafeGitRef", () => {
     expect(isSafeGitRef("a..b")).toBe(false);
     expect(isSafeGitRef("bad ref")).toBe(false);
     expect(isSafeGitRef("")).toBe(false);
+  });
+
+  it("validates repo names and resolves doc/compare/CI URLs", () => {
+    expect(isSafeRepo("example/gomameshi")).toBe(true);
+    expect(isSafeRepo("example/../evil")).toBe(false);
+    expect(isSafeRepo("invalid")).toBe(false);
+
+    expect(
+      resolveDocUrl("docs/release-check.md#評価パック", "example/gomameshi", "abcdef1", "https://github.com"),
+    ).toBe("https://github.com/example/gomameshi/blob/abcdef1/docs/release-check.md#評価パック");
+    expect(resolveDocUrl("https://docs.example/page", "example/gomameshi")).toBe(
+      "https://docs.example/page",
+    );
+    expect(resolveDocUrl("docs/release-check.md", null)).toBe("docs/release-check.md");
+
+    expect(
+      buildRepoLinks({
+        repo: "example/gomameshi",
+        serverUrl: "https://github.com",
+        baseSha: "1111111aaaaaaaa",
+        headSha: "2222222bbbbbbbb",
+      }),
+    ).toEqual({
+      compareUrl: "https://github.com/example/gomameshi/compare/1111111...2222222",
+      ciWorkflowUrl: "https://github.com/example/gomameshi/actions/workflows/ci.yml",
+    });
+    expect(
+      buildRepoLinks({
+        repo: "bad repo",
+        serverUrl: "https://github.com",
+        baseSha: "1111111",
+        headSha: "2222222",
+      }),
+    ).toEqual({ compareUrl: null, ciWorkflowUrl: null });
+  });
+
+  it("formats ISO timestamps in JST and computes verdict", () => {
+    expect(formatJstTimestamp("2026-12-19T01:14:40.958Z")).toBe("2026-12-19 10:14 JST");
+    expect(formatJstTimestamp("invalid-date")).toBe("invalid-date");
+
+    expect(
+      computeVerdict(
+        makeReport({
+          items: [{ id: "f1", title: "NG", category: "http", status: "fail", required: true }],
+        }),
+      ),
+    ).toBe("blocked");
+    expect(
+      computeVerdict(
+        makeReport({
+          items: [{ id: "m1", title: "確認", category: "config", status: "manual", required: true }],
+        }),
+      ),
+    ).toBe("needs-review");
+    expect(
+      computeVerdict(
+        makeReport({
+          baseSha: "1234567890abcdef1234567890abcdef12345678",
+          headSha: "1234567890abcdef1234567890abcdef12345678",
+          commits: [],
+          items: [{ id: "p1", title: "OK", category: "http", status: "pass" }],
+        }),
+      ),
+    ).toBe("no-changes");
+    expect(computeVerdict(makeReport())).toBe("ready");
   });
 });
 
@@ -204,7 +276,7 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     expect(included.map((i) => i.id)).toEqual(["pack.ai-workflow-eval"]);
   });
 
-  it("triggers diff rules and ai-workflow-eval placeholder on relevant changes", () => {
+  it("triggers diff rules, skips package.json-only dependencies, and folds unimplemented ai-workflow-eval into dev-mcp-smoke", () => {
     const items = buildPreDiffAndPackChecks({
       changedFiles: [
         "drizzle-control/0005_new.sql",
@@ -220,6 +292,8 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
       includePacks: [],
       includeAllPacks: false,
       packResults: [],
+      origin: "https://dev.example.app",
+      latestReleaseId: "2026-12-19",
     });
     const ids = items.map((i) => i.id);
     expect(ids).toContain("config.d1-migrations");
@@ -229,22 +303,68 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     expect(ids).toContain("config.billing");
     expect(ids).toContain("config.auth");
     expect(ids).toContain("config.wrangler-secrets");
-    expect(ids).toContain("config.dependencies");
-    expect(ids).toContain("pack.ai-workflow-eval");
+    expect(ids).not.toContain("config.dependencies");
+    expect(ids).not.toContain("pack.ai-workflow-eval");
     expect(ids).toContain("pack.dev-mcp-smoke");
+    expect(items.find((i) => i.id === "config.public-pages")?.detail).toContain(
+      "https://dev.example.app/updates",
+    );
+    expect(items.find((i) => i.id === "pack.dev-mcp-smoke")?.detail).toContain(
+      "server/src/instructions.ts",
+    );
   });
 
-  it("switches release-notes-needed to release-notes when releaseNotes.ts changes", () => {
+  it("triggers config.dependencies on bun.lock changes", () => {
+    const items = buildPreDiffAndPackChecks({
+      changedFiles: ["bun.lock"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [],
+    });
+    expect(items.map((i) => i.id)).toContain("config.dependencies");
+  });
+
+  it("merges public-pages and release-notes when both change", () => {
+    const items = buildPreDiffAndPackChecks({
+      changedFiles: [
+        "server/src/publicPages.ts",
+        "server/src/releaseNotes.ts",
+        "CHANGELOG.md",
+      ],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [],
+      origin: "https://dev.example.app",
+      latestReleaseId: "2026-12-19-3",
+    });
+    const ids = items.map((i) => i.id);
+    expect(ids).toContain("config.public-pages-and-notes");
+    expect(ids).not.toContain("config.public-pages");
+    expect(ids).not.toContain("config.release-notes");
+    expect(ids).not.toContain("config.release-notes-needed");
+    const merged = items.find((i) => i.id === "config.public-pages-and-notes");
+    expect(merged?.detail).toContain("https://dev.example.app/updates");
+    expect(merged?.detail).toContain("2026-12-19-3");
+  });
+
+  it("switches release-notes-needed to release-notes when only releaseNotes.ts changes", () => {
     const items = buildPreDiffAndPackChecks({
       changedFiles: ["server/src/mcp.ts", "server/src/releaseNotes.ts", "CHANGELOG.md"],
       hasDiff: true,
       includePacks: [],
       includeAllPacks: false,
       packResults: [],
+      origin: "https://dev.example.app",
+      latestReleaseId: "2026-12-19",
     });
     const ids = items.map((i) => i.id);
     expect(ids).toContain("config.release-notes");
     expect(ids).not.toContain("config.release-notes-needed");
+    expect(items.find((i) => i.id === "config.release-notes")?.detail).toContain(
+      "https://dev.example.app/updates",
+    );
   });
 
   it("replaces placeholder with loaded pack items and suppresses dev-mcp-smoke when all pass", () => {
@@ -693,16 +813,25 @@ describe("runHttpSmokeChecks", () => {
 });
 
 describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
-  it("computes counts and formats escaped Markdown and Slack messages with truncation", () => {
+  it("formats verdict-first Markdown without duplication, escapes cells, emits Linear template on failure, and sends concise Slack message", () => {
     const items = [
-      { id: "ok", title: "OK <tag> & | pipe", category: "http" as const, status: "pass" as const },
-      ...Array.from({ length: 11 }, (_, idx) => ({
+      { id: "git.diff", title: "差分", category: "git" as const, status: "pass" as const },
+      {
+        id: "ok",
+        title: "OK <tag> & | pipe",
+        category: "http" as const,
+        status: "pass" as const,
+        url: "https://github.com/example/gomameshi/actions/runs/99",
+        urlLabel: "Actions ログ",
+      },
+      ...Array.from({ length: 7 }, (_, idx) => ({
         id: `m${idx}`,
         title: `確認 ${idx} <x> & y`,
         category: "config" as const,
         status: idx === 0 ? ("fail" as const) : ("manual" as const),
-        required: idx < 2,
+        required: idx < 6,
         detail: "行1\n行2 | 区切り \\ slash",
+        ...(idx === 1 ? { doc: "docs/release-check.md" } : {}),
       })),
     ];
     const report = makeReport({
@@ -711,34 +840,61 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
     });
     const summary = summarizeReport(report);
     expect(summary).toEqual({
-      pass: 1,
+      pass: 2,
       fail: 1,
-      manual: 10,
+      manual: 6,
       skip: 0,
       requiredFail: 1,
-      requiredManual: 1,
-      total: 12,
+      requiredManual: 5,
+      total: 9,
     });
 
     const md = formatMarkdownReport(report);
+    expect(md).toContain("# 本番リリース前チェック — :x: まだ本番へ出せません（NG 1 件）");
+    expect(md).toContain("2026-12-19 09:00 JST");
+    expect(md).toContain("[差分を見る](https://github.com/example/gomameshi/compare/abcdef1...1234567)");
+    expect(md).toContain("## NG（修正が必要・1 件）");
+    expect(md).toContain("## 今やること（必須 5 件）");
+    expect(md).toContain("Summary 上ではチェックボックスをクリックできません");
+    expect(md).toContain("## 参考（任意・1 件）");
+    expect(md).toContain(
+      "[手順](https://github.com/example/gomameshi/blob/1234567890abcdef1234567890abcdef12345678/docs/release-check.md)",
+    );
+    expect(md).toContain("<details open>");
     expect(md).toContain("OK <tag> & \\| pipe");
     expect(md).toContain("行1 行2 \\| 区切り \\\\ slash");
-    expect(md).toContain("## 手動・評価パック チェックリスト");
-    expect(md).toContain("- [ ] 【必須】 確認 1 <x> & y");
+    expect(md).not.toContain("| ✅ OK | 差分 |");
     expect(md).toContain("## 取り込んだ評価パック");
+    expect(md).toContain("Linear チケット起票用テンプレート");
+    expect(md).toContain("## [リリースチェック NG]");
 
     const slack = formatSlackMessage(report);
     expect(slack.startsWith(":x:")).toBe(true);
-    expect(slack).toContain("確認 0 &lt;x&gt; &amp; y");
+    expect(slack).toContain("• NG: 確認 0 &lt;x&gt; &amp; y");
+    expect(slack).toContain("• 確認: 確認 1 &lt;x&gt; &amp; y");
+    expect(slack).not.toContain("確認 6"); // optional manual omitted in Slack
     expect(slack).toContain("...他 1 件");
-    expect(slack).toContain("<https://github.com/example/gomameshi/actions/runs/123|GitHub Actions の結果を見る>");
+    expect(slack).toContain("<https://github.com/example/gomameshi/actions/runs/123|詳細（Linear 起票用テンプレあり）>");
+    expect(slack).toContain("<https://github.com/example/gomameshi/compare/abcdef1...1234567|差分>");
+    expect(slack).not.toContain("本番デプロイ");
   });
 
-  it("uses clipboard icon when only required manual items remain and checkmark when clean", () => {
+  it("folds auto checks when clean, uses warning for needs-review, and shows deploy link on Slack", () => {
     const manualOnly = makeReport({
-      items: [{ id: "m1", title: "手動確認", category: "pack", status: "manual", required: true }],
+      items: [
+        { id: "p1", title: "HTTP", category: "http", status: "pass" },
+        { id: "m1", title: "手動確認", category: "pack", status: "manual", required: true },
+        { id: "m2", title: "任意確認", category: "config", status: "manual", required: false },
+      ],
     });
-    expect(formatSlackMessage(manualOnly).startsWith(":clipboard:")).toBe(true);
+    const manualMd = formatMarkdownReport(manualOnly);
+    expect(manualMd).toContain(":warning: 自動チェックは OK（確認 1 件）");
+    expect(manualMd).toContain("<details>\n<summary>自動チェック結果");
+    expect(manualMd).not.toContain("Linear チケット起票用テンプレート");
+    const manualSlack = formatSlackMessage(manualOnly);
+    expect(manualSlack.startsWith(":warning:")).toBe(true);
+    expect(manualSlack).toContain("<https://github.com/example/gomameshi/actions/workflows/ci.yml|本番デプロイ>");
+    expect(manualSlack).not.toContain("任意確認");
 
     const clean = makeReport({
       phase: "post",
@@ -748,7 +904,10 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
         { id: "m1", title: "任意", category: "config", status: "manual", required: false },
       ],
     });
-    expect(formatSlackMessage(clean).startsWith(":white_check_mark:")).toBe(true);
-    expect(formatSlackMessage(clean)).toContain("最新リリース: `2026-12-19`");
+    const cleanSlack = formatSlackMessage(clean);
+    expect(cleanSlack.startsWith(":white_check_mark:")).toBe(true);
+    expect(cleanSlack).toContain("ごまめし 本番リリース OK");
+    expect(cleanSlack).toContain("最新リリース: `2026-12-19`");
+    expect(formatMarkdownReport(clean)).toContain(":white_check_mark: 本番リリース OK");
   });
 });

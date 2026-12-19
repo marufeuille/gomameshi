@@ -12,10 +12,10 @@ GitHub Actions の Job Summary（Markdown）と Slack（任意、`SLACK_WEBHOOK_
 
 1. **本番リリース前チェック（手動）**: GitHub Actions → **Release Check** → Run workflow を実行する
    - 直近の成功した本番デプロイ（`ci.yml` の `deploy` ジョブ）を自動検出し、`HEAD` までの差分を集計
-   - `HEAD` に対する push CI（`check`・`deploy-dev`）と `Security audit` の状態を確認
+   - `HEAD` に対する push CI（`check`・`deploy-dev`）の完了を最大 180 秒待機し、`Security audit` の状態を確認
    - `dev` 環境へ HTTP スモークを実行（Access 保護の確認を含む）
-   - 変更ファイルに応じて必要な手動チェックと評価パック（例: `ai-workflow-eval`）をチェックリスト化
-2. **確認**: Summary または Slack に出た `FAIL`（必須）と `MANUAL`（必須）を解消・目視確認する
+   - 先頭に結論（出して OK / 確認 N 件 / NG N 件）と次の一手（差分・`ci.yml`・`dev` 直リンク）を表示し、自動チェック結果は折りたたんで出力
+2. **確認**: Summary または Slack に出た NG・必須の確認項目を解消する（GitHub Actions の Summary 上ではチェックボックスを押せないため、Linear や手元メモへ貼って消化する。NG がある場合は Summary 末尾に Linear チケット起票用テンプレートが出力される）
 3. **本番デプロイ（手動）**: GitHub Actions → **CI** → Run workflow で `target: production` を選ぶ
 4. **本番デプロイ後スモーク（自動）**: `deploy` ジョブ末尾で `--phase post` が自動実行され、本番の HTTP スモーク結果を Summary と Slack へ出力する
 
@@ -51,6 +51,7 @@ bun run release:check -- --phase post
 | `--include-all-packs` | `false` | 登録済みの全評価パックを含める |
 | `--skip-http` | `false` | HTTP スモークをスキップ |
 | `--skip-ci` | `false` | GitHub Actions の状態確認をスキップ |
+| `--wait-ci-seconds <n>` | `0` | push CI（`check` / `deploy-dev`）の完了を待つ最大秒数（`release-check.yml` では `180`） |
 | `--wait-seconds <n>` | `0` | HTTP スモーク開始前の待機秒数 |
 | `--retries <n>` | `1` | HTTP チェックごとの試行回数 |
 | `--retry-delay-ms <n>` | `2000` | HTTP リトライ間隔（ミリ秒） |
@@ -73,14 +74,14 @@ bun run release:check -- --phase post
 | --- | --- | --- |
 | `drizzle-control/` | 管理用 D1 マイグレーション確認 | 必須 |
 | `server/src/userMigrations.ts` | UserDb マイグレーション確認 | 必須 |
-| `server/src/publicPages.ts`, `articles.ts`, `legalNotice.ts`, `styles.ts`, `html.ts`, `heroImageData.ts` | 公開ページ表示確認 | 必須 |
-| `server/src/releaseNotes.ts`, `CHANGELOG.md` | リリースノート確認 | 必須 |
+| `server/src/publicPages.ts`, `articles.ts`, `legalNotice.ts`, `styles.ts`, `html.ts`, `heroImageData.ts` | 公開ページ表示確認（`releaseNotes.ts` と両方変更時は 1 行に統合） | 必須 |
+| `server/src/releaseNotes.ts`, `CHANGELOG.md` | リリースノート確認（`publicPages.ts` 等と両方変更時は 1 行に統合） | 必須 |
 | `server/src/`（`releaseNotes.ts` 未変更時） | リリースノート追記要否の確認 | 任意 |
 | `server/src/billing.ts`, `billingRoutes.ts`, `stripe.ts`, `mcpGate.ts` | 課金・Stripe 確認 | 必須 |
 | `server/src/oauth.ts`, `saasAuth.ts`, `google.ts`, `session.ts`, `turnstile.ts`, `accountRoutes.ts`, `access.ts` | 認証・アカウント確認 | 必須 |
 | `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認 | 必須 |
-| `package.json`, `bun.lock` | 依存パッケージ更新確認 | 任意 |
-| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval` | 必須 |
+| `bun.lock` | 依存パッケージ更新確認 | 任意 |
+| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（`implemented: false` の間は単独項目を出さず `dev で AI クライアントから 1 回記録・参照を試す` に統合） | 必須 |
 
 ## 評価パックの追加・取り込み
 
@@ -119,12 +120,13 @@ bun run release:check -- --phase post
 - `status`: `pass` / `fail` / `manual` / `skip` のいずれか
 - `items[].id`: パック内で一意
 - `--pack` で指定した `packId` が対象パック（例: `ai-workflow-eval`）と一致すると、既定の `MANUAL` プレースホルダーは結果 JSON の各項目に置き換わります
-- `ai-workflow-eval` の全項目が `pass` のときは、常設の `dev で実 AI クライアントからの基本疎通確認` を自動的に省略します
+- `--include-pack` / `--include-all-packs` で明示指定した場合や、`implemented: true` に変更したパックは単独の `MANUAL` 項目として出力されます
+- `ai-workflow-eval` の全項目が `pass` のときは、常設の `dev で AI クライアントから 1 回記録・参照を試す` を自動的に省略します
 - 未登録の `packId` を渡した場合も、そのままチェック結果に合流します
 
 ### 新しいパックを登録する
 
-`scripts/releaseCheck.ts` の `RELEASE_CHECK_PACKS` に定義（`id`・`title`・`description`・`triggers`・`required`・`doc`・`defaultCommand`）を追加します。
+`scripts/releaseCheck.ts` の `RELEASE_CHECK_PACKS` に定義（`id`・`title`・`description`・`triggers`・`required`・`implemented`・`doc`・`defaultCommand`）を追加します。
 将来、自動評価ハーネス等を GitHub Actions で動かす場合は、`.github/workflows/release-check.yml` 内で結果 JSON を生成し、`--pack` で `bun scripts/release-check.ts` に渡すだけで統合できます。
 
 ## 補足
