@@ -98,6 +98,8 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `scripts/eval-auto.ts` | Gemini API で 8 シナリオを自動実行し採点 JSON を出す CLI（`bun run eval:auto`） |
 | `scripts/evalAuto.ts` | `eval-auto.ts` 用の Gemini マルチターン・スキーマ変換・パック変換ロジック |
 | `docs/ai-workflow-eval.md` | 評価パック（GOMA-270）の実行・初期化・採点ルーブリック手順 |
+| `THREAT-MODEL.md` | セキュリティ監査用の脅威モデル（`cloudflare/security-audit-skill` 形式） |
+| `docs/security-audit.md` | ローカルでのセキュリティ監査実行手順（`cloudflare/security-audit-skill`） |
 | `scripts/gen-changelog.ts` | `server/src/releaseNotes.ts` から `CHANGELOG.md` を生成（`bun run gen:changelog`） |
 | `scripts/restore-control-sql.ts` | R2 の管理用 D1 JSON バックアップからリストア SQL を生成 |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
