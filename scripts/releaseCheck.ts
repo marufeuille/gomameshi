@@ -25,6 +25,7 @@ export interface ReleaseCheckItem {
   readonly category: CheckCategory;
   readonly status: CheckStatus;
   readonly detail?: string;
+  readonly okCriteria?: string;
   readonly required?: boolean;
   readonly doc?: string;
   readonly url?: string;
@@ -436,6 +437,7 @@ interface DiffRule {
   readonly triggers: readonly string[];
   readonly excludeIfChanged?: readonly string[];
   readonly summary: string;
+  readonly okCriteria: string;
   readonly doc?: string;
 }
 
@@ -447,14 +449,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     required: true,
     triggers: ["drizzle-control/"],
     summary: "dev 適用済みであること、および本番ロールバック不可の前提を確認する",
-  },
-  {
-    id: "config.userdb-migrations",
-    title: "UserDb マイグレーション確認",
-    category: "config",
-    required: true,
-    triggers: ["server/src/userMigrations.ts"],
-    summary: "dev で既存・新規アカウント双方の MCP 呼び出しを確認する",
+    okCriteria: "dev で D1 マイグレーション適用済みで問題なければ OK（本番ロールバック不可）",
   },
   {
     id: "config.public-pages",
@@ -470,6 +465,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
       "server/src/heroImageData.ts",
     ],
     summary: "変更された /・/articles・/faq・/updates・法務ページの表示を目視する",
+    okCriteria: "dev の変更ページが崩れず表示されていれば OK",
   },
   {
     id: "config.release-notes",
@@ -478,6 +474,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     required: true,
     triggers: ["server/src/releaseNotes.ts", "CHANGELOG.md"],
     summary: "最新項目・scope・announce の文言と CHANGELOG.md の同期を確認する",
+    okCriteria: "dev の /updates で最新の文言と表示を確認して問題なければ OK",
   },
   {
     id: "config.release-notes-needed",
@@ -487,6 +484,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     triggers: ["server/src/"],
     excludeIfChanged: ["server/src/releaseNotes.ts"],
     summary: "利用者から見える変更なら server/src/releaseNotes.ts に追記する",
+    okCriteria: "利用者から見える変更があれば server/src/releaseNotes.ts へ追記",
   },
   {
     id: "config.billing",
@@ -501,6 +499,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     ],
     summary:
       "テストモードでの Checkout・Webhook と managed_payments.enabled === false を確認する",
+    okCriteria: "テストモードの Checkout / Webhook と managed_payments=false が確認できれば OK",
     doc: "DEPLOY.md#managed-payments-と自動の税金計算stripe-tax",
   },
   {
@@ -519,6 +518,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     ],
     summary:
       "Google サインイン・Turnstile・MCP OAuth 同意画面・/account の動作を確認する",
+    okCriteria: "dev で Google サインイン・OAuth 同意画面・/account が開ければ OK",
   },
   {
     id: "config.wrangler-secrets",
@@ -527,6 +527,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     required: true,
     triggers: ["wrangler.jsonc", "server/src/config.ts"],
     summary: "本番 Worker に必要な環境変数・シークレットが揃っているか確認する",
+    okCriteria: "本番 Worker に必要な環境変数・Secrets が揃っていれば OK",
   },
   {
     id: "config.dependencies",
@@ -535,6 +536,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     required: false,
     triggers: ["bun.lock"],
     summary: "dev での基本動作に回帰がないか確認する",
+    okCriteria: "dev での基本動作に回帰がなければ OK",
   },
 ];
 
@@ -611,12 +613,23 @@ export function buildPreDiffAndPackChecks(params: {
             new Set([...publicPagesMatched, ...releaseNotesMatched]),
           );
           const linksPart = pageLinks ? `${pageLinks} で` : "";
+          const safeUpdatesUrl = updatesLink
+            ? `${normalizeOrigin(params.origin!)}/updates`
+            : "";
+          const okCriteria = safeUpdatesUrl
+            ? params.latestReleaseId
+              ? `${safeUpdatesUrl} 等を開き ${params.latestReleaseId} が崩れず出ていれば OK`
+              : `${safeUpdatesUrl} 等を開き表示が崩れていなければ OK`
+            : params.latestReleaseId
+              ? `dev の /updates 等を開き ${params.latestReleaseId} が崩れず出ていれば OK`
+              : "dev の公開ページと /updates が崩れず出ていれば OK";
           items.push({
             id: "config.public-pages-and-notes",
             title: "公開ページ・リリースノートを目視",
             category: "config",
             status: "manual",
             required: true,
+            okCriteria,
             detail: `${linksPart}${latestNoteText}（対象: ${formatFileList(mergedFiles)}）`,
           });
         }
@@ -633,12 +646,19 @@ export function buildPreDiffAndPackChecks(params: {
       }
 
       let detail = `${rule.summary}（対象: ${formatFileList(matched)}）`;
+      let okCriteria = rule.okCriteria;
       if (rule.id === "config.public-pages" && pageLinks) {
         detail = `${pageLinks} の表示を目視（対象: ${formatFileList(matched)}）`;
+        okCriteria = `${normalizeOrigin(params.origin!)} の変更ページが崩れず出ていれば OK`;
       } else if (rule.id === "config.release-notes") {
         detail = updatesLink
           ? `${updatesLink} で${latestNoteText}（対象: ${formatFileList(matched)}）`
           : `${latestNoteText}（対象: ${formatFileList(matched)}）`;
+        if (updatesLink && params.latestReleaseId) {
+          okCriteria = `${normalizeOrigin(params.origin!)}/updates を開き ${params.latestReleaseId} が崩れず出ていれば OK`;
+        } else if (updatesLink) {
+          okCriteria = `${normalizeOrigin(params.origin!)}/updates を開き文言と表示が崩れていなければ OK`;
+        }
       }
 
       items.push({
@@ -647,6 +667,7 @@ export function buildPreDiffAndPackChecks(params: {
         category: rule.category,
         status: "manual",
         required: rule.required,
+        okCriteria,
         detail,
         ...(rule.doc ? { doc: rule.doc } : {}),
       });
@@ -712,6 +733,12 @@ export function buildPreDiffAndPackChecks(params: {
       category: "pack",
       status: "manual",
       required: explicitlyRequested || pack.implemented ? pack.required : false,
+      ...(pack.id === "ai-workflow-eval"
+        ? {
+            okCriteria:
+              "Actions で run_ai_eval を有効にするか、bun run eval:auto / dev 実クライアントで通れば OK",
+          }
+        : {}),
       detail: `${pack.description}${matchedSuffix}（結果 JSON がある場合は --pack で取り込み可能）`,
       doc: pack.doc,
       source: pack.id,
@@ -738,20 +765,42 @@ export function buildPreDiffAndPackChecks(params: {
     const evalPack = resultMap.get("ai-workflow-eval");
     const evalAllPassed =
       evalPack !== undefined &&
-      evalPack.items.length > 0 &&
-      evalPack.items.every((item) => item.status === "pass");
-    if (!evalAllPassed) {
-      const detail =
-        aiWorkflowMatchedFiles.length > 0
-          ? `dev の /mcp に接続して記録・参照を確認（変更あり: ${formatFileList(aiWorkflowMatchedFiles)}。GOMA-270 評価パック実装後はそちらへ移行）`
-          : "dev の /mcp に接続し、参照・記録が 1 回通ることを確認する";
+      evalPack.items.some((item) => item.status === "pass") &&
+      evalPack.items.every(
+        (item) => item.status === "pass" || item.status === "skip",
+      );
+    const hasUserDbMigration = params.changedFiles.includes(
+      "server/src/userMigrations.ts",
+    );
+    if (evalAllPassed && hasUserDbMigration) {
       items.push({
         id: "pack.dev-mcp-smoke",
-        title: "dev で AI クライアントから 1 回記録・参照を試す",
+        title: "dev の既存アカウントで 1 回試す（DB 移行確認）",
         category: "pack",
         status: "manual",
         required: true,
-        detail,
+        okCriteria: "dev の既存アカウントで食事記録・一覧がエラーなく返れば OK",
+        detail:
+          "server/src/userMigrations.ts に変更あり（自動評価パックは新規 DB で通過済み。dev の既存アカウントでも 1 回確認）",
+      });
+    } else if (!evalAllPassed) {
+      const okCriteria = hasUserDbMigration
+        ? "dev の既存アカウントで食事記録・一覧がエラーなく返れば OK（DB 移行確認を兼ねる）"
+        : "dev の /mcp に繋いで 1 回食事記録・参照が通れば OK";
+      const detail =
+        aiWorkflowMatchedFiles.length > 0
+          ? `変更あり: ${formatFileList(aiWorkflowMatchedFiles)}`
+          : hasUserDbMigration
+            ? "対象: server/src/userMigrations.ts"
+            : undefined;
+      items.push({
+        id: "pack.dev-mcp-smoke",
+        title: "dev で AI クライアントから 1 回試す",
+        category: "pack",
+        status: "manual",
+        required: true,
+        okCriteria,
+        ...(detail ? { detail } : {}),
       });
     }
   }
@@ -1798,10 +1847,16 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
       "",
     );
     for (const item of requiredManualItems) {
-      const detail = item.detail ? ` — ${item.detail}` : "";
+      const body = item.okCriteria
+        ? item.detail && item.detail !== item.okCriteria
+          ? ` — ${item.okCriteria}（${item.detail}）`
+          : ` — ${item.okCriteria}`
+        : item.detail
+          ? ` — ${item.detail}`
+          : "";
       const links = itemLinks(item, report);
       const suffix = links ? ` ${links}` : "";
-      lines.push(`- [ ] **${item.title}**${detail}${suffix}`);
+      lines.push(`- [ ] **${item.title}**${body}${suffix}`);
     }
   }
 
@@ -1908,6 +1963,12 @@ function escapeSlackText(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
+function truncateText(text: string, maxChars: number): string {
+  const clean = text.replace(/\r?\n/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
 export function formatSlackMessage(report: ReleaseCheckReport): string {
   const summary = summarizeReport(report);
   const verdict = computeVerdict(report);
@@ -1923,7 +1984,7 @@ export function formatSlackMessage(report: ReleaseCheckReport): string {
         break;
       case "needs-review":
         icon = ":warning:";
-        heading = `ごまめし 本番リリース前チェック — 確認 ${summary.requiredManual} 件`;
+        heading = `ごまめし 本番リリース前チェック — 手動確認 ${summary.requiredManual} 件`;
         break;
       case "no-changes":
         icon = ":information_source:";
@@ -1980,22 +2041,34 @@ export function formatSlackMessage(report: ReleaseCheckReport): string {
   );
   lines.push(meta.join(" / "));
 
-  const attention = [
-    ...report.items.filter((item) => item.status === "fail"),
-    ...report.items.filter(
-      (item) => item.status === "manual" && isRequiredItem(item),
-    ),
-  ];
-  if (attention.length > 0) {
-    lines.push("");
-    for (const item of attention.slice(0, MAX_SLACK_ATTENTION_ITEMS)) {
-      const label = item.status === "fail" ? "NG" : "確認";
-      lines.push(`• ${label}: ${escapeSlackText(item.title)}`);
+  const failItems = report.items.filter((item) => item.status === "fail");
+  const requiredManualItems = report.items.filter(
+    (item) => item.status === "manual" && isRequiredItem(item),
+  );
+
+  if (failItems.length > 0) {
+    lines.push("", "*NG（修正が必要）:*");
+    for (const item of failItems.slice(0, MAX_SLACK_ATTENTION_ITEMS)) {
+      const suffix = item.detail
+        ? ` — ${escapeSlackText(truncateText(item.detail, 80))}`
+        : "";
+      lines.push(`• *${escapeSlackText(item.title)}*${suffix}`);
     }
-    const rest = attention.length - MAX_SLACK_ATTENTION_ITEMS;
-    if (rest > 0) {
-      lines.push(`...他 ${rest} 件`);
+    const rest = failItems.length - MAX_SLACK_ATTENTION_ITEMS;
+    if (rest > 0) lines.push(`...他 ${rest} 件`);
+  }
+
+  if (requiredManualItems.length > 0) {
+    lines.push("", "*あなたが手でやること（未完了）:*");
+    for (const item of requiredManualItems.slice(0, MAX_SLACK_ATTENTION_ITEMS)) {
+      const hint = item.okCriteria ?? item.detail ?? "";
+      const suffix = hint
+        ? ` — ${escapeSlackText(truncateText(hint, 120))}`
+        : "";
+      lines.push(`• *${escapeSlackText(item.title)}*${suffix}`);
     }
+    const rest = requiredManualItems.length - MAX_SLACK_ATTENTION_ITEMS;
+    if (rest > 0) lines.push(`...他 ${rest} 件`);
   }
 
   const slackLinks: string[] = [];

@@ -227,3 +227,18 @@ rsvg-convert -w 800 docs/ai-workflow-eval/fixtures/s05-nutrition-label.svg -o do
 4. バリデーション / サーバー計算（`server/src/actions.ts` など）: 機械的に弾ける不正入力やスキーマ不備。
 
 将来、API 経由の自動マルチターン評価ハーネスを導入する場合は、`.github/workflows/release-check.yml` 内で同じ `schemaVersion: 1` の結果 JSON を生成し、`bun scripts/release-check.ts --pack <file.json>` に渡すことでそのままリリーステストへ組み込めます。
+
+### Gemini 自動実行ランナー（`bun run eval:auto`）
+
+ローカルの `wrangler dev --local --test-scheduled`（一時ディレクトリ永続化・OAuth 2.1 + 本物の `UserDb`）を起動し、Gemini API（`GEMINI_API_KEY`、既定 `gemini-helium`）で Web 検索が必要な S03 を除く **8 シナリオ（S01, S02, S04 PNG 画像, S05 PNG 画像, S06, S07, S08 スレッド切替, S09）** を自動実行し、上記の `evaluateWorkflow()` で採点します。
+
+```sh
+# 起動・OAuth・MCP・scheduled バックアップ・R2 スナップショット回収の疎通のみ（GEMINI_API_KEY 不要）
+bun run eval:auto -- --smoke-only
+
+# 8 シナリオを自動実行し、Release Check 取り込み用 JSON を出力
+GEMINI_API_KEY=... bun run eval:auto -- --out /tmp/ai-workflow-eval.json
+bun run release:check -- --phase pre --pack /tmp/ai-workflow-eval.json
+```
+
+GitHub Actions の **Release Check** では、`run_ai_eval`（既定 `true`）かつ `GEMINI_API_KEY` が設定されているときに自動実行されます。
