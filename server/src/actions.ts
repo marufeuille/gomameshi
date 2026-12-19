@@ -23,13 +23,17 @@ import {
   MICRO_KEYS,
   MICRO_MAX,
   MICRO_ROUND,
+  NUTRIENT_TARGET_KEYS,
+  NUTRIENT_TARGET_MAX,
   TRACKED_KEYS,
   isTrackedKey,
   sugarOf,
   type MicroKey,
   type MicroValues,
+  type NutrientTargetKey,
   type TrackedKey,
 } from "./nutrients";
+import { macroPctToGrams } from "./referenceIntakes";
 import {
   coreMatchKey,
   foodCores,
@@ -1313,10 +1317,10 @@ type TargetHistoryRow = typeof schema.targetHistory.$inferSelect;
 const targetHistoryOut = z.object({
   id: z.number(),
   effectiveDate: z.string(),
-  kcal: z.number(),
-  proteinG: z.number(),
-  fatG: z.number(),
-  carbsG: z.number(),
+  kcal: z.number().nullable(),
+  proteinG: z.number().nullable(),
+  fatG: z.number().nullable(),
+  carbsG: z.number().nullable(),
 });
 
 function toTargetHistoryOut(
@@ -1337,6 +1341,43 @@ interface TargetValues {
   proteinG: number | null;
   fatG: number | null;
   carbsG: number | null;
+}
+
+export const nutrientTargetSourceZod = z.enum([
+  "user",
+  "dri_2025_rda",
+  "dri_2025_ai",
+  "dri_2025_dg",
+]);
+
+const nutrientTargetKeyZod = z.enum(
+  NUTRIENT_TARGET_KEYS as unknown as [NutrientTargetKey, ...NutrientTargetKey[]],
+);
+
+type NutrientTargetRow = typeof schema.nutrientTargets.$inferSelect;
+
+const nutrientTargetOut = z.object({
+  id: z.number(),
+  nutrient: nutrientTargetKeyZod,
+  effectiveDate: z.string(),
+  min: z.number().nullable(),
+  max: z.number().nullable(),
+  maxExclusive: z.boolean(),
+  source: nutrientTargetSourceZod,
+});
+
+function toNutrientTargetOut(
+  row: NutrientTargetRow,
+): z.infer<typeof nutrientTargetOut> {
+  return {
+    id: row.id,
+    nutrient: row.nutrient as NutrientTargetKey,
+    effectiveDate: row.effectiveDate,
+    min: row.minValue,
+    max: row.maxValue,
+    maxExclusive: row.maxExclusive === 1,
+    source: row.source,
+  };
 }
 
 async function readTargetValues(db: Db): Promise<TargetValues> {
@@ -1374,7 +1415,7 @@ async function writeTargetKey(
   }
 }
 
-/** Mirror the newest history row into the settings cache. */
+/** Mirror the newest history row into the settings cache (or clear when empty). */
 async function syncSettingsFromHistory(db: Db): Promise<void> {
   const rows = await db
     .select()
@@ -1382,7 +1423,13 @@ async function syncSettingsFromHistory(db: Db): Promise<void> {
     .orderBy(desc(schema.targetHistory.effectiveDate))
     .limit(1);
   const latest = rows[0];
-  if (!latest) return;
+  if (!latest) {
+    await writeTargetKey(db, "target_kcal", null);
+    await writeTargetKey(db, "target_protein_g", null);
+    await writeTargetKey(db, "target_fat_g", null);
+    await writeTargetKey(db, "target_carbs_g", null);
+    return;
+  }
   await writeTargetKey(db, "target_kcal", latest.kcal);
   await writeTargetKey(db, "target_protein_g", latest.proteinG);
   await writeTargetKey(db, "target_fat_g", latest.fatG);
@@ -1391,7 +1438,7 @@ async function syncSettingsFromHistory(db: Db): Promise<void> {
 
 function sameTargetValues(
   row: TargetHistoryRow,
-  v: { kcal: number; proteinG: number; fatG: number; carbsG: number },
+  v: TargetValues,
 ): boolean {
   return (
     row.kcal === v.kcal &&
@@ -1404,20 +1451,20 @@ function sameTargetValues(
 /**
  * After a current-target (settings) change, record it in the history:
  * a row dated today is created or — when the user re-saves on the same
- * day — updated in place. Skipped when the target set is incomplete
- * (any value cleared) or identical to the newest history row.
+ * day — updated in place. Skipped when all four fields are cleared or
+ * identical to the newest history row.
  */
 async function appendSettingsChangeToHistory(db: Db): Promise<void> {
   const t = await readTargetValues(db);
   if (
-    t.kcal == null ||
-    t.proteinG == null ||
-    t.fatG == null ||
+    t.kcal == null &&
+    t.proteinG == null &&
+    t.fatG == null &&
     t.carbsG == null
   ) {
     return;
   }
-  const values = {
+  const values: TargetValues = {
     kcal: t.kcal,
     proteinG: t.proteinG,
     fatG: t.fatG,
@@ -3054,17 +3101,68 @@ export const Actions = {
 
   upsertTargetHistory: defineAction({
     description:
-      "Adds or edits one target-history entry (effectiveDate + kcal / protein / fat / carbs grams). Pass id to edit an existing entry, omit it to add one; effectiveDate must not duplicate another entry's date. Afterwards the current targets are re-derived from the newest history entry.",
+      "Adds or edits one target-history entry (effectiveDate + optional kcal / protein / fat / carbs grams, or % of energy converted server-side when kcal is set). Pass id to edit an existing entry, omit it to add one; effectiveDate must not duplicate another entry's date. At least one of kcal/proteinG/fatG/carbsG (or *Pct) must be set. Afterwards the current targets are re-derived from the newest history entry.",
     request: z.object({
       id: z.number().int().positive().optional(),
       effectiveDate: dateStr,
-      kcal: z.number().positive().max(20000),
-      proteinG: z.number().positive().max(2000),
-      fatG: z.number().positive().max(2000),
-      carbsG: z.number().positive().max(2000),
+      kcal: z.number().positive().max(20000).nullable().optional(),
+      proteinG: z.number().positive().max(2000).nullable().optional(),
+      fatG: z.number().positive().max(2000).nullable().optional(),
+      carbsG: z.number().positive().max(2000).nullable().optional(),
+      proteinPct: z.number().positive().max(100).nullable().optional(),
+      fatPct: z.number().positive().max(100).nullable().optional(),
+      carbsPct: z.number().positive().max(100).nullable().optional(),
     }),
-    response: z.object({ ok: z.literal(true), id: z.number() }),
+    response: z.object({
+      ok: z.literal(true),
+      id: z.number(),
+      kcal: z.number().nullable(),
+      proteinG: z.number().nullable(),
+      fatG: z.number().nullable(),
+      carbsG: z.number().nullable(),
+    }),
     async handler(ctx, args) {
+      const kcal = args.kcal ?? null;
+      const pcts = [
+        ["protein", args.proteinG ?? null, args.proteinPct ?? null],
+        ["fat", args.fatG ?? null, args.fatPct ?? null],
+        ["carbs", args.carbsG ?? null, args.carbsPct ?? null],
+      ] as const;
+      for (const [label, g, pct] of pcts) {
+        if (g != null && pct != null) {
+          throw new Error(`${label} はグラムと％の両方を同時に指定できません`);
+        }
+      }
+      const anyPct = pcts.some(([, , pct]) => pct != null);
+      if (anyPct && kcal == null) {
+        throw new Error("％で指定するときは kcal も指定してください");
+      }
+      const pctSum = pcts.reduce((sum, [, , pct]) => sum + (pct ?? 0), 0);
+      if (pctSum > 100.001) {
+        throw new Error("PFC の％の合計が 100% を超えています");
+      }
+      const resolveMacro = (
+        label: string,
+        macro: "protein" | "fat" | "carbs",
+        g: number | null,
+        pct: number | null,
+      ): number | null => {
+        if (g != null) return g;
+        if (pct == null) return null;
+        const converted = macroPctToGrams(kcal!, macro, pct);
+        if (!(converted > 0 && converted <= 2000)) {
+          throw new Error(`${label} の％換算値（${converted}g）が範囲外です`);
+        }
+        return converted;
+      };
+      const proteinG = resolveMacro("たんぱく質", "protein", args.proteinG ?? null, args.proteinPct ?? null);
+      const fatG = resolveMacro("脂質", "fat", args.fatG ?? null, args.fatPct ?? null);
+      const carbsG = resolveMacro("炭水化物", "carbs", args.carbsG ?? null, args.carbsPct ?? null);
+
+      if (kcal == null && proteinG == null && fatG == null && carbsG == null) {
+        throw new Error("目標を1項目以上指定してください（削除は delete_target を使います）");
+      }
+
       const db = ctx.db<typeof schema>();
       const clash = await db
         .select()
@@ -3078,10 +3176,10 @@ export const Actions = {
       }
       const values = {
         effectiveDate: args.effectiveDate,
-        kcal: args.kcal,
-        proteinG: args.proteinG,
-        fatG: args.fatG,
-        carbsG: args.carbsG,
+        kcal,
+        proteinG,
+        fatG,
+        carbsG,
       };
       let id: number;
       if (args.id != null) {
@@ -3108,13 +3206,13 @@ export const Actions = {
       }
       await syncSettingsFromHistory(db);
       ctx.invalidateQueries();
-      return { ok: true as const, id };
+      return { ok: true as const, id, kcal, proteinG, fatG, carbsG };
     },
   }),
 
   deleteTargetHistory: defineAction({
     description:
-      "Deletes one target-history entry by id. Afterwards the current targets are re-derived from the newest remaining entry (settings are left as-is when no entries remain).",
+      "Deletes one target-history entry by id. Afterwards the current targets are re-derived from the newest remaining entry (settings are cleared when no entries remain).",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
@@ -3127,6 +3225,169 @@ export const Actions = {
         throw new Error("指定された目標履歴が見つかりません");
       }
       await syncSettingsFromHistory(db);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  listNutrientTargets: defineAction({
+    description:
+      "Returns the full dated history of salt, 糖質 and micronutrient targets, oldest first.",
+    request: z.object({}),
+    response: z.object({ entries: z.array(nutrientTargetOut) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.nutrientTargets)
+        .orderBy(
+          asc(schema.nutrientTargets.effectiveDate),
+          asc(schema.nutrientTargets.nutrient),
+          asc(schema.nutrientTargets.id),
+        );
+      return { entries: rows.map(toNutrientTargetOut) };
+    },
+  }),
+
+  upsertNutrientTargets: defineAction({
+    description:
+      "Adds or edits one or more dated nutrient target entries (salt, 糖質, micronutrients). Validates the whole batch before writing any row.",
+    request: z.object({
+      items: z
+        .array(
+          z.object({
+            id: z.number().int().positive().optional(),
+            nutrient: nutrientTargetKeyZod,
+            effectiveDate: dateStr,
+            min: z.number().min(0).nullable().optional(),
+            max: z.number().min(0).nullable().optional(),
+            maxExclusive: z.boolean().optional(),
+            source: nutrientTargetSourceZod.optional(),
+          }),
+        )
+        .min(1)
+        .max(NUTRIENT_TARGET_KEYS.length),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      entries: z.array(nutrientTargetOut),
+    }),
+    async handler(ctx, args) {
+      // 1. Validate every item before reading/writing so a batch fails atomically.
+      const seenIds = new Set<number>();
+      const seenKeys = new Set<string>();
+      const prepared = args.items.map((item) => {
+        const minValue = item.min ?? null;
+        const maxValue = item.max ?? null;
+        const maxLimit = NUTRIENT_TARGET_MAX[item.nutrient];
+        if (minValue == null && maxValue == null) {
+          throw new Error(`${item.nutrient}: min か max のどちらかを指定してください`);
+        }
+        if (minValue != null && minValue > maxLimit) {
+          throw new Error(`${item.nutrient}: min が上限（${maxLimit}）を超えています`);
+        }
+        if (maxValue != null && maxValue > maxLimit) {
+          throw new Error(`${item.nutrient}: max が上限（${maxLimit}）を超えています`);
+        }
+        const maxExclusive = maxValue != null && item.maxExclusive === true;
+        if (minValue != null && maxValue != null) {
+          if (maxExclusive ? minValue >= maxValue : minValue > maxValue) {
+            throw new Error(
+              `${item.nutrient}: min と max の大小関係が不正です`,
+            );
+          }
+        }
+        if (item.id != null) {
+          if (seenIds.has(item.id)) {
+            throw new Error(`id ${item.id} が重複しています`);
+          }
+          seenIds.add(item.id);
+        }
+        const pairKey = `${item.nutrient}\0${item.effectiveDate}`;
+        if (seenKeys.has(pairKey)) {
+          throw new Error(
+            `${item.effectiveDate} の ${item.nutrient} の目標が重複しています`,
+          );
+        }
+        seenKeys.add(pairKey);
+        return {
+          id: item.id,
+          nutrient: item.nutrient,
+          effectiveDate: item.effectiveDate,
+          minValue,
+          maxValue,
+          maxExclusive: maxExclusive ? 1 : 0,
+          source: item.source ?? ("user" as const),
+        };
+      });
+
+      const db = ctx.db<typeof schema>();
+      const existingRows = await db.select().from(schema.nutrientTargets);
+      const byId = new Map(existingRows.map((r) => [r.id, r]));
+      const byKey = new Map(
+        existingRows.map((r) => [`${r.nutrient}\0${r.effectiveDate}`, r]),
+      );
+
+      for (const item of prepared) {
+        if (item.id != null && !byId.has(item.id)) {
+          throw new Error(`指定された栄養素の目標（id: ${item.id}）が見つかりません`);
+        }
+        const clash = byKey.get(`${item.nutrient}\0${item.effectiveDate}`);
+        if (clash && clash.id !== item.id) {
+          throw new Error(
+            `${item.effectiveDate} の ${item.nutrient} の目標はすでに登録されています`,
+          );
+        }
+      }
+
+      const now = new Date();
+      const entries: z.infer<typeof nutrientTargetOut>[] = [];
+      for (const item of prepared) {
+        const values = {
+          nutrient: item.nutrient,
+          effectiveDate: item.effectiveDate,
+          minValue: item.minValue,
+          maxValue: item.maxValue,
+          maxExclusive: item.maxExclusive,
+          source: item.source,
+        };
+        if (item.id != null) {
+          const updated = await db
+            .update(schema.nutrientTargets)
+            .set({ ...values, updatedAt: now })
+            .where(eq(schema.nutrientTargets.id, item.id))
+            .returning();
+          const row = updated[0];
+          if (!row) throw new Error("upsertNutrientTargets: update returned no rows");
+          entries.push(toNutrientTargetOut(row));
+        } else {
+          const inserted = await db
+            .insert(schema.nutrientTargets)
+            .values(values)
+            .returning();
+          const row = inserted[0];
+          if (!row) throw new Error("upsertNutrientTargets: insert returned no rows");
+          entries.push(toNutrientTargetOut(row));
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, entries };
+    },
+  }),
+
+  deleteNutrientTarget: defineAction({
+    description: "Deletes one nutrient target history entry by id.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const deleted = await db
+        .delete(schema.nutrientTargets)
+        .where(eq(schema.nutrientTargets.id, args.id))
+        .returning({ id: schema.nutrientTargets.id });
+      if (!deleted[0]) {
+        throw new Error("指定された栄養素の目標が見つかりません");
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },

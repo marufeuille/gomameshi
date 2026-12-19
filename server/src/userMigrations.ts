@@ -249,6 +249,47 @@ export const USER_MIGRATIONS: UserMigration[] = [
       `ALTER TABLE foods ADD COLUMN source_kind TEXT`,
     ],
   },
+  {
+    // GOMA-285: allow partial kcal/PFC targets in target_history (nullable
+    // columns, keeping the same column set), add nutrient_targets for dated
+    // salt/sugar/micronutrient targets, and add internal target_guide_state
+    // (kept outside USER_TABLES so snapshots and isEmpty() stay unaffected).
+    tag: "0006_flexible_and_nutrient_targets",
+    statements: [
+      `CREATE TABLE target_history_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        effective_date TEXT NOT NULL,
+        kcal REAL,
+        protein_g REAL,
+        fat_g REAL,
+        carbs_g REAL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+      `INSERT INTO target_history_new (id, effective_date, kcal, protein_g, fat_g, carbs_g, created_at, updated_at)
+       SELECT id, effective_date, kcal, protein_g, fat_g, carbs_g, created_at, updated_at FROM target_history`,
+      `DROP TABLE target_history`,
+      `ALTER TABLE target_history_new RENAME TO target_history`,
+      `CREATE UNIQUE INDEX target_history_effective_date_unique ON target_history (effective_date)`,
+      `CREATE TABLE nutrient_targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nutrient TEXT NOT NULL,
+        effective_date TEXT NOT NULL,
+        min_value REAL,
+        max_value REAL,
+        max_exclusive INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+      `CREATE UNIQUE INDEX nutrient_targets_nutrient_date_unique ON nutrient_targets (nutrient, effective_date)`,
+      `CREATE INDEX nutrient_targets_date_idx ON nutrient_targets (effective_date)`,
+      `CREATE TABLE target_guide_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        shown_at INTEGER NOT NULL
+      )`,
+    ],
+  },
 ];
 
 /** The tables a user owns, in an order that imports cleanly. */
@@ -257,6 +298,7 @@ export const USER_TABLES = [
   "meal_logs",
   "settings",
   "target_history",
+  "nutrient_targets",
   "recipes",
   "consumption_groups",
   "audit_logs",

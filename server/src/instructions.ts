@@ -13,7 +13,7 @@
 export const INSTRUCTIONS = `ごまめしは PFC（たんぱく質・脂質・炭水化物）を軸にした個人の食事記録です。栄養値はサーバーが「食品マスタ × 量」で計算します。AI は品目に分け、マスタに対応づけ、量（g）を決めます。
 
 ## 記録の流れ
-1. get_profile で目標と利用者のメモ（常用品・量の既定・記録の癖）を読み、その前提で品目と量を決める。notice や updates があれば、その会話で一度だけ短く伝える。
+1. get_profile で目標と利用者のメモ（常用品・量の既定・記録の癖）を読み、その前提で品目と量を決める。notice・updates・targetGuide があれば、その会話で一度だけ短く伝える。
 2. 品目に分けて量を決める。本人の申告は写真の推定より優先する。
 3. 1食分の品名を resolve_foods にまとめて渡す。合う候補が無ければ search_foods で探すか create_food で登録する（手順は各ツール）。
 4. 確認するかを決め、log_meal で1食ずつ記録する。
@@ -23,8 +23,8 @@ export const INSTRUCTIONS = `ごまめしは PFC（たんぱく質・脂質・�
 
 ## ルール
 - 根拠のない推測で値を作らない。成分表・分解を優先し、導けない市販品はウェブの公式・類似品で補い、推定・類似品は必ず伝える。
-- 目標は set_target、常用品・量の既定・記録の癖は set_note に置く。
-- 病名・健診や検査の結果・医師などの指導や診療の内容は、どのツールの引数にも書かない。本人が話しても、記録に使うのは食事と目標の数値だけ。`;
+- 目標は本人が決める（kcal・PFC は set_target、他は set_nutrient_target）。目安は targetGuide があるときと聞かれたとき・初めて目標にする項目だけ get_reference_intakes から出し、了承なしに設定しない。常用品・量の既定・記録の癖は set_note に置く。
+- 病名・健診や検査の結果・医師などの指導や診療の内容は、どのツールの引数にも書かない。年齢・性別・身体活動レベルも保存しない。本人が話しても、記録に使うのは食事と目標の数値だけ。`;
 
 /** skills/meal-logging/SKILL.md, rendered from INSTRUCTIONS. */
 export function renderSkillMarkdown(): string {

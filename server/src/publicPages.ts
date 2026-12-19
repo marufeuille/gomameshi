@@ -40,7 +40,7 @@ export interface LegalRevision {
 export const GITHUB_REPO_URL = "https://github.com/marufeuille/gomameshi";
 export const LEGAL_EFFECTIVE_DATE = "2026年12月13日";
 export const TERMS_REVISED_DATE = "2026年12月14日";
-export const PRIVACY_REVISED_DATE = "2026年12月15日";
+export const PRIVACY_REVISED_DATE = "2026年12月19日";
 
 export const TERMS_REVISIONS: readonly LegalRevision[] = [
   {
@@ -54,6 +54,11 @@ export const TERMS_REVISIONS: readonly LegalRevision[] = [
 export const PRIVACY_REVISIONS: readonly LegalRevision[] = [
   {
     date: PRIVACY_REVISED_DATE,
+    summary:
+      "食塩・微量栄養素などの目標保存への対応に伴い、保存する情報の表記を「目標 PFC」から「目標（PFC・栄養素）」へ改定",
+  },
+  {
+    date: "2026年12月15日",
     summary: "流入元の集計および最終利用日・利用状況の集計に関する記載を追加",
   },
   {
@@ -968,7 +973,7 @@ export function privacyPage(cfg: PublicSiteConfig, origin: string | null = null)
 <ol>
 <li><strong>Google アカウント識別子のハッシュ値</strong>: Google の OpenID Connect により取得した不変識別子（<code>sub</code>）は平文では保存せず、秘密鍵（ペッパー）を用いた HMAC-SHA256 による不可逆ハッシュ値のみを管理用データベースに保存します。</li>
 <li><strong>アカウント・契約管理情報</strong>: 内部アカウント ID（お問い合わせ用 ID）、契約状態、トライアル・招待・データ自動削除予定日等の日時、最終利用日（日本時間の日付のみ。時刻や利用内容は含みません）、および Stripe の顧客 ID・サブスクリプション ID を管理用データベースに保存します。</li>
-<li><strong>食事記録等の利用データ</strong>: 利用者ごとに物理的に分離された専用データベース（Cloudflare Durable Objects SQLite）に、食事ログ、独自登録食品、レシピ、目標 PFC、摂取グループ、常用品や量の既定等のメモ、および MCP 書き込みの監査ログを保存します（利用者が削除し、表示・集計の対象から外れた記録を含みます）。</li>
+<li><strong>食事記録等の利用データ</strong>: 利用者ごとに物理的に分離された専用データベース（Cloudflare Durable Objects SQLite）に、食事ログ、独自登録食品、レシピ、目標（PFC・栄養素）、摂取グループ、常用品や量の既定等のメモ、および MCP 書き込みの監査ログを保存します（利用者が削除し、表示・集計の対象から外れた記録を含みます）。</li>
 <li><strong>認証・セッション情報</strong>: ブラウザセッション Cookie（<code>__Host-session</code>）のトークンは SHA-256 ハッシュ値のみを管理用データベースに保存し、生トークンは保存しません。OAuth クライアント登録情報・認可グラント・トークンは Cloudflare Workers KV に保存します。</li>
 <li><strong>決済・連絡先情報（Stripe が保持）</strong>: 有料プランの決済に必要なクレジットカード情報、請求先メールアドレス、請求書・領収書履歴等の情報は、決済代行会社である Stripe が直接取得・保持します。本サービスのサーバーにはこれらの決済情報・メールアドレスを保存しません。</li>
 <li><strong>流入元の集計</strong>: トップページの表示と新規登録について、どの経路から来たか（運営者が配布するリンクに付けたチャネル名、またはリファラーのドメイン）を、イベント単位で集計します。記録するのはイベントの種別・チャネル名・リファラーのドメイン・登録時の契約状態だけで、アカウント ID・IP アドレス・ブラウザの情報など個人と結び付く値は記録せず、個人と結び付けて利用することもありません。集計は Cloudflare の基盤内（Workers Analytics Engine）で行い、そのための Cookie やスクリプトは使用しません。</li>

@@ -129,3 +129,34 @@ export function sugarOf(carbsG: number, fiberG: number | null): number | null {
   if (fiberG == null) return null;
   return Math.max(0, round1(carbsG - fiberG));
 }
+
+/**
+ * Nutrients that can carry their own dated target (besides energy and PFC):
+ * salt, 糖質, and every micronutrient.
+ */
+export type NutrientTargetKey = "saltG" | "sugarG" | MicroKey;
+export const NUTRIENT_TARGET_KEYS: readonly NutrientTargetKey[] = [
+  "saltG",
+  "sugarG",
+  ...MICRO_KEYS,
+];
+
+export function isNutrientTargetKey(k: string): k is NutrientTargetKey {
+  return (NUTRIENT_TARGET_KEYS as readonly string[]).includes(k);
+}
+
+export const NUTRIENT_TARGET_ROUND = {
+  saltG: round2,
+  sugarG: round1,
+  ...MICRO_ROUND,
+} as Record<NutrientTargetKey, (n: number) => number>;
+
+export const NUTRIENT_TARGET_MAX = {
+  saltG: 1000,
+  sugarG: 2000,
+  ...MICRO_MAX,
+} as Record<NutrientTargetKey, number>;
+
+export const NUTRIENT_DEF_BY_KEY: Record<string, NutrientDef> = Object.fromEntries(
+  nutrientDefinitions().map((d) => [d.key, d]),
+);
