@@ -1,0 +1,134 @@
+# 本番リリースチェック
+
+本番（Worker `gomameshi`）へデプロイする前の確認と、デプロイ直後のスモークチェックを行う仕組みです。
+GitHub Actions の Job Summary（Markdown）と Slack（任意、`SLACK_WEBHOOK_URL`）へ同じ要点を出力します。
+
+## 公開リポジトリとの境界
+
+このリポジトリは公開リポジトリです。ここに置くのは**仕組み・差分ルール・評価パックの形式**だけです。
+毎回の実施結果、実測スコア、チェック判断メモ、環境固有の ID やトークンはコミットせず、GitHub Actions の Summary・Slack・非公開ドキュメント側で管理してください。
+
+## 全体の流れ
+
+1. **本番リリース前チェック（手動）**: GitHub Actions → **Release Check** → Run workflow を実行する
+   - 直近の成功した本番デプロイ（`ci.yml` の `deploy` ジョブ）を自動検出し、`HEAD` までの差分を集計
+   - `HEAD` に対する push CI（`check`・`deploy-dev`）と `Security audit` の状態を確認
+   - `dev` 環境へ HTTP スモークを実行（Access 保護の確認を含む）
+   - 変更ファイルに応じて必要な手動チェックと評価パック（例: `ai-workflow-eval`）をチェックリスト化
+2. **確認**: Summary または Slack に出た `FAIL`（必須）と `MANUAL`（必須）を解消・目視確認する
+3. **本番デプロイ（手動）**: GitHub Actions → **CI** → Run workflow で `target: production` を選ぶ
+4. **本番デプロイ後スモーク（自動）**: `deploy` ジョブ末尾で `--phase post` が自動実行され、本番の HTTP スモーク結果を Summary と Slack へ出力する
+
+## ローカル実行（CLI）
+
+```sh
+# 事前チェック（dev 対象）
+bun run release:check -- --phase pre
+
+# 差分基準を明示して実行
+bun run release:check -- --phase pre --base <commit>
+
+# 評価パック結果 JSON を取り込んで実行
+bun run release:check -- --phase pre --pack path/to/eval-result.json
+
+# 事後スモーク（production 対象）
+bun run release:check -- --phase post
+```
+
+### 主なオプション
+
+| オプション | 既定値 | 内容 |
+| --- | --- | --- |
+| `--phase <pre\|post>` | `pre` | 事前チェック（`pre`）または事後スモーク（`post`） |
+| `--env <dev\|production>` | `pre->dev`, `post->production` | 対象環境（URL と `APP_MODE` は `wrangler.jsonc` から取得） |
+| `--mode <saas\|selfhost>` | `wrangler.jsonc` の値 | 動作モードの上書き |
+| `--url <origin>` | `wrangler.jsonc` の値 | 対象オリジンの上書き（`https:` または `localhost` のみ） |
+| `--base <ref>` | 自動検出 | 差分比較の基準コミット |
+| `--head <ref>` | `HEAD` | 対象コミット |
+| `--expected-release <id\|none>` | 最新の SaaS リリースノート | `/updates` 上で存在確認する `id`（`none` で無効化） |
+| `--pack <file.json>` | — | 評価パック結果 JSON を取り込む（複数指定可） |
+| `--include-pack <id[,id...]>` | — | 登録済み評価パックを差分に関係なく含める |
+| `--include-all-packs` | `false` | 登録済みの全評価パックを含める |
+| `--skip-http` | `false` | HTTP スモークをスキップ |
+| `--skip-ci` | `false` | GitHub Actions の状態確認をスキップ |
+| `--wait-seconds <n>` | `0` | HTTP スモーク開始前の待機秒数 |
+| `--retries <n>` | `1` | HTTP チェックごとの試行回数 |
+| `--retry-delay-ms <n>` | `2000` | HTTP リトライ間隔（ミリ秒） |
+| `--format <markdown\|json>` | `markdown` | 標準出力の形式 |
+| `--json-out <path>` | — | JSON レポートをファイルに書き出す |
+| `--notify-slack` | `false` | `SLACK_WEBHOOK_URL` が設定されていれば通知を送る |
+| `--strict-manual` | `false` | 必須 `MANUAL` 項目が残っている場合も終了コード `1` にする |
+
+### 環境変数
+
+| 変数 | 用途 |
+| --- | --- |
+| `GH_TOKEN` / `GITHUB_TOKEN` | `gh` 経由での前回本番デプロイ検出・CI 状態確認 |
+| `SLACK_WEBHOOK_URL` | `--notify-slack` 指定時の通知先（未設定ならスキップ） |
+| `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | 任意。設定時は `dev` の画面系ページも Access 経由で自動スモークする |
+
+## 差分トリガー一覧（`pre`）
+
+| 変更パス | チェック項目 | 必須 |
+| --- | --- | --- |
+| `drizzle-control/` | 管理用 D1 マイグレーション確認 | 必須 |
+| `server/src/userMigrations.ts` | UserDb マイグレーション確認 | 必須 |
+| `server/src/publicPages.ts`, `articles.ts`, `legalNotice.ts`, `styles.ts`, `html.ts`, `heroImageData.ts` | 公開ページ表示確認 | 必須 |
+| `server/src/releaseNotes.ts`, `CHANGELOG.md` | リリースノート確認 | 必須 |
+| `server/src/`（`releaseNotes.ts` 未変更時） | リリースノート追記要否の確認 | 任意 |
+| `server/src/billing.ts`, `billingRoutes.ts`, `stripe.ts`, `mcpGate.ts` | 課金・Stripe 確認 | 必須 |
+| `server/src/oauth.ts`, `saasAuth.ts`, `google.ts`, `session.ts`, `turnstile.ts`, `accountRoutes.ts`, `access.ts` | 認証・アカウント確認 | 必須 |
+| `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認 | 必須 |
+| `package.json`, `bun.lock` | 依存パッケージ更新確認 | 任意 |
+| `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval` | 必須 |
+
+## 評価パックの追加・取り込み
+
+手動・半自動の評価パック（例: 実 AI クライアント向けシナリオ評価パック / GOMA-270）は、共通の結果 JSON（`schemaVersion: 1`）を `--pack <file.json>` で渡すと、リリースチェックの表・Summary・Slack に同じ `PASS` / `FAIL` / `MANUAL` / `SKIP` 形式で合流します。
+
+### 結果 JSON 形式（`schemaVersion: 1`）
+
+```json
+{
+  "schemaVersion": 1,
+  "packId": "ai-workflow-eval",
+  "title": "実 AI クライアント記録ワークフロー評価パック",
+  "target": "https://dev.example.app/mcp",
+  "generatedAt": "2026-12-19T00:00:00Z",
+  "items": [
+    {
+      "id": "scenario-01",
+      "title": "確定入力の即時記録",
+      "status": "pass",
+      "detail": "resolve_foods -> log_meal の順序と報告形式を確認",
+      "required": true
+    },
+    {
+      "id": "scenario-02",
+      "title": "曖昧入力への質問",
+      "status": "manual",
+      "detail": "クライアントごとの目視確認待ち",
+      "required": true,
+      "doc": "docs/release-check.md#評価パックの追加取り込み"
+    }
+  ]
+}
+```
+
+- `packId`: 英小文字・数字で始まる `[a-z0-9_-]`（最大 64 文字）
+- `status`: `pass` / `fail` / `manual` / `skip` のいずれか
+- `items[].id`: パック内で一意
+- `--pack` で指定した `packId` が対象パック（例: `ai-workflow-eval`）と一致すると、既定の `MANUAL` プレースホルダーは結果 JSON の各項目に置き換わります
+- `ai-workflow-eval` の全項目が `pass` のときは、常設の `dev で実 AI クライアントからの基本疎通確認` を自動的に省略します
+- 未登録の `packId` を渡した場合も、そのままチェック結果に合流します
+
+### 新しいパックを登録する
+
+`scripts/releaseCheck.ts` の `RELEASE_CHECK_PACKS` に定義（`id`・`title`・`description`・`triggers`・`required`・`doc`・`defaultCommand`）を追加します。
+将来、自動評価ハーネス等を GitHub Actions で動かす場合は、`.github/workflows/release-check.yml` 内で結果 JSON を生成し、`--pack` で `bun scripts/release-check.ts` に渡すだけで統合できます。
+
+## 補足
+
+- **`/?ref=release-check`**: SaaS の LP 表示チェックは `direct` 流入の集計と混ざらないよう `?ref=release-check` を付けてリクエストします。
+- **`dev` の Cloudflare Access 保護**: `dev` では Service Token を付けない `GET /` が Access 認証へリダイレクトまたは `403` になることを確認します。リダイレクト先 URL（テナント名や署名付きクエリ）は判定にのみ使い、出力には含めません。
+- **Cloudflare チャレンジ（`403 cf-mitigated`）**: `/mcp` と `/.well-known/*` などの機械向けパスはボット対策の例外対象なので `FAIL` 扱い、ブラウザ向け公開ページは `MANUAL`（目視確認）扱いにします。

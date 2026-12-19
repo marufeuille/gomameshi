@@ -1,0 +1,77 @@
+name: Release Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "差分比較の基準コミット（空欄なら直近の成功した本番デプロイを自動検出）"
+        type: string
+        required: false
+        default: ""
+      include_packs:
+        description: "強制的に含める評価パック ID（カンマ区切り、例: ai-workflow-eval）"
+        type: string
+        required: false
+        default: ""
+      include_all_packs:
+        description: "登録済みの全評価パックをチェックリストに含める"
+        type: boolean
+        required: false
+        default: false
+      skip_http:
+        description: "dev 環境への HTTP スモークチェックをスキップする"
+        type: boolean
+        required: false
+        default: false
+      notify_slack:
+        description: "結果を SLACK_WEBHOOK_URL へ通知する（未設定ならスキップ）"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+# third-party action は ci.yml と同じく full commit SHA で固定する。
+# シークレットはジョブレベル env: に置かず、必要なステップにだけ付ける。
+# 本番デプロイ（target=production）はこのワークフローから実行しない。
+jobs:
+  pre-release-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - name: Run pre-release check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          BASE_REF: ${{ inputs.base_ref }}
+          INCLUDE_PACKS: ${{ inputs.include_packs }}
+          INCLUDE_ALL_PACKS: ${{ inputs.include_all_packs == true }}
+          SKIP_HTTP: ${{ inputs.skip_http == true }}
+          NOTIFY_SLACK: ${{ inputs.notify_slack == true }}
+        run: |
+          set -- --phase pre
+          if [ -n "$BASE_REF" ]; then
+            set -- "$@" --base "$BASE_REF"
+          fi
+          if [ -n "$INCLUDE_PACKS" ]; then
+            set -- "$@" --include-pack "$INCLUDE_PACKS"
+          fi
+          if [ "$INCLUDE_ALL_PACKS" = "true" ]; then
+            set -- "$@" --include-all-packs
+          fi
+          if [ "$SKIP_HTTP" = "true" ]; then
+            set -- "$@" --skip-http
+          fi
+          if [ "$NOTIFY_SLACK" = "true" ]; then
+            set -- "$@" --notify-slack
+          fi
+          bun scripts/release-check.ts "$@"

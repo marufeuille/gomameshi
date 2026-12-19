@@ -90,6 +90,9 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `drizzle/` | 単一ユーザー時代の D1 のマイグレーション（移行元。もう増やさない） |
 | `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション・契約・処理済み Webhook・管理監査ログ） |
 | `scripts/admin.ts` | 管理者 CLI（`account` / `comp` / `uncomp` / `ban` / `invite` / `purge` / `audit`） |
+| `scripts/release-check.ts` | 本番リリース前チェック・本番デプロイ後スモークの CLI（`bun run release:check`） |
+| `scripts/releaseCheck.ts` | リリースチェックのロジック・評価パック形式・HTTP スモーク・通知整形 |
+| `docs/release-check.md` | 本番リリースチェックと評価パック（`schemaVersion: 1`）の手順 |
 | `scripts/gen-changelog.ts` | `server/src/releaseNotes.ts` から `CHANGELOG.md` を生成（`bun run gen:changelog`） |
 | `scripts/restore-control-sql.ts` | R2 の管理用 D1 JSON バックアップからリストア SQL を生成 |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |

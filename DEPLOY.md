@@ -4,7 +4,8 @@
 
 1. PR を出すと CI（typecheck・テスト）が走る
 2. `main` にマージすると、CI のあと `deploy-dev` ジョブが **dev**（Worker `gomameshi-dev`）にデプロイする
-3. **本番**（Worker `gomameshi`）へは手動でだけ出す: GitHub の Actions → CI →「Run workflow」で `target` に `production` を選ぶ
+3. 本番前に GitHub Actions → **Release Check** を手動実行し、差分チェック・`dev` スモーク・必要な評価パックを確認する（詳細は [docs/release-check.md](docs/release-check.md)）
+4. **本番**（Worker `gomameshi`）へは手動でだけ出す: GitHub の Actions → CI →「Run workflow」で `target` に `production` を選ぶ（デプロイ直後に本番スモークが自動で走る）
 
 ## 環境
 
@@ -82,6 +83,15 @@ API トークンの権限:
 | `DEPENDABOT_AUTOMERGE_TOKEN` | 対象リポジトリ限定の Fine-grained PAT（権限: `Contents: Read and write` / `Pull requests: Read and write` / `Workflows: Read and write`）。デフォルトの `GITHUB_TOKEN` ではマージ後の `push` CI（`deploy-dev`）が連鎖発火せず、`.github/workflows/*` の更新 PR もマージできないため別トークンを使います |
 | `GEMINI_API_KEY` | Google AI Studio の API キー（major 更新の破壊的変更レビューおよび CI / audit 失敗ログ要約に使用。未設定の場合、major 更新 PR は安全側で保留になります） |
 | `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL（マージ・保留・エラー時のみ通知。未設定なら通知しません） |
+
+#### リリースチェック（任意）
+
+`.github/workflows/release-check.yml` と本番デプロイ後スモークで使います（未設定でもチェック自体は動作します）。
+
+| 名前 | 中身 |
+|---|---|
+| `SLACK_WEBHOOK_URL` | 上記と同じ Slack Incoming Webhook URL（結果サマリの通知先。未設定ならスキップ） |
+| `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | Cloudflare Access の Service Token（設定すると `dev` の画面系ページも自動スモークします） |
 
 ### Cloudflare のリソース（作成済み、ID は `wrangler.jsonc`）
 
