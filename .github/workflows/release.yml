@@ -1,0 +1,304 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_to_production:
+        description: "チェック通過後に本番デプロイ（production 承認待ち）へ進む（OFF なら事前チェックのみ）"
+        type: boolean
+        required: false
+        default: true
+      run_ai_eval:
+        description: "実 AI（Gemini）による 8 シナリオ自動評価を実行する（GEMINI_API_KEY 設定時）"
+        type: boolean
+        required: false
+        default: true
+      ai_eval_model:
+        description: "AI 自動評価に使う Gemini モデル（空欄なら既定 gemini-helium）"
+        type: string
+        required: false
+        default: ""
+      base_ref:
+        description: "差分比較の基準コミット（空欄なら直近の成功した本番デプロイを自動検出）"
+        type: string
+        required: false
+        default: ""
+      include_packs:
+        description: "強制的に含める評価パック ID（カンマ区切り、例: ai-workflow-eval）"
+        type: string
+        required: false
+        default: ""
+      include_all_packs:
+        description: "登録済みの全評価パックをチェックリストに含める"
+        type: boolean
+        required: false
+        default: false
+      skip_http:
+        description: "dev 環境への HTTP スモークチェックをスキップする（deploy_to_production=false 時のみ）"
+        type: boolean
+        required: false
+        default: false
+      notify_slack:
+        description: "事前チェック結果を SLACK_WEBHOOK_URL へ通知する（未設定ならスキップ）"
+        type: boolean
+        required: false
+        default: true
+      emergency_skip_check:
+        description: "【非常口】リリースチェックを省略して本番デプロイ承認へ進む（check は必ず実行）"
+        type: boolean
+        required: false
+        default: false
+      emergency_reason:
+        description: "【非常口】リリースチェックを省略する理由（emergency_skip_check 有効時は必須）"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+# third-party action は ci.yml と同じく full commit SHA で固定する。
+# シークレットはジョブレベル env: に置かず、必要なステップにだけ付ける。
+# 本番デプロイ（deploy）は check + pre-release-check 通過（または理由付き非常口）のあと、
+# GitHub Environment `production` の承認を経て実行する。
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release inputs
+        env:
+          DEPLOY_TO_PRODUCTION: ${{ inputs.deploy_to_production == true }}
+          RUN_AI_EVAL: ${{ inputs.run_ai_eval == true }}
+          SKIP_HTTP: ${{ inputs.skip_http == true }}
+          EMERGENCY_SKIP_CHECK: ${{ inputs.emergency_skip_check == true }}
+          EMERGENCY_REASON: ${{ inputs.emergency_reason }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          if [ "$DEPLOY_TO_PRODUCTION" = "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::本番デプロイは main ブランチからのみ実行できます（現在: $GITHUB_REF）。"
+            exit 1
+          fi
+          if [ "$EMERGENCY_SKIP_CHECK" = "true" ] && [ "$DEPLOY_TO_PRODUCTION" != "true" ]; then
+            echo "::error::emergency_skip_check は deploy_to_production=true のときだけ使用できます。"
+            exit 1
+          fi
+          if [ "$EMERGENCY_SKIP_CHECK" = "true" ]; then
+            trimmed_reason="$(printf '%s' "$EMERGENCY_REASON" | tr -d '[:space:]')"
+            if [ -z "$trimmed_reason" ]; then
+              echo "::error::emergency_skip_check を有効にする場合は emergency_reason を必ず入力してください。"
+              exit 1
+            fi
+          fi
+          if [ "$DEPLOY_TO_PRODUCTION" = "true" ] && [ "$EMERGENCY_SKIP_CHECK" != "true" ]; then
+            if [ "$SKIP_HTTP" = "true" ] || [ "$RUN_AI_EVAL" != "true" ]; then
+              echo "::error::通常の本番リリースでは skip_http / run_ai_eval=false による部分スキップはできません。緊急時は emergency_skip_check と emergency_reason を指定してください。"
+              exit 1
+            fi
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Test
+        run: bun run test
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - name: Check generated Worker types are current
+        run: |
+          bun run cf-typegen
+          git diff --exit-code -- server/worker-configuration.d.ts
+        env:
+          WRANGLER_SEND_METRICS: "false"
+
+  pre-release-check:
+    needs: check
+    if: inputs.emergency_skip_check != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - name: Check AI eval availability
+        id: ai_eval
+        env:
+          RUN_AI_EVAL: ${{ inputs.run_ai_eval == true }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ "$RUN_AI_EVAL" = "true" ] && [ -n "$GEMINI_API_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::AI workflow eval skipped (run_ai_eval=$RUN_AI_EVAL)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install dependencies for AI workflow eval
+        if: steps.ai_eval.outputs.enabled == 'true'
+        run: bun install --frozen-lockfile
+      - name: Run AI workflow evaluation pack (Gemini)
+        if: steps.ai_eval.outputs.enabled == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.ai_eval_model }}
+          WRANGLER_SEND_METRICS: "false"
+        run: bun scripts/eval-auto.ts --out /tmp/ai-workflow-eval.json --no-fail-exit
+      - name: Run pre-release check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          BASE_REF: ${{ inputs.base_ref }}
+          INCLUDE_PACKS: ${{ inputs.include_packs }}
+          INCLUDE_ALL_PACKS: ${{ inputs.include_all_packs == true }}
+          SKIP_HTTP: ${{ inputs.skip_http == true }}
+          NOTIFY_SLACK: ${{ inputs.notify_slack == true }}
+          DEPLOY_TO_PRODUCTION: ${{ inputs.deploy_to_production == true }}
+        run: |
+          set -- --phase pre --wait-ci-seconds 180
+          if [ -n "$BASE_REF" ]; then
+            set -- "$@" --base "$BASE_REF"
+          fi
+          if [ -n "$INCLUDE_PACKS" ]; then
+            set -- "$@" --include-pack "$INCLUDE_PACKS"
+          fi
+          if [ "$INCLUDE_ALL_PACKS" = "true" ]; then
+            set -- "$@" --include-all-packs
+          fi
+          if [ -f /tmp/ai-workflow-eval.json ]; then
+            set -- "$@" --pack /tmp/ai-workflow-eval.json
+          fi
+          if [ "$SKIP_HTTP" = "true" ]; then
+            set -- "$@" --skip-http
+          fi
+          if [ "$NOTIFY_SLACK" = "true" ]; then
+            set -- "$@" --notify-slack
+          fi
+          if [ "$DEPLOY_TO_PRODUCTION" = "true" ]; then
+            set -- "$@" --approval-pending
+          fi
+          bun scripts/release-check.ts "$@"
+
+  # 本番（Worker gomameshi）は production Environment の承認を経てからデプロイする。
+  deploy:
+    needs: [check, pre-release-check]
+    environment: production
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      inputs.deploy_to_production == true &&
+      needs.check.result == 'success' &&
+      (
+        needs.pre-release-check.result == 'success' ||
+        (inputs.emergency_skip_check == true && needs.pre-release-check.result == 'skipped')
+      )
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Record emergency bypass
+        if: inputs.emergency_skip_check == true
+        env:
+          EMERGENCY_REASON: ${{ inputs.emergency_reason }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          sanitized_reason="$(printf '%s' "$EMERGENCY_REASON" | tr '\r\n' '  ')"
+          {
+            printf '## 非常口による本番デプロイ\n\n'
+            printf -- '- **状態**: リリースチェック（`pre-release-check`）を省略（`check` は通過）\n'
+            printf -- '- **実行者**: %s\n' "$GITHUB_ACTOR"
+            printf -- '- **対象コミット**: `%s`\n' "$GITHUB_SHA"
+            printf -- '- **理由**: %s\n\n' "$sanitized_reason"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::非常口（emergency_skip_check）によりリリースチェックを省略して本番デプロイを進めます。"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Skip until Cloudflare is set up
+        id: ready
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets are not set; skipping deploy."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          bun-version-file: package.json
+      - if: steps.ready.outputs.ok == 'true'
+        run: bun install --frozen-lockfile
+      - name: Ensure Cloudflare Access protects the consent page
+        id: access
+        if: steps.ready.outputs.ok == 'true'
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: node scripts/ensure-access.mjs
+      - name: Apply control database migrations
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bunx wrangler d1 migrations apply DB --remote
+      - name: Ensure backups expire after 90 days
+        id: lifecycle
+        if: steps.ready.outputs.ok == 'true'
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if bunx wrangler r2 bucket lifecycle list gomameshi-backups | grep -q expire-90d; then
+            echo "lifecycle rule already present"
+          else
+            bunx wrangler r2 bucket lifecycle add gomameshi-backups expire-90d --expire-days 90 --force
+          fi
+      - name: Deploy Worker
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ACCESS_TEAM_DOMAIN: ${{ steps.access.outputs.team_domain }}
+          ACCESS_AUD: ${{ steps.access.outputs.aud }}
+          ACCESS_MODE: ${{ steps.access.outputs.mode }}
+        run: |
+          set --
+          if [ -n "$ACCESS_TEAM_DOMAIN" ] && [ -n "$ACCESS_AUD" ]; then
+            set -- --var "ACCESS_TEAM_DOMAIN:$ACCESS_TEAM_DOMAIN" --var "ACCESS_AUD:$ACCESS_AUD"
+          elif [ "$ACCESS_MODE" = "saas" ]; then
+            echo "::notice::saas mode; people sign in with Google and Access does not guard the consent page."
+          else
+            echo "::warning::Access is not configured; the consent page will refuse everyone until it is."
+          fi
+          bunx wrangler deploy "$@"
+      - name: Run production smoke check
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          EMERGENCY_SKIP_CHECK: ${{ inputs.emergency_skip_check == true }}
+          EMERGENCY_REASON: ${{ inputs.emergency_reason }}
+        run: |
+          set -- --phase post --wait-seconds 5 --retries 3 --retry-delay-ms 3000 --notify-slack
+          if [ "$EMERGENCY_SKIP_CHECK" = "true" ] && [ -n "$EMERGENCY_REASON" ]; then
+            set -- "$@" --emergency-reason "$EMERGENCY_REASON"
+          fi
+          bun scripts/release-check.ts "$@"
+      # ライフサイクル設定はデプロイを止めるほどではないが、失敗したまま緑にはしない。
+      - name: Fail if backups have no expiry rule
+        if: steps.ready.outputs.ok == 'true' && steps.lifecycle.outcome == 'failure'
+        run: |
+          echo "::error::gomameshi-backups に expire-90d ルールを設定できませんでした。管理用 D1 のスナップショットが無期限に残ります。"
+          exit 1

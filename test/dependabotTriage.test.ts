@@ -536,7 +536,8 @@ describe("Slack notification helpers", () => {
     const slackText = formatSlackMessage(mergedReport);
     expect(slackText).toContain("マージ済み (1件)");
     expect(slackText).toContain("dev 反映済み");
-    expect(slackText).toContain("target=production");
+    expect(slackText).toContain("Actions → Release");
+    expect(slackText).toContain("production");
 
     const summaryMd = formatJobSummaryMarkdown(mergedReport);
     expect(summaryMd).toContain("Dependabot Automerge");

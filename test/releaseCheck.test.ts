@@ -162,7 +162,7 @@ describe("isSafeGitRef / isSafeRepo / URL and JST helpers", () => {
       }),
     ).toEqual({
       compareUrl: "https://github.com/example/gomameshi/compare/1111111...2222222",
-      ciWorkflowUrl: "https://github.com/example/gomameshi/actions/workflows/ci.yml",
+      releaseWorkflowUrl: "https://github.com/example/gomameshi/actions/workflows/release.yml",
     });
     expect(
       buildRepoLinks({
@@ -171,7 +171,7 @@ describe("isSafeGitRef / isSafeRepo / URL and JST helpers", () => {
         baseSha: "1111111",
         headSha: "2222222",
       }),
-    ).toEqual({ compareUrl: null, ciWorkflowUrl: null });
+    ).toEqual({ compareUrl: null, releaseWorkflowUrl: null });
   });
 
   it("formats ISO timestamps in JST and computes verdict", () => {
@@ -954,7 +954,7 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
     expect(manualSlack.startsWith(":warning:")).toBe(true);
     expect(manualSlack).toContain("手動確認 1 件");
     expect(manualSlack).toContain("• *公開ページを目視* — dev の /updates が崩れず出ていれば OK");
-    expect(manualSlack).toContain("<https://github.com/example/gomameshi/actions/workflows/ci.yml|本番デプロイ>");
+    expect(manualSlack).toContain("<https://github.com/example/gomameshi/actions/workflows/release.yml|本番リリース>");
     expect(manualSlack).not.toContain("任意確認");
 
     const clean = makeReport({
@@ -970,5 +970,47 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
     expect(cleanSlack).toContain("ごまめし 本番リリース OK");
     expect(cleanSlack).toContain("最新リリース: `2026-12-19`");
     expect(formatMarkdownReport(clean)).toContain(":white_check_mark: 本番リリース OK");
+  });
+
+  it("guides production approval when approvalPending is set and hides approval link when blocked", () => {
+    const pending = makeReport({
+      approvalPending: true,
+      items: [
+        { id: "p1", title: "HTTP", category: "http", status: "pass" },
+        { id: "m1", title: "公開ページを目視", category: "config", status: "manual", required: true },
+      ],
+    });
+    const pendingMd = formatMarkdownReport(pending);
+    expect(pendingMd).toContain("Review deployments");
+    expect(pendingMd).toContain("`production` を承認");
+
+    const pendingSlack = formatSlackMessage(pending);
+    expect(pendingSlack).toContain("<https://github.com/example/gomameshi/actions/runs/123|確認・本番デプロイ承認>");
+    expect(pendingSlack).not.toContain("|詳細>");
+    expect(pendingSlack).not.toContain("|本番リリース>");
+
+    const blockedPending = makeReport({
+      approvalPending: true,
+      items: [
+        { id: "f1", title: "HTTP 失敗", category: "http", status: "fail", required: true },
+      ],
+    });
+    const blockedSlack = formatSlackMessage(blockedPending);
+    expect(blockedSlack).not.toContain("確認・本番デプロイ承認");
+    expect(blockedSlack).not.toContain("|本番リリース>");
+  });
+
+  it("renders emergency bypass reason in post-deploy markdown and Slack reports", () => {
+    const emergency = makeReport({
+      phase: "post",
+      environment: "production",
+      emergencyReason: "障害復旧のため <緊急> & 優先反映\n2行目",
+      items: [{ id: "p1", title: "HTTP", category: "http", status: "pass" }],
+    });
+    const md = formatMarkdownReport(emergency);
+    expect(md).toContain("- **非常口（リリースチェック省略）**: 障害復旧のため <緊急> & 優先反映 2行目");
+
+    const slack = formatSlackMessage(emergency);
+    expect(slack).toContain(":rotating_light: *非常口（リリースチェック省略）*: 障害復旧のため &lt;緊急&gt; &amp; 優先反映 2行目");
   });
 });

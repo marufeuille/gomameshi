@@ -10,14 +10,28 @@ GitHub Actions の Job Summary（Markdown）と Slack（任意、`SLACK_WEBHOOK_
 
 ## 全体の流れ
 
-1. **本番リリース前チェック（手動）**: GitHub Actions → **Release Check** → Run workflow を実行する
-   - 直近の成功した本番デプロイ（`ci.yml` の `deploy` ジョブ）を自動検出し、`HEAD` までの差分を集計
+1. **本番リリース実行（手動）**: GitHub Actions → **Release** → Run workflow を実行する（既定 `deploy_to_production: true`）
+   - `check` ジョブで typecheck・テスト・型生成チェックを必ず実行する
+   - `pre-release-check` ジョブで直近の成功した本番デプロイ（`release.yml` または旧 `ci.yml` の `deploy` ジョブ）を自動検出し、`HEAD` までの差分を集計
    - `HEAD` に対する push CI（`check`・`deploy-dev`）の完了を最大 180 秒待機し、`Security audit` の状態を確認
    - `dev` 環境へ HTTP スモークを実行（Access 保護の確認を含む）
-   - 先頭に結論（出して OK / 確認 N 件 / NG N 件）と次の一手（差分・`ci.yml`・`dev` 直リンク）を表示し、自動チェック結果は折りたたんで出力
-2. **確認**: Summary または Slack に出た NG・必須の確認項目を解消する（GitHub Actions の Summary 上ではチェックボックスを押せないため、Linear や手元メモへ貼って消化する。NG がある場合は Summary 末尾に Linear チケット起票用テンプレートが出力される）
-3. **本番デプロイ（手動）**: GitHub Actions → **CI** → Run workflow で `target: production` を選ぶ
-4. **本番デプロイ後スモーク（自動）**: `deploy` ジョブ末尾で `--phase post` が自動実行され、本番の HTTP スモーク結果を Summary と Slack へ出力する
+   - 自動チェックで必須 NG が出た場合はここで終了し、本番デプロイ承認には進めない
+   - 先頭に結論（出して OK / 確認 N 件 / NG N 件）と次の一手（差分・承認手順・`dev` 直リンク）を表示し、自動チェック結果は折りたたんで出力
+2. **確認と承認**: Summary または Slack に出た必須の確認項目を目視確認する（GitHub Actions の Summary 上ではチェックボックスを押せないため、Linear や手元メモへ貼って消化する。NG がある場合は Summary 末尾に Linear チケット起票用テンプレートが出力される）
+   - 問題なければ該当ワークフロー実行の **Review deployments** から `production` Environment を承認（**Approve and deploy**）する（承認コメントに確認メモを残せる）
+3. **本番デプロイと事後スモーク（自動）**: 承認後に `deploy` ジョブが本番 Worker `gomameshi` へデプロイし、末尾で `--phase post` が自動実行されて結果を Summary と Slack へ出力する
+
+### 事前チェックのみ実行・非常口
+
+- **事前チェックだけ回したい場合**: `deploy_to_production` を `false` にして実行する（承認待ちに進まない）。`skip_http` や `run_ai_eval: false` の部分スキップはこのモードでのみ許可される。
+- **緊急時の非常口（リリースチェック省略）**: `emergency_skip_check: true` と必須の `emergency_reason`（理由）を指定して実行する。`check`（typecheck / test / 型チェック）は省略せず実行したうえで `pre-release-check` のみをスキップし、同じ `production` Environment の承認待ちへ進む。理由・実行者・対象コミットは Summary と事後スモークの Slack 通知に記録される。
+
+### GitHub Environment の前提
+
+リポジトリの **Settings → Environments → `production`** に以下を設定します。
+
+- Required reviewers: 承認できる管理者（1 人運用の場合は `Prevent self-review` を OFF にする）
+- Deployment branches and tags: `main` ブランチのみに制限
 
 ## ローカル実行（CLI）
 
@@ -51,7 +65,7 @@ bun run release:check -- --phase post
 | `--include-all-packs` | `false` | 登録済みの全評価パックを含める |
 | `--skip-http` | `false` | HTTP スモークをスキップ |
 | `--skip-ci` | `false` | GitHub Actions の状態確認をスキップ |
-| `--wait-ci-seconds <n>` | `0` | push CI（`check` / `deploy-dev`）の完了を待つ最大秒数（`release-check.yml` では `180`） |
+| `--wait-ci-seconds <n>` | `0` | push CI（`check` / `deploy-dev`）の完了を待つ最大秒数（`release.yml` では `180`） |
 | `--wait-seconds <n>` | `0` | HTTP スモーク開始前の待機秒数 |
 | `--retries <n>` | `1` | HTTP チェックごとの試行回数 |
 | `--retry-delay-ms <n>` | `2000` | HTTP リトライ間隔（ミリ秒） |
@@ -59,6 +73,8 @@ bun run release:check -- --phase post
 | `--json-out <path>` | — | JSON レポートをファイルに書き出す |
 | `--notify-slack` | `false` | `SLACK_WEBHOOK_URL` が設定されていれば通知を送る |
 | `--strict-manual` | `false` | 必須 `MANUAL` 項目が残っている場合も終了コード `1` にする |
+| `--approval-pending` | `false` | この実行が `production` 承認待ちに進むことを Summary / Slack の案内に反映する |
+| `--emergency-reason <text>` | — | 非常口（リリースチェック省略）の理由を事後スモークの Summary / Slack に記録する |
 
 ### 環境変数
 
@@ -134,7 +150,7 @@ bun run release:check -- --phase pre --pack /tmp/pack.json
 ### 新しいパックを登録する
 
 `scripts/releaseCheck.ts` の `RELEASE_CHECK_PACKS` に定義（`id`・`title`・`description`・`triggers`・`required`・`implemented`・`doc`・`defaultCommand`）を追加します。
-将来、自動評価ハーネス等を GitHub Actions で動かす場合は、`.github/workflows/release-check.yml` 内で結果 JSON を生成し、`--pack` で `bun scripts/release-check.ts` に渡すだけで統合できます。
+将来、自動評価ハーネス等を GitHub Actions で動かす場合は、`.github/workflows/release.yml` 内で結果 JSON を生成し、`--pack` で `bun scripts/release-check.ts` に渡すだけで統合できます。
 
 ## 補足
 
