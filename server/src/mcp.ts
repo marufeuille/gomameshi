@@ -22,9 +22,15 @@ import { Actions, httpUrl } from "./actions";
 import { isCatalogFoodId } from "./catalog";
 import { INSTRUCTIONS } from "./instructions";
 import {
+  ALL_NUTRIENT_KEYS,
+  BASIC_NUTRIENT_SET,
   NUTRIENT_TARGET_ROUND,
   emptyMicroValues,
+  isNutrientKey,
   nutrientDefinitions,
+  pickNutrients,
+  resolveNutrientSelection,
+  type NutrientKey,
   type NutrientTargetKey,
 } from "./nutrients";
 import {
@@ -108,6 +114,94 @@ const dateStr = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/)
   .describe("YYYY-MM-DD（JST の日付）");
+
+const nutrientsParam = z
+  .union([
+    z.enum(["basic", "all"]),
+    z.array(z.enum(ALL_NUTRIENT_KEYS)).max(ALL_NUTRIENT_KEYS.length * 2),
+  ])
+  .optional()
+  .describe(
+    '返す栄養素。省略または "basic" はエネルギー・PFC・食塩（kcal, proteinG, fatG, carbsG, saltG）。"all" はすべて（糖質 sugarG と微量栄養素を含む）。キーの配列を渡すと指定した栄養素だけを返す（空配列なら栄養素を返さない）。利用可能なキー一覧と定義は get_nutrient_definitions。',
+  );
+
+const NUTRIENT_OMISSION_NOTE =
+  '既定ではエネルギー・PFC・食塩のみ返す。値が空（null）の栄養素は返さない（キーが無い＝不明であり 0 ではない）。糖質（sugarG）や微量栄養素が必要なら nutrients にキー配列または "all" を渡す。';
+
+function hasSelectedNutrient(selected: ReadonlySet<NutrientKey>, key: string): boolean {
+  return isNutrientKey(key) && selected.has(key);
+}
+
+function filterCounts(
+  counts: Record<string, number>,
+  selected: ReadonlySet<NutrientKey>,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(counts)) {
+    if (hasSelectedNutrient(selected, k)) out[k] = v;
+  }
+  return out;
+}
+
+function shapeDailySummary(
+  summary: z.output<A["getDailySummaries"]["response"]>["summaries"][number],
+  selected: ReadonlySet<NutrientKey>,
+) {
+  return {
+    ...pickNutrients(summary, selected),
+    coverage: {
+      missing: filterCounts(summary.coverage.missing, selected),
+      estimated: filterCounts(summary.coverage.estimated, selected),
+      lowConfidence: filterCounts(summary.coverage.lowConfidence, selected),
+    },
+  };
+}
+
+function shapeMealLog(
+  entry: z.output<A["listMealLogsInRange"]["response"]>["entries"][number],
+  selected: ReadonlySet<NutrientKey>,
+) {
+  if (!entry.basis) return pickNutrients(entry, selected);
+  const { lowConfidence, ...basisRest } = entry.basis;
+  const filteredLow = lowConfidence?.filter((k) => hasSelectedNutrient(selected, k));
+  return {
+    ...pickNutrients(entry, selected),
+    basis: {
+      ...basisRest,
+      estimated: basisRest.estimated.filter((k) => hasSelectedNutrient(selected, k)),
+      decomposed: basisRest.decomposed.filter((k) => hasSelectedNutrient(selected, k)),
+      ...(filteredLow && filteredLow.length > 0 ? { lowConfidence: filteredLow } : {}),
+    },
+  };
+}
+
+function shapeFood(
+  food: z.output<A["getFoodsByIds"]["response"]>["foods"][number],
+  selected: ReadonlySet<NutrientKey>,
+) {
+  return {
+    ...pickNutrients(food, selected),
+    estimatedNutrients: food.estimatedNutrients.filter((k) => hasSelectedNutrient(selected, k)),
+    blend: food.blend
+      ? {
+          ...food.blend,
+          parts: food.blend.parts.map((part) => pickNutrients(part, selected)),
+        }
+      : null,
+  };
+}
+
+function shapeRecipe(
+  recipe: z.output<A["listRecipes"]["response"]>["recipes"][number],
+  selected: ReadonlySet<NutrientKey>,
+) {
+  return {
+    ...recipe,
+    ingredients: recipe.ingredients.map((ing) => pickNutrients(ing, selected)),
+    totals: pickNutrients(recipe.totals, selected),
+    perServing: recipe.perServing ? pickNutrients(recipe.perServing, selected) : null,
+  };
+}
 
 // ---------------------------------------------------------------------------
 
@@ -498,23 +592,31 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       title: "日ごとの合計",
       description:
         [
-          "期間内の各日の摂取エネルギー・PFC・食塩・微量栄養素・糖質の合計と、その日の目標値を返す。記録のない日は logged=false。期間は最大93日。",
+          "期間内の各日の栄養素の合計と、その日の目標値を返す。記録のない日は logged=false。期間は最大93日。",
+          NUTRIENT_OMISSION_NOTE,
+          "目標まわり（target・nutrientTargets・nutrientRemaining・nutrientAverages）は nutrients で絞らずそのまま返す。",
           "食塩・糖質・微量栄養素の目標がある日は nutrientTargets と日ごとの残り（nutrientRemaining: min/max ごとの「目標 − 摂取」。マイナスは超過、値が無いときは null）を返す。期間が7日以上で endDate 時点の栄養素目標があるときは、末尾7日間の「値がそろった日（missing が 0）」だけの平均（nutrientAverages）も返す。",
-          "食塩と微量栄養素の合計は、値が分かる品目だけの合計。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値や類似品を含むことを添える。",
+          "食塩と微量栄養素の合計は、値が分かる品目だけの合計。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。coverage も nutrients で選んだ項目だけ返す（糖質 sugarG の欠損は fiberG を含めて見る）。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値や類似品を含むことを添える。",
           "不足かどうかは1日では判断しない。値がそろった日（missing が 0 か少ない日）の週平均で見る。本人の目標が食事摂取基準と違っていても、聞かれない限り注意・比較しない。栄養素の定義は get_nutrient_definitions。",
         ].join("\n"),
-      inputSchema: z.object({ startDate: dateStr, endDate: dateStr }),
+      inputSchema: z.object({
+        startDate: dateStr,
+        endDate: dateStr,
+        nutrients: nutrientsParam,
+      }),
       annotations: readOnly,
     },
     (args) =>
       read(async () => {
+        const { nutrients, ...query } = args;
+        const selected = resolveNutrientSelection(nutrients);
         const days =
-          (Date.parse(args.endDate) - Date.parse(args.startDate)) / 86_400_000;
+          (Date.parse(query.endDate) - Date.parse(query.startDate)) / 86_400_000;
         if (!(days >= 0 && days <= 92)) {
           throw new Error("期間指定が不正です（最大93日）");
         }
         const [{ summaries }, targetFor, nutrientTargetFor] = await Promise.all([
-          call("getDailySummaries", args),
+          call("getDailySummaries", query),
           loadTargetResolver(),
           loadNutrientTargetResolver(),
         ]);
@@ -522,7 +624,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           const nutrientTargets = nutrientTargetFor(s.date);
           const hasNt = Object.keys(nutrientTargets).length > 0;
           return {
-            ...s,
+            ...shapeDailySummary(s, selected),
             target: targetFor(s.date),
             ...(hasNt
               ? {
@@ -532,7 +634,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
               : {}),
           };
         });
-        const endTargets = nutrientTargetFor(args.endDate);
+        const endTargets = nutrientTargetFor(query.endDate);
         const endTargetKeys = Object.keys(endTargets) as NutrientTargetKey[];
         if (summaries.length >= 7 && endTargetKeys.length > 0) {
           const trailing7 = summaries.slice(-7);
@@ -586,29 +688,56 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     "list_meal_logs",
     {
       title: "食事記録の一覧",
-      description:
+      description: [
         "期間内の食事記録を古い順に返す（最大93日・既定500件・最大2000件）。食事枠・食品 id・外食で絞り込める。truncated=true ならまだ続きがある。",
-      inputSchema: Actions.listMealLogsInRange.request,
+        NUTRIENT_OMISSION_NOTE,
+        "basis.estimated・basis.decomposed・basis.lowConfidence も nutrients で選んだ項目だけ返す。",
+      ].join("\n"),
+      inputSchema: Actions.listMealLogsInRange.request.extend({
+        nutrients: nutrientsParam,
+      }),
       annotations: readOnly,
     },
-    (args) => read(() => call("listMealLogsInRange", args)),
+    (args) =>
+      read(async () => {
+        const { nutrients, ...query } = args;
+        const selected = resolveNutrientSelection(nutrients);
+        const res = await call("listMealLogsInRange", query);
+        return {
+          entries: res.entries.map((entry) => shapeMealLog(entry, selected)),
+          truncated: res.truncated,
+        };
+      }),
   );
 
   server.registerTool(
     "search_foods",
     {
       title: "食品マスタの検索",
-      description:
+      description: [
         "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前で探す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）を吸収し、名前に近い順、同じ近さならよく使う順。記録する品目の対応づけには resolve_foods を使う。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。",
+        NUTRIENT_OMISSION_NOTE,
+        "estimatedNutrients と blend.parts の栄養素も nutrients で選んだ項目だけ返す。",
+      ].join("\n"),
       inputSchema: z.object({
         query: z.string().max(100).optional(),
         source: z.enum(["table", "label", "manual", "ai", "blend"]).optional(),
         offset: z.number().int().min(0).max(100000).optional(),
         limit: z.number().int().positive().max(100).optional(),
+        nutrients: nutrientsParam,
       }),
       annotations: readOnly,
     },
-    (args) => read(() => call("listFoods", { ...args, limit: args.limit ?? 20 })),
+    (args) =>
+      read(async () => {
+        const { nutrients, ...query } = args;
+        const selected = resolveNutrientSelection(nutrients);
+        const res = await call("listFoods", { ...query, limit: query.limit ?? 20 });
+        return {
+          foods: res.foods.map((food) => shapeFood(food, selected)),
+          total: res.total,
+        };
+      }),
   );
 
   server.registerTool(
@@ -616,56 +745,98 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "品名をまとめてマスタに対応づける",
       description:
-        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。候補には記録に使う基準値と既定の単位が付く。",
+        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。候補には記録に使う基準値と既定の単位が付く。saltG が空（null）のときは返さない（キーが無い＝不明であり 0 ではない）。",
       inputSchema: Actions.resolveFoods.request,
       annotations: readOnly,
     },
-    (args) => read(() => call("resolveFoods", args)),
+    (args) =>
+      read(async () => {
+        const res = await call("resolveFoods", args);
+        return {
+          results: res.results.map((item) => ({
+            ...item,
+            candidates: item.candidates.map((c) => pickNutrients(c, BASIC_NUTRIENT_SET)),
+          })),
+        };
+      }),
   );
 
   server.registerTool(
     "get_foods",
     {
       title: "食品を id で取得",
-      description:
+      description: [
         "食品マスタを id で取得する（最大100件）。削除済みの食品も deletedAt 付きで返す。",
-      inputSchema: Actions.getFoodsByIds.request,
+        NUTRIENT_OMISSION_NOTE,
+        "estimatedNutrients と blend.parts の栄養素も nutrients で選んだ項目だけ返す。",
+      ].join("\n"),
+      inputSchema: Actions.getFoodsByIds.request.extend({
+        nutrients: nutrientsParam,
+      }),
       annotations: readOnly,
     },
-    (args) => read(() => call("getFoodsByIds", args)),
+    (args) =>
+      read(async () => {
+        const { nutrients, ...query } = args;
+        const selected = resolveNutrientSelection(nutrients);
+        const res = await call("getFoodsByIds", query);
+        return { foods: res.foods.map((food) => shapeFood(food, selected)) };
+      }),
   );
 
   server.registerTool(
     "list_frequent_foods",
     {
       title: "よく使う食品",
-      description: "記録に使ったことのある食品を、使った回数の多い順に返す（既定30件・最大300件）。",
-      inputSchema: z.object({ limit: z.number().int().positive().max(300).optional() }),
+      description: [
+        "記録に使ったことのある食品を、使った回数の多い順に返す（既定30件・最大300件）。",
+        NUTRIENT_OMISSION_NOTE,
+        "estimatedNutrients と blend.parts の栄養素も nutrients で選んだ項目だけ返す。",
+      ].join("\n"),
+      inputSchema: z.object({
+        limit: z.number().int().positive().max(300).optional(),
+        nutrients: nutrientsParam,
+      }),
       annotations: readOnly,
     },
-    (args) => read(() => call("listUsedFoods", { limit: args.limit ?? 30 })),
+    (args) =>
+      read(async () => {
+        const { nutrients, ...query } = args;
+        const selected = resolveNutrientSelection(nutrients);
+        const res = await call("listUsedFoods", { limit: query.limit ?? 30 });
+        return { foods: res.foods.map((food) => shapeFood(food, selected)) };
+      }),
   );
 
   server.registerTool(
     "list_recipes",
     {
       title: "レシピの一覧",
-      description:
+      description: [
         "保存したレシピを更新が新しい順に返す。材料ごとの根拠、全体と1人前の栄養価つき。query でタイトルを部分一致で絞り、limit（既定20・最大100）で件数を絞る。",
+        NUTRIENT_OMISSION_NOTE,
+        "ingredients・totals・perServing に適用する（レシピは sugarG を持たない）。",
+      ].join("\n"),
       inputSchema: z.object({
         query: z.string().max(100).optional(),
         limit: z.number().int().positive().max(100).optional(),
+        nutrients: nutrientsParam,
       }),
       annotations: readOnly,
     },
     (args) =>
       read(async () => {
+        const { nutrients, ...query } = args;
+        const selected = resolveNutrientSelection(nutrients);
         const { recipes } = await call("listRecipes", {});
-        const q = args.query?.replace(/[\s　]+/g, "").toLowerCase();
+        const q = query.query?.replace(/[\s　]+/g, "").toLowerCase();
         const matched = q
           ? recipes.filter((r) => r.title.replace(/[\s　]+/g, "").toLowerCase().includes(q))
           : recipes;
-        return { recipes: matched.slice(0, args.limit ?? 20), total: matched.length };
+        return {
+          recipes: matched.slice(0, query.limit ?? 20).map((r) => shapeRecipe(r, selected)),
+          total: matched.length,
+        };
       }),
   );
 
@@ -1089,7 +1260,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食品を修正",
       description:
-        "登録済みの食品を丸ごと置き換える（全項目を渡す）。source が ai のときは sourceName・sourceUrl・sourceKind が必須。類似品で登録した食品を、あとからラベルやメーカー公式ページの値に差し替えるときにも使える。過去の食事記録は記録時の値のままで変わらない。",
+        '登録済みの食品を丸ごと置き換える（全項目を渡す）。source が ai のときは sourceName・sourceUrl・sourceKind が必須。類似品で登録した食品を、あとからラベルやメーカー公式ページの値に差し替えるときにも使える。過去の食事記録は記録時の値のままで変わらない。一部だけ直すときは、先に get_foods に nutrients: "all" を渡して現在の栄養素を確認する。',
       inputSchema: Actions.upsertFood.request.required({ id: true }),
       annotations: changing,
     },

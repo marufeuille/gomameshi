@@ -8,7 +8,13 @@ import { describe, expect, it } from "vitest";
 import { estimatedKeysOfRow } from "../server/src/catalog";
 import type { FoodTableRow } from "../server/src/foodTableData";
 import { createUserMcpHandler } from "../server/src/mcp";
-import { MICRO_KEYS, nutrientDefinitions, sugarOf } from "../server/src/nutrients";
+import {
+  ALL_NUTRIENT_KEYS,
+  BASIC_NUTRIENT_KEYS,
+  MICRO_KEYS,
+  nutrientDefinitions,
+  sugarOf,
+} from "../server/src/nutrients";
 import * as schema from "../server/src/schema";
 import { USER_MIGRATIONS } from "../server/src/userMigrations";
 import { mcpAuthInfo } from "../server/src/worker";
@@ -34,8 +40,8 @@ function shift(date: string, days: number): string {
   return new Date(t).toISOString().slice(0, 10);
 }
 
-/** Calls one MCP tool as `user` (its own UserDb and write budget). */
-async function tool<T = any>(user: string, name: string, args: unknown) {
+/** Sends one JSON-RPC request to the MCP server as `user`. */
+async function rpc<T = any>(user: string, method: string, params: unknown) {
   const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
   return runInDurableObject(stub, async (_instance, state) => {
     const db = drizzle(state.storage, { schema });
@@ -52,7 +58,7 @@ async function tool<T = any>(user: string, name: string, args: unknown) {
           accept: "application/json, text/event-stream",
           "mcp-protocol-version": "2025-06-18",
         },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       }),
       { authInfo },
     );
@@ -65,14 +71,26 @@ async function tool<T = any>(user: string, name: string, args: unknown) {
             .map((l) => JSON.parse(l.slice(5)))
             .find((m) => "result" in m || "error" in m)
         : JSON.parse(body)
-    ) as { result: { content: Array<{ text: string }>; isError?: boolean } };
-    const text = msg.result.content[0]!.text;
-    return {
-      isError: msg.result.isError === true,
-      text,
-      data: (msg.result.isError ? null : JSON.parse(text)) as T,
-    };
+    ) as { result?: T; error?: { code: number; message: string } };
+    return msg;
   });
+}
+
+/** Calls one MCP tool as `user` (its own UserDb and write budget). */
+async function tool<T = any>(user: string, name: string, args: unknown) {
+  const msg = await rpc<{ content: Array<{ text: string }>; isError?: boolean }>(user, "tools/call", {
+    name,
+    arguments: args,
+  });
+  if (msg.error) {
+    return { isError: true, text: msg.error.message, data: null as unknown as T };
+  }
+  const text = msg.result!.content[0]!.text;
+  return {
+    isError: msg.result!.isError === true,
+    text,
+    data: (msg.result!.isError ? null : JSON.parse(text)) as T,
+  };
 }
 
 type Basis = {
@@ -122,6 +140,7 @@ const ONIGIRI_PARTS = [
 async function catalogFoods(user: string) {
   const got = await tool<{ foods: Array<Record<string, number | null> & { id: number }> }>(user, "get_foods", {
     ids: [RICE_ID, NORI_ID, SALMON_ID],
+    nutrients: ["potassiumMg"],
   });
   const byId = new Map(got.data.foods.map((f) => [f.id, f]));
   return { rice: byId.get(RICE_ID)!, nori: byId.get(NORI_ID)!, salmon: byId.get(SALMON_ID)! };
@@ -132,6 +151,7 @@ describe("nutrient definitions", () => {
     const defs = nutrientDefinitions();
     const keys = defs.map((d) => d.key);
     expect(new Set(keys).size).toBe(keys.length);
+    expect(ALL_NUTRIENT_KEYS).toEqual(keys);
     for (const k of MICRO_KEYS) expect(keys).toContain(k);
     const byKey = new Map(defs.map((d) => [d.key, d]));
     expect(byKey.get("vitaminAMcg")).toMatchObject({ unit: "µgRAE", section: "本表" });
@@ -167,7 +187,7 @@ describe("nutrient definitions", () => {
     const NATTO_ID = 1_004_046; // 糸引き納豆
     const got = await tool<{
       foods: Array<{ id: number; estimatedNutrients: string[] } & Record<string, number | null>>;
-    }>(user, "get_foods", { ids: [EGG_ID, NATTO_ID] });
+    }>(user, "get_foods", { ids: [EGG_ID, NATTO_ID], nutrients: "all" });
     const egg = got.data.foods.find((f) => f.id === EGG_ID)!;
     const natto = got.data.foods.find((f) => f.id === NATTO_ID)!;
     expect(egg.vitaminAMcg).toBe(210);
@@ -423,7 +443,7 @@ describe("daily coverage", () => {
         sugarG: number | null;
         coverage: { missing: Record<string, number>; estimated: Record<string, number> };
       }>;
-    }>(user, "get_daily_summaries", { startDate: date, endDate: date });
+    }>(user, "get_daily_summaries", { startDate: date, endDate: date, nutrients: "all" });
     const s = day.data.summaries[0]!;
     expect(s.entryCount).toBe(3);
     // One onigiri has no potassium; the decomposed one has an estimate.
@@ -632,6 +652,7 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
 
     const got = await tool<{ foods: FoodDetail[] }>(user, "get_foods", {
       ids: [withMicros.data.id, pfcOnly.data.id],
+      nutrients: "all",
     });
     const f1 = got.data.foods.find((f) => f.id === withMicros.data.id)!;
     const f2 = got.data.foods.find((f) => f.id === pfcOnly.data.id)!;
@@ -667,6 +688,7 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
     const day = await tool<{ summaries: DayWithConfidence[] }>(user, "get_daily_summaries", {
       startDate: date,
       endDate: date,
+      nutrients: "all",
     });
     expect(day.data.summaries[0]!.lowConfidenceCount).toBe(2);
     expect(day.data.summaries[0]!.coverage.lowConfidence).toEqual({ saltG: 1, ironMg: 1 });
@@ -936,6 +958,7 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
     const day = await tool<{ summaries: DayWithConfidence[] }>(user, "get_daily_summaries", {
       startDate: date,
       endDate: date,
+      nutrients: "all",
     });
     expect(day.data.summaries[0]!.lowConfidenceCount).toBe(2);
     expect(day.data.summaries[0]!.coverage.lowConfidence.ironMg).toBe(2);
@@ -1001,5 +1024,505 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
     });
     expect(day.data.summaries[0]!.lowConfidenceCount).toBe(0);
     expect(day.data.summaries[0]!.coverage.lowConfidence).toEqual({});
+  });
+});
+
+describe("MCP read nutrient filtering (GOMA-288)", () => {
+  const today = todayJst();
+  const nutrientKeysOf = (obj: Record<string, unknown>) =>
+    Object.keys(obj).filter((k) => (ALL_NUTRIENT_KEYS as readonly string[]).includes(k));
+
+  it("defaults to basic nutrients (excluding sugarG and micros) and matches explicit 'basic'", async () => {
+    const user = "filter-default";
+    const EGG_ID = 1_012_004;
+    await tool(user, "log_meal", {
+      date: today,
+      slot: "breakfast",
+      items: [{ type: "food", foodId: EGG_ID, quantity: 50, unit: "g" }],
+    });
+
+    const foodDefault = await tool<{ foods: Array<Record<string, unknown>> }>(user, "get_foods", {
+      ids: [EGG_ID],
+    });
+    const foodBasic = await tool<{ foods: Array<Record<string, unknown>> }>(user, "get_foods", {
+      ids: [EGG_ID],
+      nutrients: "basic",
+    });
+    expect(foodDefault.data.foods[0]).toEqual(foodBasic.data.foods[0]);
+    expect(nutrientKeysOf(foodDefault.data.foods[0]!).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+    expect("sugarG" in foodDefault.data.foods[0]!).toBe(false);
+    expect("vitaminAMcg" in foodDefault.data.foods[0]!).toBe(false);
+
+    // Same default for list_meal_logs and get_daily_summaries.
+    const logs = await tool<{ entries: Array<Record<string, unknown>> }>(user, "list_meal_logs", {
+      startDate: today,
+      endDate: today,
+    });
+    expect(nutrientKeysOf(logs.data.entries[0]!).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+
+    const days = await tool<{ summaries: Array<Record<string, unknown>> }>(user, "get_daily_summaries", {
+      startDate: today,
+      endDate: today,
+    });
+    expect(nutrientKeysOf(days.data.summaries[0]!).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+
+    // Exact array selection, duplicates, empty array, and "all".
+    const subset = await tool<{ foods: Array<Record<string, unknown>> }>(user, "get_foods", {
+      ids: [EGG_ID],
+      nutrients: ["kcal", "ironMg", "ironMg"],
+    });
+    expect(nutrientKeysOf(subset.data.foods[0]!).sort()).toEqual(["ironMg", "kcal"]);
+
+    const empty = await tool<{ foods: Array<Record<string, unknown>> }>(user, "get_foods", {
+      ids: [EGG_ID],
+      nutrients: [],
+    });
+    expect(nutrientKeysOf(empty.data.foods[0]!)).toEqual([]);
+
+    const all = await tool<{ foods: Array<Record<string, unknown>> }>(user, "get_foods", {
+      ids: [EGG_ID],
+      nutrients: "all",
+    });
+    expect("sugarG" in all.data.foods[0]!).toBe(true);
+    expect("vitaminAMcg" in all.data.foods[0]!).toBe(true);
+  });
+
+  it("omits null nutrients while preserving 0 values and non-nutrient null fields", async () => {
+    const user = "filter-zero-null";
+    const created = await tool<{ id: number }>(user, "create_food", {
+      name: "テストゼロ食品",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 40,
+      proteinG: 0,
+      fatG: 0,
+      carbsG: 10,
+      saltG: 0,
+      fiberG: 10,
+      ironMg: 0,
+      potassiumMg: null,
+      source: "label",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+    const foodId = created.data.id;
+    const noSalt = await tool<{ id: number }>(user, "create_food", {
+      name: "テスト食塩空食品",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 50,
+      proteinG: 2,
+      fatG: 1,
+      carbsG: 8,
+      saltG: null,
+      source: "label",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+
+    const got = await tool<{ foods: Array<Record<string, unknown>> }>(user, "get_foods", {
+      ids: [foodId, noSalt.data.id],
+      nutrients: "all",
+    });
+    const zeroFood = got.data.foods.find((f) => f.id === foodId)!;
+    expect(zeroFood.saltG).toBe(0);
+    expect(zeroFood.fiberG).toBe(10);
+    expect(zeroFood.ironMg).toBe(0);
+    expect(zeroFood.sugarG).toBe(0);
+    expect("potassiumMg" in zeroFood).toBe(false);
+    // Non-nutrient nulls stay present.
+    expect("blend" in zeroFood && zeroFood.blend === null).toBe(true);
+    expect("sourceName" in zeroFood && zeroFood.sourceName === null).toBe(true);
+    expect("sourceUrl" in zeroFood && zeroFood.sourceUrl === null).toBe(true);
+    expect("tableNo" in zeroFood && zeroFood.tableNo === null).toBe(true);
+    expect("unitGrams" in zeroFood && zeroFood.unitGrams === null).toBe(true);
+    expect("deletedAt" in zeroFood && zeroFood.deletedAt === null).toBe(true);
+
+    const noSaltFood = got.data.foods.find((f) => f.id === noSalt.data.id)!;
+    expect("saltG" in noSaltFood).toBe(false);
+
+    // Unlogged day keeps kcal: 0 and target: null, omits saltG.
+    const emptyDay = shift(today, -5);
+    const days = await tool<{ summaries: Array<Record<string, unknown>> }>(user, "get_daily_summaries", {
+      startDate: emptyDay,
+      endDate: emptyDay,
+    });
+    const s = days.data.summaries[0]!;
+    expect(s.logged).toBe(false);
+    expect(s.kcal).toBe(0);
+    expect("saltG" in s).toBe(false);
+    expect("target" in s && s.target === null).toBe(true);
+  });
+
+  it("filters coverage on get_daily_summaries and keeps missing count even when value is omitted", async () => {
+    const user = "filter-coverage";
+    const onigiri = await createOnigiri(user);
+    const date = shift(today, -2);
+    await tool(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: onigiri, quantity: 1, unit: "個", inheritDecomposition: false },
+        {
+          type: "food",
+          foodId: onigiri,
+          quantity: 1,
+          unit: "個",
+          decomposition: { rationale: "分解テスト", parts: ONIGIRI_PARTS },
+        },
+      ],
+    });
+
+    // Basic selection: potassiumMg missing/estimated must not appear in coverage.
+    const basic = await tool<{
+      summaries: Array<{ coverage: { missing: Record<string, number>; estimated: Record<string, number> } }>;
+    }>(user, "get_daily_summaries", { startDate: date, endDate: date });
+    expect(basic.data.summaries[0]!.coverage.missing.potassiumMg).toBeUndefined();
+    expect(basic.data.summaries[0]!.coverage.estimated.potassiumMg).toBeUndefined();
+
+    // Selecting potassiumMg includes its coverage.
+    const withK = await tool<{
+      summaries: Array<{
+        potassiumMg?: number;
+        coverage: { missing: Record<string, number>; estimated: Record<string, number> };
+      }>;
+    }>(user, "get_daily_summaries", { startDate: date, endDate: date, nutrients: ["potassiumMg"] });
+    expect(withK.data.summaries[0]!.potassiumMg).toBeGreaterThan(0);
+    expect(withK.data.summaries[0]!.coverage.missing).toEqual({ potassiumMg: 1 });
+    expect(withK.data.summaries[0]!.coverage.estimated).toEqual({ potassiumMg: 1 });
+
+    // Even when every entry lacks the nutrient (value key omitted), coverage.missing still reports it.
+    const onlyMissingDate = shift(today, -1);
+    await tool(user, "log_meal", {
+      date: onlyMissingDate,
+      slot: "dinner",
+      items: [{ type: "food", foodId: onigiri, quantity: 1, unit: "個", inheritDecomposition: false }],
+    });
+    const allMissing = await tool<{
+      summaries: Array<Record<string, unknown> & { coverage: { missing: Record<string, number> } }>;
+    }>(user, "get_daily_summaries", {
+      startDate: onlyMissingDate,
+      endDate: onlyMissingDate,
+      nutrients: ["potassiumMg"],
+    });
+    expect("potassiumMg" in allMissing.data.summaries[0]!).toBe(false);
+    expect(allMissing.data.summaries[0]!.coverage.missing).toEqual({ potassiumMg: 1 });
+  });
+
+  it("filters basis.estimated and basis.decomposed on list_meal_logs while keeping source and decomposition", async () => {
+    const user = "filter-meal-logs";
+    const onigiri = await createOnigiri(user);
+    await tool(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [
+        {
+          type: "food",
+          foodId: onigiri,
+          quantity: 1,
+          unit: "個",
+          decomposition: { rationale: "テスト分解", parts: ONIGIRI_PARTS },
+        },
+        { type: "food", foodId: RICE_ID, quantity: 100, unit: "g" },
+      ],
+    });
+
+    const basic = await tool<{
+      entries: Array<Record<string, unknown> & { basis: Basis | null; assist: unknown }>;
+    }>(user, "list_meal_logs", { startDate: today, endDate: today });
+    const entry = basic.data.entries[0]!;
+    expect(entry.basis!.source).toBe("label");
+    expect(entry.basis!.decomposition).not.toBeNull();
+    expect(entry.basis!.estimated).toEqual([]);
+    expect(entry.basis!.decomposed).toEqual([]);
+    expect("assist" in entry && entry.assist === null).toBe(true);
+    expect("potassiumMg" in entry).toBe(false);
+
+    const withK = await tool<{
+      entries: Array<Record<string, unknown> & { basis: Basis | null }>;
+    }>(user, "list_meal_logs", {
+      startDate: today,
+      endDate: today,
+      nutrients: ["kcal", "potassiumMg"],
+    });
+    expect(withK.data.entries[0]!.basis!.decomposed).toEqual(["potassiumMg"]);
+    expect(withK.data.entries[0]!.basis!.estimated).toEqual(["potassiumMg"]);
+    expect(withK.data.entries[0]!.potassiumMg).toBeGreaterThan(0);
+  });
+
+  it("filters estimatedNutrients and blend.parts on search_foods, get_foods, and list_frequent_foods", async () => {
+    const user = "filter-foods";
+    const EGG_ID = 1_012_004;
+    const createdBlend = await tool<{ id: number }>(user, "create_blend_food", {
+      name: "テスト配合たまごごはん",
+      note: "配合テスト",
+      totalGrams: 200,
+      defaultAmount: 100,
+      parts: [
+        { foodId: RICE_ID, grams: 150 },
+        { foodId: EGG_ID, grams: 50 },
+      ],
+    });
+    expect(createdBlend.isError).toBe(false);
+    await tool(user, "log_meal", {
+      date: today,
+      slot: "breakfast",
+      items: [
+        { type: "food", foodId: createdBlend.data.id, quantity: 100, unit: "g" },
+        { type: "food", foodId: EGG_ID, quantity: 50, unit: "g" },
+      ],
+    });
+
+    type FoodShape = Record<string, unknown> & {
+      id: number;
+      estimatedNutrients: string[];
+      blend: null | { parts: Array<Record<string, unknown>> };
+    };
+    const search = await tool<{ foods: FoodShape[] }>(user, "search_foods", {
+      query: "テスト配合たまごごはん",
+    });
+    const searched = search.data.foods.find((f) => f.id === createdBlend.data.id)!;
+    expect(nutrientKeysOf(searched).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+    expect(searched.estimatedNutrients).not.toContain("niacinMg");
+    expect(nutrientKeysOf(searched.blend!.parts[0]!).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+
+    const byId = await tool<{ foods: FoodShape[] }>(user, "get_foods", {
+      ids: [createdBlend.data.id, EGG_ID],
+      nutrients: ["kcal", "niacinMg"],
+    });
+    const blend = byId.data.foods.find((f) => f.id === createdBlend.data.id)!;
+    const egg = byId.data.foods.find((f) => f.id === EGG_ID)!;
+    expect(nutrientKeysOf(blend).sort()).toEqual(["kcal", "niacinMg"]);
+    expect(blend.estimatedNutrients).toEqual(["niacinMg"]);
+    expect(nutrientKeysOf(blend.blend!.parts[0]!).sort()).toEqual(["kcal", "niacinMg"]);
+    expect(egg.estimatedNutrients).toEqual(["niacinMg"]);
+
+    const freq = await tool<{ foods: FoodShape[] }>(user, "list_frequent_foods", {
+      nutrients: ["kcal", "niacinMg"],
+    });
+    const freqEgg = freq.data.foods.find((f) => f.id === EGG_ID)!;
+    expect(nutrientKeysOf(freqEgg).sort()).toEqual(["kcal", "niacinMg"]);
+    expect(freqEgg.estimatedNutrients).toEqual(["niacinMg"]);
+  });
+
+  it("filters ingredients, totals, and perServing on list_recipes and accepts sugarG", async () => {
+    const user = "filter-recipes";
+    await tool(user, "create_recipe", {
+      title: "テスト絞り込みレシピ",
+      servings: 2,
+      ingredients: [
+        { name: "ご飯", foodId: RICE_ID, grams: 200 },
+        { name: "不明なスパイス", foodId: null, grams: 1 },
+      ],
+    });
+    await tool(user, "create_recipe", {
+      title: "テスト人前なしレシピ",
+      servings: null,
+      ingredients: [{ name: "ご飯", foodId: RICE_ID, grams: 100 }],
+    });
+
+    type RecipeShape = {
+      title: string;
+      ingredients: Array<Record<string, unknown>>;
+      totals: Record<string, unknown> & { complete: boolean };
+      perServing: null | (Record<string, unknown> & { complete: boolean });
+    };
+    const basic = await tool<{ recipes: RecipeShape[] }>(user, "list_recipes", {});
+    const withServings = basic.data.recipes.find((r) => r.title === "テスト絞り込みレシピ")!;
+    const noServings = basic.data.recipes.find((r) => r.title === "テスト人前なしレシピ")!;
+
+    expect(nutrientKeysOf(withServings.totals).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+    expect(withServings.totals.complete).toBe(false);
+    expect(nutrientKeysOf(withServings.perServing!).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+    expect(nutrientKeysOf(withServings.ingredients[0]!).sort()).toEqual([...BASIC_NUTRIENT_KEYS].sort());
+    // Unknown ingredient has null nutrients, all omitted.
+    expect(nutrientKeysOf(withServings.ingredients[1]!)).toEqual([]);
+    expect(withServings.ingredients[1]!.name).toBe("不明なスパイス");
+    expect(noServings.perServing).toBeNull();
+
+    const sugar = await tool<{ recipes: RecipeShape[] }>(user, "list_recipes", {
+      nutrients: ["sugarG"],
+    });
+    expect(sugar.isError).toBe(false);
+    expect(nutrientKeysOf(sugar.data.recipes[0]!.totals)).toEqual([]);
+  });
+
+  it("omits null saltG on resolve_foods while keeping 0 and positive saltG", async () => {
+    const user = "filter-resolve";
+    await tool(user, "create_food", {
+      name: "解決テスト食塩なし",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 100,
+      proteinG: 5,
+      fatG: 2,
+      carbsG: 15,
+      saltG: null,
+      source: "label",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+    await tool(user, "create_food", {
+      name: "解決テスト食塩ゼロ",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 80,
+      proteinG: 3,
+      fatG: 1,
+      carbsG: 12,
+      saltG: 0,
+      source: "label",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+    await tool(user, "create_food", {
+      name: "解決テスト食塩あり",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 120,
+      proteinG: 4,
+      fatG: 3,
+      carbsG: 18,
+      saltG: 1.2,
+      source: "label",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+
+    const res = await tool<{
+      results: Array<{ name: string; candidates: Array<Record<string, unknown>> }>;
+    }>(user, "resolve_foods", {
+      names: ["解決テスト食塩なし", "解決テスト食塩ゼロ", "解決テスト食塩あり"],
+    });
+    const cNull = res.data.results[0]!.candidates[0]!;
+    const cZero = res.data.results[1]!.candidates[0]!;
+    const cPos = res.data.results[2]!.candidates[0]!;
+    expect("saltG" in cNull).toBe(false);
+    expect(cZero.saltG).toBe(0);
+    expect(cPos.saltG).toBe(1.2);
+  });
+
+  it("rejects invalid nutrients arguments and advertises schema correctly in tools/list", async () => {
+    const user = "filter-schema";
+    const badMode = await tool(user, "get_foods", { ids: [RICE_ID], nutrients: "invalid" });
+    expect(badMode.isError).toBe(true);
+    const badKey = await tool(user, "get_foods", { ids: [RICE_ID], nutrients: ["noSuchNutrient"] });
+    expect(badKey.isError).toBe(true);
+
+    const listed = await rpc<{
+      tools: Array<{
+        name: string;
+        description?: string;
+        inputSchema?: { properties?: Record<string, unknown> };
+      }>;
+    }>(user, "tools/list", {});
+    const byName = new Map(listed.result!.tools.map((t) => [t.name, t]));
+    for (const name of [
+      "get_daily_summaries",
+      "list_meal_logs",
+      "search_foods",
+      "get_foods",
+      "list_frequent_foods",
+      "list_recipes",
+    ]) {
+      const t = byName.get(name)!;
+      expect(t.inputSchema?.properties, name).toHaveProperty("nutrients");
+      expect(t.description, name).toContain("キーが無い＝不明であり 0 ではない");
+    }
+    expect(byName.get("resolve_foods")!.inputSchema?.properties).not.toHaveProperty("nutrients");
+    expect(byName.get("resolve_foods")!.description).toContain("キーが無い＝不明であり 0 ではない");
+    expect(byName.get("log_meal")!.inputSchema?.properties).not.toHaveProperty("nutrients");
+  });
+
+  it("filters coverage.lowConfidence and basis.lowConfidence to selected nutrients", async () => {
+    const user = "filter-low-confidence";
+    const similar = await tool<{ id: number }>(user, "create_food", {
+      name: "類似プロテイン絞り込みテスト",
+      basisType: "serving",
+      basisLabel: "1杯（30g）あたり",
+      kcal: 120,
+      proteinG: 24,
+      fatG: 1.5,
+      carbsG: 3,
+      saltG: 0.2,
+      ironMg: 1.5,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似プロテイン",
+      sourceUrl: "https://example.com/similar-filter",
+      defaultAmount: 1,
+      defaultUnit: "杯",
+    });
+    await tool(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: similar.data.id, quantity: 1, unit: "杯" }],
+    });
+
+    const logsBasic = await tool<{
+      entries: Array<{ basis: { confidence?: string; lowConfidence?: string[] } | null }>;
+    }>(user, "list_meal_logs", { startDate: today, endDate: today });
+    expect(logsBasic.data.entries[0]!.basis!.confidence).toBe("low");
+    expect(logsBasic.data.entries[0]!.basis!.lowConfidence).toEqual(["saltG"]);
+
+    const logsIron = await tool<{
+      entries: Array<{ basis: { lowConfidence?: string[] } | null }>;
+    }>(user, "list_meal_logs", { startDate: today, endDate: today, nutrients: ["ironMg"] });
+    expect(logsIron.data.entries[0]!.basis!.lowConfidence).toEqual(["ironMg"]);
+
+    const logsKcal = await tool<{
+      entries: Array<{ basis: { confidence?: string; lowConfidence?: string[] } | null }>;
+    }>(user, "list_meal_logs", { startDate: today, endDate: today, nutrients: ["kcal"] });
+    expect(logsKcal.data.entries[0]!.basis!.confidence).toBe("low");
+    expect(logsKcal.data.entries[0]!.basis!.lowConfidence).toBeUndefined();
+
+    const dayBasic = await tool<{
+      summaries: Array<{ lowConfidenceCount: number; coverage: { lowConfidence: Record<string, number> } }>;
+    }>(user, "get_daily_summaries", { startDate: today, endDate: today });
+    expect(dayBasic.data.summaries[0]!.lowConfidenceCount).toBe(1);
+    expect(dayBasic.data.summaries[0]!.coverage.lowConfidence).toEqual({ saltG: 1 });
+
+    const dayAll = await tool<{
+      summaries: Array<{ coverage: { lowConfidence: Record<string, number> } }>;
+    }>(user, "get_daily_summaries", { startDate: today, endDate: today, nutrients: "all" });
+    expect(dayAll.data.summaries[0]!.coverage.lowConfidence).toEqual({ saltG: 1, ironMg: 1 });
+  });
+
+  it("keeps nutrientTargets, nutrientRemaining, and nutrientAverages unfiltered on get_daily_summaries", async () => {
+    const user = "filter-nutrient-targets";
+    const start = shift(today, -6);
+    const MILK_ID = 1_013_003; // 牛乳
+
+    const setRes = await tool(user, "set_nutrient_target", {
+      items: [{ nutrient: "calciumMg", effectiveDate: start, min: 700, source: "dri_2025_rda" }],
+    });
+    expect(setRes.isError).toBe(false);
+    const logRes = await tool(user, "log_meal", {
+      date: today,
+      slot: "breakfast",
+      items: [{ type: "food", foodId: MILK_ID, quantity: 200, unit: "g" }],
+    });
+    expect(logRes.isError).toBe(false);
+
+    const res = await tool<{
+      summaries: Array<
+        Record<string, unknown> & {
+          date: string;
+          coverage: { missing: Record<string, number> };
+          nutrientTargets?: Record<string, unknown>;
+          nutrientRemaining?: Record<string, { min: number | null; max: number | null }>;
+        }
+      >;
+      nutrientAverages?: {
+        items: Record<string, { average: number | null; completeDays: number }>;
+      };
+    }>(user, "get_daily_summaries", { startDate: start, endDate: today });
+    expect(res.isError).toBe(false);
+    const todaySummary = res.data.summaries.find((s) => s.date === today)!;
+    expect("calciumMg" in todaySummary).toBe(false);
+    expect(todaySummary.coverage.missing.calciumMg).toBeUndefined();
+    expect(todaySummary.nutrientTargets?.calciumMg).toBeDefined();
+    expect(typeof todaySummary.nutrientRemaining?.calciumMg?.min).toBe("number");
+    expect(res.data.nutrientAverages?.items.calciumMg?.completeDays).toBe(1);
   });
 });

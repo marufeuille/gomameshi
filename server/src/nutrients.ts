@@ -160,3 +160,65 @@ export const NUTRIENT_TARGET_MAX = {
 export const NUTRIENT_DEF_BY_KEY: Record<string, NutrientDef> = Object.fromEntries(
   nutrientDefinitions().map((d) => [d.key, d]),
 );
+
+/** Default nutrient set returned by MCP read tools (energy, PFC, salt). */
+export const BASIC_NUTRIENT_KEYS = [
+  "kcal",
+  "proteinG",
+  "fatG",
+  "carbsG",
+  "saltG",
+] as const;
+
+export type BasicNutrientKey = (typeof BASIC_NUTRIENT_KEYS)[number];
+export type NutrientKey = BasicNutrientKey | "sugarG" | MicroKey;
+
+/** Every selectable nutrient key, in the same order as nutrientDefinitions(). */
+export const ALL_NUTRIENT_KEYS: readonly [NutrientKey, ...NutrientKey[]] = [
+  ...BASIC_NUTRIENT_KEYS,
+  "sugarG",
+  ...MICRO_KEYS,
+];
+
+export type NutrientSelection = "basic" | "all" | readonly NutrientKey[];
+
+export const BASIC_NUTRIENT_SET: ReadonlySet<NutrientKey> = new Set<NutrientKey>(
+  BASIC_NUTRIENT_KEYS,
+);
+
+const ALL_NUTRIENT_SET: ReadonlySet<NutrientKey> = new Set<NutrientKey>(
+  ALL_NUTRIENT_KEYS,
+);
+
+export function isNutrientKey(k: string): k is NutrientKey {
+  return ALL_NUTRIENT_SET.has(k as NutrientKey);
+}
+
+/** Resolves an optional `nutrients` argument to the set of keys to include. */
+export function resolveNutrientSelection(
+  selection: NutrientSelection | undefined,
+): ReadonlySet<NutrientKey> {
+  if (selection === undefined || selection === "basic") return BASIC_NUTRIENT_SET;
+  if (selection === "all") return ALL_NUTRIENT_SET;
+  return new Set<NutrientKey>(selection);
+}
+
+/**
+ * Copies `obj` while filtering nutrient keys to `selected` and omitting any
+ * nutrient whose value is null or undefined (0 is preserved). Non-nutrient keys
+ * are always preserved unchanged, including null values.
+ */
+export function pickNutrients<T extends Record<string, unknown>>(
+  obj: T,
+  selected: ReadonlySet<NutrientKey>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (isNutrientKey(k)) {
+      if (selected.has(k) && v != null) out[k] = v;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}

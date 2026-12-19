@@ -51,6 +51,22 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-19-3",
+    title: "読み取りツールが AI に返す栄養素を絞り、空の項目を省くようにしました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "changed",
+        text: "日ごとの合計・食事記録一覧・食品検索・よく使う食品・ID指定の食品取得・レシピ一覧は、既定でエネルギー・PFC・食塩だけを返すようにしました。糖質（sugarG）や微量栄養素が必要なときは、nutrients 引数にキーの配列または \"all\" を渡すと取得できます。",
+      },
+      {
+        kind: "improved",
+        text: "上記の読み取りツールと resolve_foods で、値が空（null）の栄養素を返さないようにしました（キーが無い項目は不明であり 0 ではありません）。AI とのやり取りで消費するデータ量を減らせます。",
+      },
+    ],
+  },
+  {
     id: "2026-12-19-2",
     title: "目標を自由に設定できるようにし、食事摂取基準（2025年版）の目安を参照できるようにしました",
     scope: "all",
