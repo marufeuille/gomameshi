@@ -17,6 +17,7 @@ export type CheckPhase = "pre" | "post";
 export type CheckEnvironment = "dev" | "production";
 export type CheckAppMode = "saas" | "selfhost";
 export type CheckCategory = "git" | "ci" | "http" | "config" | "pack";
+export type ReleaseVerdict = "blocked" | "needs-review" | "ready" | "no-changes";
 
 export interface ReleaseCheckItem {
   readonly id: string;
@@ -26,6 +27,8 @@ export interface ReleaseCheckItem {
   readonly detail?: string;
   readonly required?: boolean;
   readonly doc?: string;
+  readonly url?: string;
+  readonly urlLabel?: string;
   readonly source?: string;
 }
 
@@ -53,6 +56,7 @@ export interface ReleaseCheckPackDefinition {
   readonly description: string;
   readonly triggers: readonly string[];
   readonly required: boolean;
+  readonly implemented: boolean;
   readonly doc: string;
   readonly defaultCommand: string | null;
 }
@@ -72,6 +76,7 @@ export const RELEASE_CHECK_PACKS: readonly ReleaseCheckPackDefinition[] = [
       "skills/meal-logging/SKILL.md",
     ],
     required: true,
+    implemented: false,
     doc: "docs/release-check.md#評価パックの追加取り込み",
     defaultCommand: null,
   },
@@ -100,6 +105,8 @@ export interface ReleaseCheckReport {
   readonly latestReleaseId: string | null;
   readonly generatedAt: string;
   readonly runUrl: string | null;
+  readonly repo?: string | null;
+  readonly serverUrl?: string | null;
   readonly commits: readonly CommitSummary[];
   readonly changedFiles: readonly string[];
   readonly items: readonly ReleaseCheckItem[];
@@ -118,7 +125,10 @@ export interface ReportSummary {
 
 const VALID_STATUSES = new Set<CheckStatus>(["pass", "fail", "manual", "skip"]);
 const PACK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SAFE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@~^+-]+$/;
+const JST_OFFSET_MS = 9 * 3_600_000;
+const MAX_SLACK_ATTENTION_ITEMS = 5;
 const FAILURE_CONCLUSIONS = new Set([
   "failure",
   "cancelled",
@@ -238,6 +248,81 @@ export function isSafeGitRef(ref: string): boolean {
   if (trimmed.includes("..")) return false;
   if (!SAFE_GIT_REF_RE.test(trimmed)) return false;
   return true;
+}
+
+export function isSafeRepo(repo: string): boolean {
+  const trimmed = repo.trim();
+  if (!trimmed || trimmed !== repo) return false;
+  if (trimmed.includes("..")) return false;
+  return SAFE_REPO_RE.test(trimmed);
+}
+
+function safeGitHubBase(serverUrl?: string | null): string {
+  const raw = serverUrl?.trim();
+  if (!raw) return "https://github.com";
+  try {
+    return normalizeOrigin(raw);
+  } catch {
+    return "https://github.com";
+  }
+}
+
+export function resolveDocUrl(
+  doc: string,
+  repo?: string | null,
+  headSha?: string | null,
+  serverUrl?: string | null,
+): string {
+  if (doc.startsWith("https://")) return doc;
+  if (!repo || !isSafeRepo(repo)) return doc;
+  const base = safeGitHubBase(serverUrl);
+  const ref = headSha && isSafeGitRef(headSha) ? headSha : "main";
+  return `${base}/${repo}/blob/${ref}/${doc.replace(/^\/+/, "")}`;
+}
+
+export function buildRepoLinks(
+  report: Pick<ReleaseCheckReport, "repo" | "serverUrl" | "baseSha" | "headSha">,
+): { compareUrl: string | null; ciWorkflowUrl: string | null } {
+  if (!report.repo || !isSafeRepo(report.repo)) {
+    return { compareUrl: null, ciWorkflowUrl: null };
+  }
+  const base = safeGitHubBase(report.serverUrl);
+  const ciWorkflowUrl = `${base}/${report.repo}/actions/workflows/ci.yml`;
+  let compareUrl: string | null = null;
+  if (
+    report.baseSha &&
+    report.headSha &&
+    report.baseSha !== report.headSha &&
+    isSafeGitRef(report.baseSha) &&
+    isSafeGitRef(report.headSha)
+  ) {
+    compareUrl = `${base}/${report.repo}/compare/${report.baseSha.slice(0, 7)}...${report.headSha.slice(0, 7)}`;
+  }
+  return { compareUrl, ciWorkflowUrl };
+}
+
+export function formatJstTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const d = new Date(ms + JST_OFFSET_MS);
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} JST`;
+}
+
+export function computeVerdict(report: ReleaseCheckReport): ReleaseVerdict {
+  const summary = summarizeReport(report);
+  if (summary.requiredFail > 0) return "blocked";
+  if (summary.requiredManual > 0) return "needs-review";
+  if (
+    report.phase === "pre" &&
+    report.baseSha !== null &&
+    report.headSha !== null &&
+    report.baseSha === report.headSha &&
+    report.loadedPacks.length === 0
+  ) {
+    return "no-changes";
+  }
+  return "ready";
 }
 
 export function parsePackResult(raw: unknown, label: string): ReleaseCheckPackResult {
@@ -448,10 +533,30 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     title: "依存パッケージ更新確認",
     category: "config",
     required: false,
-    triggers: ["package.json", "bun.lock"],
+    triggers: ["bun.lock"],
     summary: "dev での基本動作に回帰がないか確認する",
   },
 ];
+
+function buildPublicPageLinks(origin?: string): string {
+  if (!origin) return "";
+  try {
+    const safeOrigin = normalizeOrigin(origin);
+    return `[トップ](${safeOrigin}) / [更新履歴](${safeOrigin}/updates) / [FAQ](${safeOrigin}/faq) / [記事](${safeOrigin}/articles)`;
+  } catch {
+    return "";
+  }
+}
+
+function buildUpdatesPageLink(origin?: string): string {
+  if (!origin) return "";
+  try {
+    const safeOrigin = normalizeOrigin(origin);
+    return `[更新履歴](${safeOrigin}/updates)`;
+  } catch {
+    return "";
+  }
+}
 
 export function buildPreDiffAndPackChecks(params: {
   readonly changedFiles: readonly string[];
@@ -459,6 +564,8 @@ export function buildPreDiffAndPackChecks(params: {
   readonly includePacks: readonly string[];
   readonly includeAllPacks: boolean;
   readonly packResults: readonly ReleaseCheckPackResult[];
+  readonly origin?: string;
+  readonly latestReleaseId?: string | null;
 }): ReleaseCheckItem[] {
   const knownPacks = new Map(RELEASE_CHECK_PACKS.map((p) => [p.id, p]));
   for (const id of params.includePacks) {
@@ -478,7 +585,44 @@ export function buildPreDiffAndPackChecks(params: {
   const items: ReleaseCheckItem[] = [];
 
   if (params.hasDiff) {
+    const publicPagesRule = PRE_DIFF_RULES.find((r) => r.id === "config.public-pages");
+    const releaseNotesRule = PRE_DIFF_RULES.find((r) => r.id === "config.release-notes");
+    const publicPagesMatched = publicPagesRule
+      ? findMatchedFiles(params.changedFiles, publicPagesRule.triggers)
+      : [];
+    const releaseNotesMatched = releaseNotesRule
+      ? findMatchedFiles(params.changedFiles, releaseNotesRule.triggers)
+      : [];
+    const combinePagesAndNotes =
+      publicPagesMatched.length > 0 && releaseNotesMatched.length > 0;
+    const latestNoteText = params.latestReleaseId
+      ? `最新項目 \`${params.latestReleaseId}\` の表示と文言を確認`
+      : "最新項目の表示と文言を確認";
+    const pageLinks = buildPublicPageLinks(params.origin);
+    const updatesLink = buildUpdatesPageLink(params.origin);
+
     for (const rule of PRE_DIFF_RULES) {
+      if (
+        combinePagesAndNotes &&
+        (rule.id === "config.public-pages" || rule.id === "config.release-notes")
+      ) {
+        if (rule.id === "config.public-pages") {
+          const mergedFiles = Array.from(
+            new Set([...publicPagesMatched, ...releaseNotesMatched]),
+          );
+          const linksPart = pageLinks ? `${pageLinks} で` : "";
+          items.push({
+            id: "config.public-pages-and-notes",
+            title: "公開ページ・リリースノートを目視",
+            category: "config",
+            status: "manual",
+            required: true,
+            detail: `${linksPart}${latestNoteText}（対象: ${formatFileList(mergedFiles)}）`,
+          });
+        }
+        continue;
+      }
+
       const matched = findMatchedFiles(params.changedFiles, rule.triggers);
       if (matched.length === 0) continue;
       if (
@@ -487,19 +631,36 @@ export function buildPreDiffAndPackChecks(params: {
       ) {
         continue;
       }
+
+      let detail = `${rule.summary}（対象: ${formatFileList(matched)}）`;
+      if (rule.id === "config.public-pages" && pageLinks) {
+        detail = `${pageLinks} の表示を目視（対象: ${formatFileList(matched)}）`;
+      } else if (rule.id === "config.release-notes") {
+        detail = updatesLink
+          ? `${updatesLink} で${latestNoteText}（対象: ${formatFileList(matched)}）`
+          : `${latestNoteText}（対象: ${formatFileList(matched)}）`;
+      }
+
       items.push({
         id: rule.id,
         title: rule.title,
         category: rule.category,
         status: "manual",
         required: rule.required,
-        detail: `${rule.summary}（対象: ${formatFileList(matched)}）`,
+        detail,
         ...(rule.doc ? { doc: rule.doc } : {}),
       });
     }
   }
 
-  const targetPackIds = new Set<string>();
+  const explicitPackIds = new Set<string>(params.includePacks);
+  if (params.includeAllPacks) {
+    for (const pack of RELEASE_CHECK_PACKS) {
+      explicitPackIds.add(pack.id);
+    }
+  }
+
+  const targetPackIds = new Set<string>(explicitPackIds);
   const matchedByPack = new Map<string, string[]>();
 
   if (params.hasDiff) {
@@ -511,15 +672,8 @@ export function buildPreDiffAndPackChecks(params: {
       }
     }
   }
-  for (const id of params.includePacks) {
-    targetPackIds.add(id);
-  }
-  if (params.includeAllPacks) {
-    for (const pack of RELEASE_CHECK_PACKS) {
-      targetPackIds.add(pack.id);
-    }
-  }
 
+  let aiWorkflowMatchedFiles: string[] = [];
   const emittedPackResults = new Set<string>();
   for (const pack of RELEASE_CHECK_PACKS) {
     if (!targetPackIds.has(pack.id)) continue;
@@ -538,21 +692,30 @@ export function buildPreDiffAndPackChecks(params: {
           source: loaded.packId,
         });
       }
-    } else {
-      const matched = matchedByPack.get(pack.id) ?? [];
-      const matchedSuffix =
-        matched.length > 0 ? `（対象: ${formatFileList(matched)}）` : "";
-      items.push({
-        id: `pack.${pack.id}`,
-        title: pack.title,
-        category: "pack",
-        status: "manual",
-        required: pack.required,
-        detail: `${pack.description}${matchedSuffix}（結果 JSON がある場合は --pack で取り込み可能）`,
-        doc: pack.doc,
-        source: pack.id,
-      });
+      continue;
     }
+
+    const matched = matchedByPack.get(pack.id) ?? [];
+    const explicitlyRequested = explicitPackIds.has(pack.id);
+
+    if (!pack.implemented && !explicitlyRequested && pack.id === "ai-workflow-eval") {
+      // 未実装の評価パックは単独の必須項目にせず、基本疎通確認へ統合する。
+      aiWorkflowMatchedFiles = matched;
+      continue;
+    }
+
+    const matchedSuffix =
+      matched.length > 0 ? `（対象: ${formatFileList(matched)}）` : "";
+    items.push({
+      id: `pack.${pack.id}`,
+      title: pack.title,
+      category: "pack",
+      status: "manual",
+      required: explicitlyRequested || pack.implemented ? pack.required : false,
+      detail: `${pack.description}${matchedSuffix}（結果 JSON がある場合は --pack で取り込み可能）`,
+      doc: pack.doc,
+      source: pack.id,
+    });
   }
 
   for (const packResult of params.packResults) {
@@ -578,14 +741,17 @@ export function buildPreDiffAndPackChecks(params: {
       evalPack.items.length > 0 &&
       evalPack.items.every((item) => item.status === "pass");
     if (!evalAllPassed) {
+      const detail =
+        aiWorkflowMatchedFiles.length > 0
+          ? `dev の /mcp に接続して記録・参照を確認（変更あり: ${formatFileList(aiWorkflowMatchedFiles)}。GOMA-270 評価パック実装後はそちらへ移行）`
+          : "dev の /mcp に接続し、参照・記録が 1 回通ることを確認する";
       items.push({
         id: "pack.dev-mcp-smoke",
-        title: "dev で実 AI クライアントからの基本疎通確認",
+        title: "dev で AI クライアントから 1 回記録・参照を試す",
         category: "pack",
         status: "manual",
         required: true,
-        detail:
-          "dev の /mcp に接続し、参照・記録が 1 回通ることを確認する（ai-workflow-eval パックを実施・全 pass した場合は省略）",
+        detail,
       });
     }
   }
@@ -639,10 +805,6 @@ export function selectLatestProductionDeploySha(
   return null;
 }
 
-function suffixUrl(detail: string, url?: string): string {
-  return url ? `${detail} (${url})` : detail;
-}
-
 export function evaluateCiAndDevDeploy(
   run: WorkflowRunStatus | null,
   shortSha: string,
@@ -655,13 +817,16 @@ export function evaluateCiAndDevDeploy(
       category: "ci",
       status: "manual",
       required: true,
-      detail: `${shortSha} に対する push CI 実行が見つかりません。Actions を確認してください`,
+      detail: `${shortSha} に対する push CI 実行が見つかりません`,
     };
   }
   const checkJob = run.jobs.find((job) => job.name === "check");
   const devJob = run.jobs.find((job) => job.name === "deploy-dev");
   const checkState = checkJob?.conclusion ?? checkJob?.status ?? run.conclusion ?? run.status;
   const devState = devJob?.conclusion ?? devJob?.status ?? "missing";
+  const linkProps = run.htmlUrl
+    ? { url: run.htmlUrl, urlLabel: "Actions ログ" }
+    : {};
 
   if (checkJob?.conclusion === "success" && devJob?.conclusion === "success") {
     return {
@@ -670,7 +835,8 @@ export function evaluateCiAndDevDeploy(
       category: "ci",
       status: "pass",
       required: true,
-      detail: suffixUrl(`${shortSha}: check=success, deploy-dev=success`, run.htmlUrl),
+      detail: "check=success / deploy-dev=success",
+      ...linkProps,
     };
   }
 
@@ -683,10 +849,8 @@ export function evaluateCiAndDevDeploy(
       category: "ci",
       status: "fail",
       required: true,
-      detail: suffixUrl(
-        `${shortSha}: check=${checkState}, deploy-dev=${devState}`,
-        run.htmlUrl,
-      ),
+      detail: `check=${checkState} / deploy-dev=${devState}`,
+      ...linkProps,
     };
   }
 
@@ -696,10 +860,8 @@ export function evaluateCiAndDevDeploy(
     category: "ci",
     status: "manual",
     required: true,
-    detail: suffixUrl(
-      `${shortSha}: check=${checkState}, deploy-dev=${devState}（完了または実行状況を確認してください）`,
-      run.htmlUrl,
-    ),
+    detail: `check=${checkState} / deploy-dev=${devState}（完了後に再実行してください）`,
+    ...linkProps,
   };
 }
 
@@ -719,6 +881,9 @@ export function evaluateSecurityAudit(
     };
   }
   const scopeLabel = matchedHead ? "対象コミット" : "最新実行";
+  const linkProps = run.htmlUrl
+    ? { url: run.htmlUrl, urlLabel: "Actions ログ" }
+    : {};
   if (run.conclusion === "success") {
     return {
       id: "ci.security-audit",
@@ -726,7 +891,8 @@ export function evaluateSecurityAudit(
       category: "ci",
       status: "pass",
       required: true,
-      detail: suffixUrl(`${scopeLabel}: success`, run.htmlUrl),
+      detail: `${scopeLabel}: success`,
+      ...linkProps,
     };
   }
   if (run.conclusion != null && FAILURE_CONCLUSIONS.has(run.conclusion)) {
@@ -736,7 +902,8 @@ export function evaluateSecurityAudit(
       category: "ci",
       status: "fail",
       required: true,
-      detail: suffixUrl(`${scopeLabel}: ${run.conclusion}`, run.htmlUrl),
+      detail: `${scopeLabel}: ${run.conclusion}`,
+      ...linkProps,
     };
   }
   return {
@@ -745,7 +912,8 @@ export function evaluateSecurityAudit(
     category: "ci",
     status: "manual",
     required: true,
-    detail: suffixUrl(`${scopeLabel}: ${run.status}`, run.htmlUrl),
+    detail: `${scopeLabel}: ${run.status}`,
+    ...linkProps,
   };
 }
 
@@ -1487,48 +1655,168 @@ function escapeMdCell(text: string): string {
     .replace(/\|/g, "\\|");
 }
 
-function statusBadge(status: CheckStatus): string {
+function autoStatusLabel(status: CheckStatus): string {
   switch (status) {
     case "pass":
-      return "PASS";
+      return "✅ OK";
     case "fail":
-      return "FAIL";
-    case "manual":
-      return "MANUAL";
+      return "❌ NG";
     case "skip":
-      return "SKIP";
+      return "⏭ スキップ";
+    case "manual":
+      return "⚠️ 確認";
+  }
+}
+
+function itemLinks(
+  item: ReleaseCheckItem,
+  report: Pick<ReleaseCheckReport, "repo" | "headSha" | "serverUrl">,
+): string {
+  const parts: string[] = [];
+  if (item.url) {
+    parts.push(`[${item.urlLabel ?? "リンク"}](${item.url})`);
+  }
+  if (item.doc) {
+    parts.push(
+      `[手順](${resolveDocUrl(item.doc, report.repo, report.headSha, report.serverUrl)})`,
+    );
+  }
+  return parts.join(" ");
+}
+
+function verdictHeadline(
+  report: ReleaseCheckReport,
+  verdict: ReleaseVerdict,
+  summary: ReportSummary,
+): string {
+  if (report.phase === "pre") {
+    switch (verdict) {
+      case "blocked":
+        return `:x: まだ本番へ出せません（NG ${summary.requiredFail} 件）`;
+      case "needs-review":
+        return `:warning: 自動チェックは OK（確認 ${summary.requiredManual} 件）`;
+      case "no-changes":
+        return ":information_source: 前回本番から差分なし";
+      case "ready":
+        return ":white_check_mark: リリース準備 OK";
+    }
+  }
+  switch (verdict) {
+    case "blocked":
+      return `:x: 問題が見つかりました（NG ${summary.requiredFail} 件）`;
+    case "needs-review":
+      return `:warning: 公開ページの目視確認が必要（${summary.requiredManual} 件）`;
+    case "no-changes":
+    case "ready":
+      return ":white_check_mark: 本番リリース OK";
   }
 }
 
 export function formatMarkdownReport(report: ReleaseCheckReport): string {
   const summary = summarizeReport(report);
-  const heading =
-    report.phase === "pre"
-      ? "本番リリース前チェック"
-      : "本番デプロイ後スモークチェック";
-  const lines: string[] = [
-    `# ${heading}`,
-    "",
-    `- 対象環境: \`${report.environment}\` (\`${report.origin}\` / mode: \`${report.mode}\`)`,
-    `- 対象コミット: ${report.headSha ? `\`${report.headSha.slice(0, 7)}\`` : "不明"}`,
-    `- 前回本番デプロイ: ${report.baseSha ? `\`${report.baseSha.slice(0, 7)}\`` : "未取得"}`,
-    `- 期待する最新リリースノート: ${report.latestReleaseId ? `\`${report.latestReleaseId}\`` : "なし"}`,
-    `- 実行日時: \`${report.generatedAt}\``,
-  ];
-  if (report.runUrl) {
-    lines.push(`- 実行ログ: ${report.runUrl}`);
+  const verdict = computeVerdict(report);
+  const { compareUrl, ciWorkflowUrl } = buildRepoLinks(report);
+  const ciLink = ciWorkflowUrl
+    ? `[CI ワークフロー](${ciWorkflowUrl})`
+    : "Actions → CI";
+  const phaseLabel =
+    report.phase === "pre" ? "本番リリース前チェック" : "本番デプロイ後スモーク";
+
+  let nextAction: string;
+  if (report.phase === "pre") {
+    switch (verdict) {
+      case "blocked":
+        nextAction = "下の NG 項目を修正して `main` へマージしてください。";
+        break;
+      case "needs-review":
+        nextAction = `下の ${summary.requiredManual} 件を確認したら、${ciLink} で \`target: production\` を実行してください。`;
+        break;
+      case "no-changes":
+        nextAction = "本番へ出す変更はありません。";
+        break;
+      case "ready":
+        nextAction = `${ciLink} で \`target: production\` を実行できます。`;
+        break;
+    }
+  } else {
+    switch (verdict) {
+      case "blocked":
+        nextAction =
+          "下の NG 項目を確認し、必要に応じて修正またはロールバックしてください。";
+        break;
+      case "needs-review":
+        nextAction =
+          "機械向けエンドポイントは正常です。ブラウザで下の公開ページを開いて表示を確認してください。";
+        break;
+      case "no-changes":
+      case "ready":
+        nextAction = "自動スモークはすべて通過しました。作業完了です。";
+        break;
+    }
   }
-  lines.push(
+
+  const headText = report.headSha ? `\`${report.headSha.slice(0, 7)}\`` : "不明";
+  const diffSuffix = report.baseSha
+    ? ` ← 前回本番 \`${report.baseSha.slice(0, 7)}\`（${report.commits.length} コミット${compareUrl ? `・[差分を見る](${compareUrl})` : ""}）`
+    : "";
+  const releaseText = report.latestReleaseId
+    ? `\`${report.latestReleaseId}\``
+    : "なし";
+
+  const lines: string[] = [
+    `# ${phaseLabel} — ${verdictHeadline(report, verdict, summary)}`,
     "",
-    `集計: **PASS ${summary.pass}** / **FAIL ${summary.fail}**（必須 ${summary.requiredFail}） / **MANUAL ${summary.manual}**（必須 ${summary.requiredManual}） / **SKIP ${summary.skip}**`,
+    `- **次の一手**: ${nextAction}`,
+    `- **対象**: ${headText}${diffSuffix}`,
+    `- **環境**: \`${report.environment}\` (${report.origin}) / 最新リリースノート: ${releaseText} / ${formatJstTimestamp(report.generatedAt)}`,
+  ];
+
+  const failItems = report.items.filter((item) => item.status === "fail");
+  const requiredManualItems = report.items.filter(
+    (item) => item.status === "manual" && isRequiredItem(item),
+  );
+  const optionalManualItems = report.items.filter(
+    (item) => item.status === "manual" && !isRequiredItem(item),
   );
 
-  if (report.commits.length > 0) {
+  if (failItems.length > 0) {
+    lines.push("", `## NG（修正が必要・${failItems.length} 件）`, "");
+    failItems.forEach((item, idx) => {
+      const detail = item.detail ? ` — ${item.detail}` : "";
+      const links = itemLinks(item, report);
+      const suffix = links ? ` ${links}` : "";
+      lines.push(`${idx + 1}. **${item.title}**${detail}${suffix}`);
+    });
+  }
+
+  if (requiredManualItems.length > 0) {
     lines.push(
       "",
-      `## 変更サマリ（${report.commits.length} コミット / ${report.changedFiles.length} ファイル）`,
+      `## 今やること（必須 ${requiredManualItems.length} 件）`,
+      "",
+      "> GitHub Actions の Summary 上ではチェックボックスをクリックできません。Linear や手元メモへ貼って消化してください。",
       "",
     );
+    for (const item of requiredManualItems) {
+      const detail = item.detail ? ` — ${item.detail}` : "";
+      const links = itemLinks(item, report);
+      const suffix = links ? ` ${links}` : "";
+      lines.push(`- [ ] **${item.title}**${detail}${suffix}`);
+    }
+  }
+
+  if (optionalManualItems.length > 0) {
+    lines.push("", `## 参考（任意・${optionalManualItems.length} 件）`, "");
+    for (const item of optionalManualItems) {
+      const detail = item.detail ? ` — ${item.detail}` : "";
+      const links = itemLinks(item, report);
+      const suffix = links ? ` ${links}` : "";
+      lines.push(`- **${item.title}**${detail}${suffix}`);
+    }
+  }
+
+  if (report.commits.length > 0) {
+    lines.push("", `## 変更内容（${report.commits.length} コミット）`, "");
     for (const commit of report.commits.slice(0, MAX_SUMMARY_COMMITS)) {
       lines.push(`- \`${commit.shortSha}\` ${commit.subject}`);
     }
@@ -1538,31 +1826,34 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
     }
   }
 
-  lines.push(
-    "",
-    "## チェック結果",
-    "",
-    "| 状態 | 区分 | 必須 | 項目 | 詳細 |",
-    "| --- | --- | --- | --- | --- |",
+  const autoItems = report.items.filter(
+    (item) =>
+      (item.status === "pass" ||
+        item.status === "skip" ||
+        item.status === "fail") &&
+      !(item.id === "git.diff" && item.status === "pass"),
   );
-  for (const item of report.items) {
-    const req = isRequiredItem(item) ? "必須" : "任意";
-    const detail = item.detail ? escapeMdCell(item.detail) : "";
-    const doc = item.doc ? ` [手順](${item.doc})` : "";
+  if (autoItems.length > 0) {
+    const autoPass = autoItems.filter((item) => item.status === "pass").length;
+    const autoFail = autoItems.filter((item) => item.status === "fail").length;
+    const autoSkip = autoItems.filter((item) => item.status === "skip").length;
     lines.push(
-      `| ${statusBadge(item.status)} | \`${item.category}\` | ${req} | ${escapeMdCell(item.title)} | ${detail}${doc} |`,
+      "",
+      autoFail > 0 ? "<details open>" : "<details>",
+      `<summary>自動チェック結果（OK ${autoPass} / NG ${autoFail} / スキップ ${autoSkip}）— クリックして展開</summary>`,
+      "",
+      "| 状態 | 項目 | 結果 |",
+      "| --- | --- | --- |",
     );
-  }
-
-  const manualItems = report.items.filter((item) => item.status === "manual");
-  if (manualItems.length > 0) {
-    lines.push("", "## 手動・評価パック チェックリスト", "");
-    for (const item of manualItems) {
-      const req = isRequiredItem(item) ? "【必須】" : "【任意】";
-      const detail = item.detail ? ` — ${item.detail}` : "";
-      const doc = item.doc ? `（参照: ${item.doc}）` : "";
-      lines.push(`- [ ] ${req} ${item.title}${detail}${doc}`);
+    for (const item of autoItems) {
+      const detail = item.detail ? escapeMdCell(item.detail) : "";
+      const links = itemLinks(item, report);
+      const result = [detail, links].filter(Boolean).join(" ");
+      lines.push(
+        `| ${autoStatusLabel(item.status)} | ${escapeMdCell(item.title)} | ${result} |`,
+      );
     }
+    lines.push("", "</details>");
   }
 
   if (report.loadedPacks.length > 0) {
@@ -1573,6 +1864,32 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
         `- \`${pack.packId}\` (${pack.title}) — ${pack.itemCount} 項目${target}`,
       );
     }
+  }
+
+  if (failItems.length > 0) {
+    const headShort = report.headSha ? report.headSha.slice(0, 7) : "unknown";
+    const baseShort = report.baseSha ? report.baseSha.slice(0, 7) : "未取得";
+    lines.push(
+      "",
+      "<details>",
+      "<summary>Linear チケット起票用テンプレート（コピーして使用）</summary>",
+      "",
+      "```markdown",
+      `## [リリースチェック NG] ${phaseLabel} (${headShort})`,
+      "",
+      `- 環境: \`${report.environment}\` (${report.origin})`,
+      `- 対象コミット: \`${headShort}\` / 前回本番: \`${baseShort}\``,
+      ...(report.runUrl ? [`- 実行ログ: ${report.runUrl}`] : []),
+      "",
+      "### NG 項目",
+      ...failItems.map((item) => {
+        const detail = item.detail ? ` — ${item.detail}` : "";
+        return `- [ ] ${item.title}${detail}`;
+      }),
+      "```",
+      "",
+      "</details>",
+    );
   }
 
   lines.push(
@@ -1593,50 +1910,113 @@ function escapeSlackText(text: string): string {
 
 export function formatSlackMessage(report: ReleaseCheckReport): string {
   const summary = summarizeReport(report);
-  const icon =
-    summary.requiredFail > 0
-      ? ":x:"
-      : summary.requiredManual > 0
-        ? ":clipboard:"
-        : ":white_check_mark:";
-  const heading =
-    report.phase === "pre"
-      ? `ごまめし 本番リリース前チェック (${report.environment})`
-      : `ごまめし 本番デプロイ後スモーク (${report.environment})`;
+  const verdict = computeVerdict(report);
+  const { compareUrl, ciWorkflowUrl } = buildRepoLinks(report);
+
+  let icon: string;
+  let heading: string;
+  if (report.phase === "pre") {
+    switch (verdict) {
+      case "blocked":
+        icon = ":x:";
+        heading = `ごまめし 本番リリース前チェック — まだ出せません（NG ${summary.requiredFail} 件）`;
+        break;
+      case "needs-review":
+        icon = ":warning:";
+        heading = `ごまめし 本番リリース前チェック — 確認 ${summary.requiredManual} 件`;
+        break;
+      case "no-changes":
+        icon = ":information_source:";
+        heading = "ごまめし 本番リリース前チェック — 差分なし";
+        break;
+      case "ready":
+        icon = ":white_check_mark:";
+        heading = "ごまめし 本番リリース前チェック — リリース準備 OK";
+        break;
+    }
+  } else {
+    switch (verdict) {
+      case "blocked":
+        icon = ":x:";
+        heading = `ごまめし 本番デプロイ後スモーク — 問題あり（NG ${summary.requiredFail} 件）`;
+        break;
+      case "needs-review":
+        icon = ":warning:";
+        heading = `ごまめし 本番デプロイ後スモーク — 目視確認 ${summary.requiredManual} 件`;
+        break;
+      case "no-changes":
+      case "ready":
+        icon = ":white_check_mark:";
+        heading = "ごまめし 本番リリース OK";
+        break;
+    }
+  }
 
   const lines: string[] = [`${icon} *${escapeSlackText(heading)}*`];
+  const autoPass = report.items.filter(
+    (item) => item.status === "pass" && item.id !== "git.diff",
+  ).length;
+  const autoFail = report.items.filter((item) => item.status === "fail").length;
+
   const meta: string[] = [];
-  if (report.headSha) meta.push(`head: \`${report.headSha.slice(0, 7)}\``);
   if (report.phase === "pre") {
-    if (report.baseSha) meta.push(`base: \`${report.baseSha.slice(0, 7)}\``);
-    if (report.commits.length > 0) meta.push(`差分: ${report.commits.length} コミット`);
-  } else if (report.latestReleaseId) {
-    meta.push(`最新リリース: \`${report.latestReleaseId}\``);
+    if (report.headSha && report.baseSha) {
+      meta.push(
+        `\`${report.headSha.slice(0, 7)}\` ← \`${report.baseSha.slice(0, 7)}\`（${report.commits.length} コミット）`,
+      );
+    } else if (report.headSha) {
+      meta.push(`\`${report.headSha.slice(0, 7)}\``);
+    }
+  } else {
+    if (report.headSha) meta.push(`\`${report.headSha.slice(0, 7)}\``);
+    if (report.latestReleaseId) {
+      meta.push(`最新リリース: \`${report.latestReleaseId}\``);
+    }
   }
-  if (meta.length > 0) lines.push(meta.join(" / "));
-
-  lines.push(
-    `PASS ${summary.pass} / FAIL ${summary.fail}（必須 ${summary.requiredFail}） / MANUAL ${summary.manual}（必須 ${summary.requiredManual}） / SKIP ${summary.skip}`,
+  meta.push(
+    autoFail > 0
+      ? `自動チェック OK ${autoPass} 件 / NG ${autoFail} 件`
+      : `自動チェック OK ${autoPass} 件`,
   );
+  lines.push(meta.join(" / "));
 
-  const attention = report.items.filter(
-    (item) => item.status === "fail" || item.status === "manual",
-  );
+  const attention = [
+    ...report.items.filter((item) => item.status === "fail"),
+    ...report.items.filter(
+      (item) => item.status === "manual" && isRequiredItem(item),
+    ),
+  ];
   if (attention.length > 0) {
     lines.push("");
-    for (const item of attention.slice(0, MAX_SLACK_ITEMS)) {
-      const req = isRequiredItem(item) ? "必須" : "任意";
-      const label = item.status === "fail" ? "FAIL" : "MANUAL";
-      lines.push(`• [${label}/${req}] ${escapeSlackText(item.title)}`);
+    for (const item of attention.slice(0, MAX_SLACK_ATTENTION_ITEMS)) {
+      const label = item.status === "fail" ? "NG" : "確認";
+      lines.push(`• ${label}: ${escapeSlackText(item.title)}`);
     }
-    const rest = attention.length - MAX_SLACK_ITEMS;
+    const rest = attention.length - MAX_SLACK_ATTENTION_ITEMS;
     if (rest > 0) {
       lines.push(`...他 ${rest} 件`);
     }
   }
 
+  const slackLinks: string[] = [];
   if (report.runUrl) {
-    lines.push(`<${report.runUrl}|GitHub Actions の結果を見る>`);
+    const label =
+      autoFail > 0 ? "詳細（Linear 起票用テンプレあり）" : "詳細";
+    slackLinks.push(`<${report.runUrl}|${label}>`);
+  }
+  if (report.phase === "pre" && compareUrl) {
+    slackLinks.push(`<${compareUrl}|差分>`);
+  }
+  if (
+    report.phase === "pre" &&
+    ciWorkflowUrl &&
+    verdict !== "blocked" &&
+    verdict !== "no-changes"
+  ) {
+    slackLinks.push(`<${ciWorkflowUrl}|本番デプロイ>`);
+  }
+  if (slackLinks.length > 0) {
+    lines.push(slackLinks.join(" | "));
   }
 
   return lines.join("\n");

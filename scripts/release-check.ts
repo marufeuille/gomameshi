@@ -65,6 +65,7 @@ Options:
   --include-all-packs            Include all registered evaluation packs
   --skip-http                    Skip HTTP smoke checks
   --skip-ci                      Skip GitHub Actions lookups
+  --wait-ci-seconds <n>          Wait up to N seconds for push CI/deploy-dev (default: 0)
   --wait-seconds <n>             Wait before HTTP smoke checks (default: 0)
   --retries <n>                  HTTP retry attempts per check (default: 1)
   --retry-delay-ms <n>           Delay between HTTP retries in ms (default: 2000)
@@ -93,6 +94,7 @@ interface CliArgs {
   includeAllPacks: boolean;
   skipHttp: boolean;
   skipCi: boolean;
+  waitCiSeconds: number;
   waitSeconds: number;
   retries: number;
   retryDelayMs: number;
@@ -131,6 +133,7 @@ function parseArgs(argv: string[]): CliArgs {
   let includeAllPacks = false;
   let skipHttp = false;
   let skipCi = false;
+  let waitCiSeconds = 0;
   let waitSeconds = 0;
   let retries = 1;
   let retryDelayMs = 2_000;
@@ -188,6 +191,8 @@ function parseArgs(argv: string[]): CliArgs {
       skipHttp = true;
     } else if (arg === "--skip-ci") {
       skipCi = true;
+    } else if (arg === "--wait-ci-seconds") {
+      waitCiSeconds = parseNonNegativeInt(takeValue(++i, arg), arg);
     } else if (arg === "--wait-seconds") {
       waitSeconds = parseNonNegativeInt(takeValue(++i, arg), arg);
     } else if (arg === "--retries") {
@@ -223,6 +228,7 @@ function parseArgs(argv: string[]): CliArgs {
     includeAllPacks,
     skipHttp,
     skipCi,
+    waitCiSeconds,
     waitSeconds,
     retries,
     retryDelayMs,
@@ -588,7 +594,21 @@ async function main(): Promise<void> {
     }
 
     if (!args.skipCi && repo && headSha) {
-      const ciRun = fetchPushCiForHead(repo, headSha);
+      let ciRun = fetchPushCiForHead(repo, headSha);
+      if (args.waitCiSeconds > 0) {
+        const deadline = Date.now() + args.waitCiSeconds * 1_000;
+        while ((!ciRun || ciRun.status !== "completed") && Date.now() < deadline) {
+          const remainingSec = Math.ceil((deadline - Date.now()) / 1_000);
+          const state = ciRun ? ciRun.status : "not_found";
+          console.error(
+            `Waiting for push CI/deploy-dev on ${headSha.slice(0, 7)} (status=${state}, remaining=${remainingSec}s)...`,
+          );
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(10_000, Math.max(1_000, deadline - Date.now()))),
+          );
+          ciRun = fetchPushCiForHead(repo, headSha);
+        }
+      }
       items.push(evaluateCiAndDevDeploy(ciRun, headSha.slice(0, 7)));
       const audit = fetchSecurityAudit(repo, headSha);
       items.push(evaluateSecurityAudit(audit.run, audit.matchedHead));
@@ -628,6 +648,8 @@ async function main(): Promise<void> {
         includePacks: args.includePacks,
         includeAllPacks: args.includeAllPacks,
         packResults,
+        origin,
+        latestReleaseId,
       });
       items.push(...diffAndPackItems);
     } catch (e) {
@@ -665,6 +687,8 @@ async function main(): Promise<void> {
     latestReleaseId,
     generatedAt: new Date().toISOString(),
     runUrl: buildRunUrl(),
+    repo,
+    serverUrl: process.env.GITHUB_SERVER_URL?.trim() || "https://github.com",
     commits,
     changedFiles,
     items,
