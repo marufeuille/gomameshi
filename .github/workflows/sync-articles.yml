@@ -1,0 +1,88 @@
+name: Sync Articles
+
+on:
+  schedule:
+    # 毎日 01:41 UTC（10:41 JST。Zenn 水曜 10:00 公開の直後）と
+    # 11:41 UTC（20:41 JST。note 金曜 20:00 公開の直後）に確認する。
+    - cron: "41 1 * * *"
+    - cron: "41 11 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "ブランチ作成・PR作成・マージを行わず判定結果だけ出す"
+        type: boolean
+        default: false
+      no_merge:
+        description: "PR 作成・更新まで行い自動マージしない"
+        type: boolean
+        default: false
+      notify_empty:
+        description: "新着候補が 0 件でも Slack に通知する（疎通確認用）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# third-party action は ci.yml と同じく full commit SHA で固定する。
+# シークレットと RSS URL はジョブレベル env: に置かず、必要なステップにだけ付ける。
+# 本番デプロイはこのワークフローから実行しない（.github/workflows/release.yml を使用）。
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: sync-articles
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Skip until article sync secrets and RSS variables are set up
+        id: ready
+        env:
+          ARTICLE_SYNC_TOKEN: ${{ secrets.ARTICLE_SYNC_TOKEN }}
+          DEPENDABOT_AUTOMERGE_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN }}
+          ARTICLE_NOTE_RSS_URL: ${{ vars.ARTICLE_NOTE_RSS_URL }}
+          ARTICLE_ZENN_RSS_URL: ${{ vars.ARTICLE_ZENN_RSS_URL }}
+        run: |
+          if [ -z "$ARTICLE_SYNC_TOKEN" ] && [ -z "$DEPENDABOT_AUTOMERGE_TOKEN" ]; then
+            echo "::notice::ARTICLE_SYNC_TOKEN / DEPENDABOT_AUTOMERGE_TOKEN secret is not set; skipping article sync."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$ARTICLE_NOTE_RSS_URL" ] && [ -z "$ARTICLE_ZENN_RSS_URL" ]; then
+            echo "::notice::ARTICLE_NOTE_RSS_URL / ARTICLE_ZENN_RSS_URL repository variables are not set; skipping article sync."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          bun-version-file: package.json
+      - if: steps.ready.outputs.ok == 'true'
+        run: bun install --frozen-lockfile
+      - name: Sync published articles
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ARTICLE_SYNC_TOKEN || secrets.DEPENDABOT_AUTOMERGE_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          ARTICLE_NOTE_RSS_URL: ${{ vars.ARTICLE_NOTE_RSS_URL }}
+          ARTICLE_ZENN_RSS_URL: ${{ vars.ARTICLE_ZENN_RSS_URL }}
+          ARTICLE_SYNC_SINCE: ${{ vars.ARTICLE_SYNC_SINCE }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          NO_MERGE: ${{ inputs.no_merge == true }}
+          NOTIFY_EMPTY: ${{ inputs.notify_empty == true }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          set --
+          if [ "$DRY_RUN" = "true" ]; then
+            set -- "$@" --dry-run
+          fi
+          if [ "$NO_MERGE" = "true" ]; then
+            set -- "$@" --no-merge
+          fi
+          if [ "$NOTIFY_EMPTY" = "true" ]; then
+            set -- "$@" --notify-empty
+          fi
+          bun scripts/sync-articles.ts "$@"
