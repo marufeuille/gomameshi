@@ -1,10 +1,15 @@
 // Scheduled revision notice for Terms of Service and Privacy Policy.
 //
-// Set `LEGAL_REVISION_NOTICE` when announcing an upcoming (or recently
-// effective) revision. While active, the notice is shown on `/`,
-// `/account`, and in the `get_profile` MCP tool response (saas mode), then
-// automatically stops appearing after `postEffectiveDays` (default 30) days
-// have passed since `effectiveDate` in JST.
+// Set `LEGAL_REVISION_NOTICE` only when announcing a **material** change
+// (e.g., Terms of Service changes, expanded purposes of use, new third-party
+// recipients, or changes that may disadvantage users). For minor wording
+// clarifications or typo fixes, leave it `null` and record the update only in
+// `TERMS_REVISIONS` / `PRIVACY_REVISIONS` in `publicPages.ts`.
+//
+// While active, the notice is shown as a compact single-line bar on `/`, with
+// summary text on `/account`, and in the `get_profile` MCP tool response (saas
+// mode), then automatically stops appearing after `postEffectiveDays`
+// (default 30) days have passed since `effectiveDate` in JST.
 
 import { addDays, jstDay } from "./activity";
 
@@ -35,7 +40,9 @@ export interface LegalRevisionNotice {
 }
 
 /**
- * Active revision notice configuration. Set to `null` when no notice is active.
+ * Active revision notice configuration. Set to `null` when no material notice
+ * is active (minor wording clarifications only belong in the revision history
+ * on `/terms` or `/privacy`).
  *
  * Example:
  * ```ts
@@ -46,12 +53,7 @@ export interface LegalRevisionNotice {
  * };
  * ```
  */
-export const LEGAL_REVISION_NOTICE: LegalRevisionNotice | null = {
-  effectiveDate: "2026-12-19",
-  targets: ["privacy"],
-  summary:
-    "食塩・微量栄養素などの目標保存への対応に伴い、取得・保存する情報の「目標 PFC」を「目標（PFC・栄養素）」に改定しました。",
-};
+export const LEGAL_REVISION_NOTICE: LegalRevisionNotice | null = null;
 
 const ISO_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 

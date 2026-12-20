@@ -540,35 +540,25 @@ describe("legal revision notice", () => {
     expect(privacyOnly?.documents).toEqual([LEGAL_DOCUMENTS.privacy]);
   });
 
-  it("configures the GOMA-285 privacy revision notice and hides the banner when null", async () => {
-    expect(LEGAL_REVISION_NOTICE).toEqual({
-      effectiveDate: "2026-12-19",
-      targets: ["privacy"],
-      summary:
-        "食塩・微量栄養素などの目標保存への対応に伴い、取得・保存する情報の「目標 PFC」を「目標（PFC・栄養素）」に改定しました。",
-    });
-    const nullProvider = createProviderWithNotice(null, () => Date.parse("2026-12-19T12:00:00+09:00"));
-    const lpHtml = await (await callProvider(nullProvider, "/")).text();
-    expect(lpHtml).not.toContain('class="notice-box legal-notice"');
+  it("defaults LEGAL_REVISION_NOTICE to null so no banner renders by default", async () => {
+    expect(LEGAL_REVISION_NOTICE).toBeNull();
+    const defaultProvider = createProviderWithNotice(
+      LEGAL_REVISION_NOTICE,
+      () => Date.parse("2026-12-19T12:00:00+09:00"),
+    );
+    const lpHtml = await (await callProvider(defaultProvider, "/")).text();
+    expect(lpHtml).not.toContain('class="notice-box legal-notice');
 
     const r = await signInWithGoogle(env.DB, PEPPER, `notice-default-${crypto.randomUUID()}`);
     if (r.kind !== "signed_in") throw new Error("sign-in failed");
     const { setCookie } = await createSession(env.DB, r.account.id);
     const cookie = setCookie.split(";")[0]!;
 
-    const accountHtml = await (await callProvider(nullProvider, "/account", { headers: { cookie } })).text();
-    expect(accountHtml).not.toContain('class="notice-box legal-notice"');
-
-    const activeProvider = createProviderWithNotice(
-      LEGAL_REVISION_NOTICE,
-      () => Date.parse("2026-12-19T12:00:00+09:00"),
-    );
-    const lpActive = await (await callProvider(activeProvider, "/")).text();
-    expect(lpActive).toContain('class="notice-box legal-notice"');
-    expect(lpActive).toContain("目標（PFC・栄養素）");
+    const accountHtml = await (await callProvider(defaultProvider, "/account", { headers: { cookie } })).text();
+    expect(accountHtml).not.toContain('class="notice-box legal-notice');
   });
 
-  it("shows the configured notice on / and /account before and after the effective date, then hides it", async () => {
+  it("shows the configured notice compactly on / and with summary on /account, then hides it", async () => {
     const notice: LegalRevisionNotice = {
       effectiveDate: "2027-02-01",
       targets: ["terms", "privacy"],
@@ -582,41 +572,49 @@ describe("legal revision notice", () => {
     const { setCookie } = await createSession(env.DB, r.account.id);
     const cookie = setCookie.split(";")[0]!;
 
-    // 1. Upcoming notice appears on both / and /account.
+    // 1. Upcoming notice appears compactly on / (no summary body) and with summary on /account.
     const lpUpcoming = await (await callProvider(provider, "/")).text();
+    expect(lpUpcoming).toContain('class="notice-box legal-notice legal-notice--compact"');
+    expect(lpUpcoming).toContain('<span class="legal-notice-badge">お知らせ</span>');
+    expect(lpUpcoming).toContain("利用規約・プライバシーポリシーの改定のお知らせ（効力発生日: 2027年2月1日）");
+    expect(lpUpcoming).not.toContain(notice.summary);
+    expect(lpUpcoming).toContain('<a href="/terms">利用規約</a>');
+    expect(lpUpcoming).toContain('<a href="/privacy">プライバシーポリシー</a>');
+
     const accountUpcoming = await (await callProvider(provider, "/account", { headers: { cookie } })).text();
-    for (const html of [lpUpcoming, accountUpcoming]) {
-      expect(html).toContain('class="notice-box legal-notice"');
-      expect(html).toContain("利用規約・プライバシーポリシーの改定のお知らせ（効力発生日: 2027年2月1日）");
-      expect(html).toContain("料金改定および新しい集計項目の追加に伴い改定します。");
-      expect(html).toContain('<a href="/terms">利用規約</a>');
-      expect(html).toContain('<a href="/privacy">プライバシーポリシー</a>');
-    }
+    expect(accountUpcoming).toContain('class="notice-box legal-notice"');
+    expect(accountUpcoming).not.toContain('class="notice-box legal-notice legal-notice--compact"');
+    expect(accountUpcoming).toContain("利用規約・プライバシーポリシーの改定のお知らせ（効力発生日: 2027年2月1日）");
+    expect(accountUpcoming).toContain(notice.summary);
+    expect(accountUpcoming).toContain(
+      '詳しくは<a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>をご確認ください。',
+    );
 
     // 2. Effective phase within the 30-day window remains visible on both pages.
     nowMs = Date.parse("2027-03-03T23:59:59+09:00");
     const lpEffective = await (await callProvider(provider, "/")).text();
+    expect(lpEffective).toContain('class="notice-box legal-notice legal-notice--compact"');
+    expect(lpEffective).toContain("利用規約・プライバシーポリシーを改定しました（効力発生日: 2027年2月1日）");
+
     const accountEffective = await (await callProvider(provider, "/account", { headers: { cookie } })).text();
-    for (const html of [lpEffective, accountEffective]) {
-      expect(html).toContain('class="notice-box legal-notice"');
-      expect(html).toContain("利用規約・プライバシーポリシーを改定しました（効力発生日: 2027年2月1日）");
-    }
+    expect(accountEffective).toContain('class="notice-box legal-notice"');
+    expect(accountEffective).toContain("利用規約・プライバシーポリシーを改定しました（効力発生日: 2027年2月1日）");
 
     // 3. Past the 30-day post-effective window, both pages omit the notice.
     nowMs = Date.parse("2027-03-04T00:00:00+09:00");
     const lpExpired = await (await callProvider(provider, "/")).text();
     const accountExpired = await (await callProvider(provider, "/account", { headers: { cookie } })).text();
-    expect(lpExpired).not.toContain('class="notice-box legal-notice"');
+    expect(lpExpired).not.toContain('class="notice-box legal-notice');
     expect(lpExpired).not.toContain(notice.summary);
-    expect(accountExpired).not.toContain('class="notice-box legal-notice"');
+    expect(accountExpired).not.toContain('class="notice-box legal-notice');
     expect(accountExpired).not.toContain(notice.summary);
 
     // 4. Clearing the notice constant removes it even during the active window.
     const clearedProvider = createProviderWithNotice(null, () => Date.parse("2027-01-15T12:00:00+09:00"));
     const lpCleared = await (await callProvider(clearedProvider, "/")).text();
     const accountCleared = await (await callProvider(clearedProvider, "/account", { headers: { cookie } })).text();
-    expect(lpCleared).not.toContain('class="notice-box legal-notice"');
-    expect(accountCleared).not.toContain('class="notice-box legal-notice"');
+    expect(lpCleared).not.toContain('class="notice-box legal-notice');
+    expect(accountCleared).not.toContain('class="notice-box legal-notice');
 
     // 5. Escapes HTML in summary, links only targeted documents, and leaves selfhost / unaffected.
     const xssProvider = createProviderWithNotice(
@@ -627,10 +625,14 @@ describe("legal revision notice", () => {
       },
       () => Date.parse("2027-01-15T12:00:00+09:00"),
     );
-    const xssHtml = await (await callProvider(xssProvider, "/")).text();
-    expect(xssHtml).toContain("更新 &lt;script&gt;alert(1)&lt;/script&gt;");
-    expect(xssHtml).not.toContain("<script>alert(1)</script>");
-    expect(xssHtml).toContain('詳しくは<a href="/terms">利用規約</a>をご確認ください。');
+    const xssLpHtml = await (await callProvider(xssProvider, "/")).text();
+    expect(xssLpHtml).not.toContain("<script>alert(1)</script>");
+    expect(xssLpHtml).toContain('<a href="/terms">利用規約</a>を確認');
+
+    const xssAccountHtml = await (await callProvider(xssProvider, "/account", { headers: { cookie } })).text();
+    expect(xssAccountHtml).toContain("更新 &lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(xssAccountHtml).not.toContain("<script>alert(1)</script>");
+    expect(xssAccountHtml).toContain('詳しくは<a href="/terms">利用規約</a>をご確認ください。');
 
     const selfhostRes = await callProvider(xssProvider, "/", {}, env);
     expect(selfhostRes.status).toBe(200);
@@ -852,13 +854,19 @@ describe("articles page (/articles)", () => {
     expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
 
     expect(html).toContain("<h1>記事</h1>");
-    const first = ARTICLES[0]!;
-    expect(html).toContain(first.title);
-    expect(html).toContain(`href="${first.url}"`);
+    expect(ARTICLES).toHaveLength(3);
+    for (const article of ARTICLES) {
+      expect(html).toContain(article.title);
+      expect(html).toContain(`href="${article.url}"`);
+    }
+    expect(html).toContain("2026年12月18日");
     expect(html).toContain("2026年12月16日");
     expect(html).toContain('<span class="article-source article-source--note">note</span>');
+    expect(html).toContain('<span class="article-source article-source--zenn">Zenn</span>');
     expect(html).toContain('<span class="article-host">note.com</span>');
+    expect(html).toContain('<span class="article-host">zenn.dev</span>');
     expect(html).toContain("note で読む");
+    expect(html).toContain("Zenn で読む");
 
     expect(html).toContain('href="/auth/google?return_to=%2Faccount"');
     expect(html).toContain('href="/faq"');

@@ -344,7 +344,7 @@ bun scripts/issue-invite-code.ts --days 365 # 使ってから365日間
 | `OPERATOR_ADDRESS` | 任意。所在地の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 | `OPERATOR_PHONE` | 任意。電話番号の表記を上書き | 「請求があった場合に遅滞なく開示いたします」 |
 
-利用規約・プライバシーポリシーの改定を予告するときは `server/src/legalNotice.ts` の `LEGAL_REVISION_NOTICE` を設定する（未設定 `null` のときは何も出ない）。設定中は `/` と `/account` に効力発生日・要点・対象ページへのリンクが表示されるほか、SaaS モードの MCP `get_profile` 応答にも `notice` 欄（効力発生日・要点・対象ページの URL）が含まれるようになり、効力発生日から 30 日（`postEffectiveDays` の既定値）を過ぎると自動的に出なくなる。
+利用規約・プライバシーポリシーの**重要な変更**（利用目的の拡張、外部提供先の追加、利用者に不利益となり得る規約変更など）を予告・周知するときだけ `server/src/legalNotice.ts` の `LEGAL_REVISION_NOTICE` を設定する（軽微な表記明確化や誤字修正では `null` のままにし、`/terms`・`/privacy` の改定履歴への追記にとどめる）。設定中は `/` に 1 行のスリムなお知らせバー、`/account` に要点付きのお知らせが表示されるほか、SaaS モードの MCP `get_profile` 応答にも `notice` 欄（効力発生日・要点・対象ページの URL）が含まれるようになり、効力発生日から 30 日（`postEffectiveDays` の既定値）を過ぎると自動的に出なくなる。
 
 リリースノートは `server/src/releaseNotes.ts` を正本とし、`bun run gen:changelog` で `CHANGELOG.md` を生成する（`/updates`・`/account` の最新 1 件・`CHANGELOG.md`・MCP `serverInfo.version` に反映）。`announce: true` の項目は `get_profile` の `updates` として利用者ごとの既読カーソル（`UserDb` の `release_read_state`）より新しいものだけを 1 回だけ返し、公開から 30 日を過ぎたものと新規登録時点で過去だったものは返さない。
 

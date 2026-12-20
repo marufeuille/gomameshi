@@ -35,6 +35,24 @@ export const ARTICLE_ALLOWED_HOSTS: Record<ArticleSource, readonly string[]> = {
 
 export const ARTICLES: readonly PublishedArticle[] = [
   {
+    id: "note-nf2bc469ea73d",
+    source: "note",
+    publishedAt: "2026-12-18",
+    title: "「ごまめし」に専用画面も専用AIも置かなかった理由",
+    summary:
+      "アプリごとの専用 AI チャットを増やさず、普段使っている Claude や ChatGPT などの汎用 AI にそのままつなぐ設計にした理由を整理しています。",
+    url: "https://note.com/marufeuille/n/nf2bc469ea73d",
+  },
+  {
+    id: "zenn-gomameshi-security-audit",
+    source: "zenn",
+    publishedAt: "2026-12-18",
+    title: "個人SaaS公開が怖すぎてClaudeのセキュリティ監査をPro 5時間枠×3回ぶん回して潰した話",
+    summary:
+      "Google ログインや Stripe 課金を備えた個人 SaaS の公開前に、OAuth 2.1・Durable Objects・Webhook などを対象にセキュリティ監査を回して対処した記録です。",
+    url: "https://zenn.dev/marufeuille/articles/gomameshi-security-audit",
+  },
+  {
     id: "note-n7b136c7885e4",
     source: "note",
     publishedAt: "2026-12-16",
