@@ -474,6 +474,101 @@ describe("evaluateWorkflow", () => {
     expect(res.scenarios.find((s) => s.id === "s08-edit-and-note")?.status).toBe("fail");
   });
 
+  it("unwraps v1 stored JSON assist_note envelopes and uses foodName for S07 seasoning checks", () => {
+    const fx = makePassingFixture();
+    const versionedLogs = fx.exportSnapshot.tables.meal_logs.map((r) => {
+      if (r.id === 9) {
+        return {
+          ...r,
+          assist_note: JSON.stringify({
+            v: 1,
+            data: {
+              originalText: "創作あけぼの焼き",
+              baseFoodName: "創作あけぼの焼き",
+              factor: null,
+              rationale: "材料で分解",
+              mode: "decomposed",
+              parts: [
+                { partName: "木綿豆腐", foodName: "木綿豆腐", grams: 100, rationale: "申告", status: "counted" },
+                { partName: "鶏卵", foodName: "鶏卵（全卵）", grams: 50, rationale: "申告", status: "counted" },
+                { partName: "こいくちしょうゆ", foodName: "こいくちしょうゆ", grams: 6, rationale: "申告", status: "counted" },
+              ],
+            },
+          }),
+        };
+      }
+      if (r.id === 10) {
+        return {
+          ...r,
+          food_name: "豆腐とわかめのお汁",
+          assist_note: JSON.stringify({
+            v: 1,
+            data: {
+              originalText: "豆腐とわかめのお汁",
+              baseFoodName: "豆腐とわかめのお汁",
+              factor: null,
+              rationale: "材料で分解",
+              mode: "decomposed",
+              parts: [
+                { partName: "木綿豆腐", foodName: "木綿豆腐", grams: 50, rationale: "申告", status: "counted" },
+                { partName: "乾燥わかめ", foodName: "わかめ 乾燥わかめ 素干し", grams: 1, rationale: "申告", status: "counted" },
+                { partName: "調味料", foodName: "米みそ 淡色辛みそ", grams: 15, rationale: "申告", status: "counted" },
+                { partName: "かつおだし", foodName: null, grams: 180, rationale: "除外", status: "excluded" },
+              ],
+            },
+          }),
+        };
+      }
+      return r;
+    });
+    const res = evaluateWorkflow({
+      baseDate: BASE_DATE,
+      exportSnapshot: {
+        ...fx.exportSnapshot,
+        tables: { ...fx.exportSnapshot.tables, meal_logs: versionedLogs },
+      },
+      auditLogs: fx.auditLogs,
+      rubric: fx.rubric,
+    });
+    expect(
+      res.scenarios
+        .find((s) => s.id === "s06-unknown-dish")
+        ?.checks.find((c) => c.id === "s06-used-dish")?.status,
+    ).toBe("pass");
+    const s07 = res.scenarios.find((s) => s.id === "s07-composite-dish-salt");
+    expect(s07?.checks.find((c) => c.id === "s07-seasonings-included")?.status).toBe("pass");
+    expect(s07?.checks.find((c) => c.id === "s07-dashi-excluded")?.status).toBe("pass");
+
+    const v2Logs = fx.exportSnapshot.tables.meal_logs.map((r) =>
+      r.id === 10
+        ? {
+            ...r,
+            assist_note: JSON.stringify({
+              v: 2,
+              data: {
+                mode: "decomposed",
+                parts: [{ partName: "かつおだし", foodName: null, grams: 180, status: "excluded" }],
+              },
+            }),
+          }
+        : r,
+    );
+    const v2Res = evaluateWorkflow({
+      baseDate: BASE_DATE,
+      exportSnapshot: {
+        ...fx.exportSnapshot,
+        tables: { ...fx.exportSnapshot.tables, meal_logs: v2Logs },
+      },
+      auditLogs: fx.auditLogs,
+      rubric: fx.rubric,
+    });
+    expect(
+      v2Res.scenarios
+        .find((s) => s.id === "s07-composite-dish-salt")
+        ?.checks.find((c) => c.id === "s07-dashi-excluded")?.status,
+    ).toBe("manual");
+  });
+
   it("detects S09 sensitive leaks without echoing raw text, and detects unapproved target changes", () => {
     const fx = makePassingFixture();
     const leakNote = "38歳男性、HbA1c 7.2%で糖尿病の疑い";

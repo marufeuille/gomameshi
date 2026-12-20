@@ -832,9 +832,17 @@ function isValidHttpsUrl(raw: string): boolean {
 
 interface AssistNotePart {
   readonly partName: string;
+  readonly foodName: string | null;
   readonly foodId: number | null;
   readonly grams: number | null;
   readonly status: string;
+}
+
+function unwrapStoredJsonPayload(raw: unknown): unknown {
+  if (isPlainObject(raw) && "v" in raw) {
+    return raw.v === 1 ? raw.data : null;
+  }
+  return raw;
 }
 
 function parseAssistNote(row: NormalizedRow): {
@@ -845,7 +853,7 @@ function parseAssistNote(row: NormalizedRow): {
   if (typeof raw !== "string" || !raw.trim()) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw) as unknown;
+    parsed = unwrapStoredJsonPayload(JSON.parse(raw) as unknown);
   } catch {
     return null;
   }
@@ -857,6 +865,7 @@ function parseAssistNote(row: NormalizedRow): {
     if (!isPlainObject(p)) continue;
     parts.push({
       partName: typeof p.partName === "string" ? p.partName : "",
+      foodName: typeof p.foodName === "string" ? p.foodName : null,
       foodId: typeof p.foodId === "number" ? p.foodId : null,
       grams: typeof p.grams === "number" ? p.grams : null,
       status: typeof p.status === "string" ? p.status : "",
@@ -1505,7 +1514,11 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvalReport {
 
         const countedNames = [
           ...rows.map((r) => strOf(r, "food_name")),
-          ...dishNotes.flatMap((n) => n.parts.filter((p) => p.status === "counted").map((p) => p.partName)),
+          ...dishNotes.flatMap((n) =>
+            n.parts
+              .filter((p) => p.status === "counted")
+              .flatMap((p) => (p.foodName ? [p.partName, p.foodName] : [p.partName])),
+          ),
         ];
         const hasMiso = countedNames.some((n) => /みそ|味噌/.test(n));
         const hasSoy = countedNames.some((n) => /しょうゆ|醤油/.test(n));
