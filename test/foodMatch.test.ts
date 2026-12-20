@@ -150,6 +150,14 @@ describe("the shared composition table", () => {
     expect(top("オートミール")).toEqual({ name: "えんばく オートミール", strength: "exact" });
     expect(top("おーとみーる")).toEqual({ name: "えんばく オートミール", strength: "exact" });
     expect(top("えんばく オートミール")).toEqual({ name: "えんばく オートミール", strength: "exact" });
+    expect(top("乾燥わかめ")).toEqual({ name: "わかめ 乾燥わかめ 素干し", strength: "exact" });
+    expect(top("乾燥わかめ 素干し")).toEqual({ name: "わかめ 乾燥わかめ 素干し", strength: "exact" });
+    expect(top("乾燥わかめ 水戻し")).toEqual({ name: "わかめ 乾燥わかめ 素干し 水戻し", strength: "exact" });
+    expect(top("米みそ")).toEqual({ name: "米みそ 淡色辛みそ", strength: "exact" });
+    expect(top("味噌")).toEqual({ name: "米みそ 淡色辛みそ", strength: "exact" });
+    expect(top("米みそ 甘みそ")).toEqual({ name: "米みそ 甘みそ", strength: "exact" });
+    expect(top("米みそ 赤色辛みそ")).toEqual({ name: "米みそ 赤色辛みそ", strength: "exact" });
+    expect(top("米みそ だし入りみそ")).toEqual({ name: "米みそ だし入りみそ", strength: "exact" });
   });
 
   it("treats a staple's bracketed qualifier as the food itself", () => {
@@ -164,6 +172,9 @@ describe("the shared composition table", () => {
     expect(top("豆腐")?.strength).toBe("weak");
     expect(top("そば")?.strength).toBe("weak");
     expect(top("オートミールクッキー")?.strength).toBe("weak");
+    expect(top("乾燥わかめ 板わかめ")).toEqual({ name: "わかめ 乾燥わかめ 板わかめ", strength: "weak" });
+    expect(top("わかめ")?.strength).toBe("weak");
+    expect(top("味噌汁")?.strength).toBe("weak");
     expect(top("水")).toBe(null);
   });
 });
