@@ -1,6 +1,9 @@
 name: Release
 
 on:
+  schedule:
+    # 平日 09:15 UTC（18:15 JST）。毎時 0 分を避け、未リリース差分がある日だけ本番承認待ちまで自動準備する。
+    - cron: "15 9 * * 1-5"
   workflow_dispatch:
     inputs:
       deploy_to_production:
@@ -57,19 +60,39 @@ on:
 permissions:
   contents: read
   actions: read
+  deployments: read
 
 # third-party action は ci.yml と同じく full commit SHA で固定する。
 # シークレットはジョブレベル env: に置かず、必要なステップにだけ付ける。
-# 本番デプロイ（deploy）は check + pre-release-check 通過（または理由付き非常口）のあと、
+# actions: write はシークレットを持たない prepare ジョブだけに付与する。
+# 本番デプロイ（deploy）は prepare + check + pre-release-check 通過（または理由付き非常口）のあと、
 # GitHub Environment `production` の承認を経て実行する。
 jobs:
-  check:
+  prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+      deployments: read
+    concurrency:
+      group: release-prepare
+      cancel-in-progress: false
+    outputs:
+      should_run: ${{ steps.preflight.outputs.should_run }}
+      base_sha: ${{ steps.preflight.outputs.base_sha }}
+      deploy_to_production: ${{ steps.inputs.outputs.deploy_to_production }}
+      run_ai_eval: ${{ steps.inputs.outputs.run_ai_eval }}
+      notify_slack: ${{ steps.inputs.outputs.notify_slack }}
+      skip_http: ${{ steps.inputs.outputs.skip_http }}
+      emergency_skip_check: ${{ steps.inputs.outputs.emergency_skip_check }}
     steps:
-      - name: Validate release inputs
+      - name: Validate and resolve release inputs
+        id: inputs
         env:
-          DEPLOY_TO_PRODUCTION: ${{ inputs.deploy_to_production == true }}
-          RUN_AI_EVAL: ${{ inputs.run_ai_eval == true }}
+          DEPLOY_TO_PRODUCTION: ${{ github.event_name == 'schedule' || inputs.deploy_to_production == true }}
+          RUN_AI_EVAL: ${{ github.event_name == 'schedule' || inputs.run_ai_eval == true }}
+          NOTIFY_SLACK: ${{ github.event_name == 'schedule' || inputs.notify_slack == true }}
           SKIP_HTTP: ${{ inputs.skip_http == true }}
           EMERGENCY_SKIP_CHECK: ${{ inputs.emergency_skip_check == true }}
           EMERGENCY_REASON: ${{ inputs.emergency_reason }}
@@ -96,6 +119,50 @@ jobs:
               exit 1
             fi
           fi
+          {
+            echo "deploy_to_production=$DEPLOY_TO_PRODUCTION"
+            echo "run_ai_eval=$RUN_AI_EVAL"
+            echo "notify_slack=$NOTIFY_SLACK"
+            echo "skip_http=$SKIP_HTTP"
+            echo "emergency_skip_check=$EMERGENCY_SKIP_CHECK"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.inputs.outputs.deploy_to_production == 'true'
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.inputs.outputs.deploy_to_production == 'true'
+        with:
+          bun-version-file: package.json
+      - name: Prepare release run
+        id: preflight
+        env:
+          TRIGGER: ${{ github.event_name }}
+          DEPLOY_TO_PRODUCTION: ${{ steps.inputs.outputs.deploy_to_production }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$DEPLOY_TO_PRODUCTION" != "true" ]; then
+            {
+              echo "should_run=true"
+              echo "base_sha="
+              echo "action=run"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bun scripts/release-preflight.ts \
+            --trigger "$TRIGGER" \
+            --deploy-to-production \
+            --head-sha "$GITHUB_SHA" \
+            --current-run-id "$GITHUB_RUN_ID" \
+            --github-output "$GITHUB_OUTPUT"
+
+  check:
+    needs: prepare
+    if: needs.prepare.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -115,8 +182,8 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
 
   pre-release-check:
-    needs: check
-    if: inputs.emergency_skip_check != true
+    needs: [prepare, check]
+    if: needs.prepare.outputs.should_run == 'true' && needs.prepare.outputs.emergency_skip_check != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,7 +195,7 @@ jobs:
       - name: Check AI eval availability
         id: ai_eval
         env:
-          RUN_AI_EVAL: ${{ inputs.run_ai_eval == true }}
+          RUN_AI_EVAL: ${{ needs.prepare.outputs.run_ai_eval }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ "$RUN_AI_EVAL" = "true" ] && [ -n "$GEMINI_API_KEY" ]; then
@@ -153,12 +220,12 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-          BASE_REF: ${{ inputs.base_ref }}
+          BASE_REF: ${{ inputs.base_ref || needs.prepare.outputs.base_sha }}
           INCLUDE_PACKS: ${{ inputs.include_packs }}
           INCLUDE_ALL_PACKS: ${{ inputs.include_all_packs == true }}
-          SKIP_HTTP: ${{ inputs.skip_http == true }}
-          NOTIFY_SLACK: ${{ inputs.notify_slack == true }}
-          DEPLOY_TO_PRODUCTION: ${{ inputs.deploy_to_production == true }}
+          SKIP_HTTP: ${{ needs.prepare.outputs.skip_http }}
+          NOTIFY_SLACK: ${{ needs.prepare.outputs.notify_slack }}
+          DEPLOY_TO_PRODUCTION: ${{ needs.prepare.outputs.deploy_to_production }}
         run: |
           set -- --phase pre --wait-ci-seconds 180
           if [ -n "$BASE_REF" ]; then
@@ -186,16 +253,18 @@ jobs:
 
   # 本番（Worker gomameshi）は production Environment の承認を経てからデプロイする。
   deploy:
-    needs: [check, pre-release-check]
+    needs: [prepare, check, pre-release-check]
     environment: production
     if: >-
       !cancelled() &&
       github.ref == 'refs/heads/main' &&
-      inputs.deploy_to_production == true &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.should_run == 'true' &&
+      needs.prepare.outputs.deploy_to_production == 'true' &&
       needs.check.result == 'success' &&
       (
         needs.pre-release-check.result == 'success' ||
-        (inputs.emergency_skip_check == true && needs.pre-release-check.result == 'skipped')
+        (needs.prepare.outputs.emergency_skip_check == 'true' && needs.pre-release-check.result == 'skipped')
       )
     runs-on: ubuntu-latest
     concurrency:
@@ -205,7 +274,7 @@ jobs:
       WRANGLER_SEND_METRICS: "false"
     steps:
       - name: Record emergency bypass
-        if: inputs.emergency_skip_check == true
+        if: needs.prepare.outputs.emergency_skip_check == 'true'
         env:
           EMERGENCY_REASON: ${{ inputs.emergency_reason }}
           GITHUB_ACTOR: ${{ github.actor }}
@@ -288,7 +357,7 @@ jobs:
         if: steps.ready.outputs.ok == 'true'
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          EMERGENCY_SKIP_CHECK: ${{ inputs.emergency_skip_check == true }}
+          EMERGENCY_SKIP_CHECK: ${{ needs.prepare.outputs.emergency_skip_check }}
           EMERGENCY_REASON: ${{ inputs.emergency_reason }}
         run: |
           set -- --phase post --wait-seconds 5 --retries 3 --retry-delay-ms 3000 --notify-slack

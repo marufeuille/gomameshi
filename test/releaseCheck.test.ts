@@ -4,23 +4,30 @@ import {
   buildPostManualChecks,
   buildPreDiffAndPackChecks,
   buildRepoLinks,
+  classifyActiveReleaseRun,
   computeVerdict,
   evaluateCiAndDevDeploy,
   evaluateSecurityAudit,
   extractWranglerTarget,
+  formatGithubOutputLines,
   formatJstTimestamp,
   formatMarkdownReport,
+  formatPreflightSummaryMarkdown,
   formatSlackMessage,
+  isGitSha,
   isSafeGitRef,
   isSafeRepo,
+  isSuccessfulDeploymentStatuses,
   matchesTrigger,
   normalizeOrigin,
   parseJsonc,
   parsePackResult,
+  planReleasePreflight,
   resolveDocUrl,
   runHttpSmokeChecks,
   selectLatestProductionDeploySha,
   summarizeReport,
+  type ActiveReleaseRun,
   type ReleaseCheckPackResult,
   type ReleaseCheckReport,
 } from "../scripts/releaseCheck";
@@ -1012,5 +1019,383 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
 
     const slack = formatSlackMessage(emergency);
     expect(slack).toContain(":rotating_light: *非常口（リリースチェック省略）*: 障害復旧のため &lt;緊急&gt; &amp; 優先反映 2行目");
+  });
+});
+
+const SHA_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const SHA_C = "cccccccccccccccccccccccccccccccccccccccc";
+
+function makeActiveRun(
+  overrides: Partial<ActiveReleaseRun> & { id: number },
+): ActiveReleaseRun {
+  return {
+    headSha: SHA_B,
+    status: "waiting",
+    htmlUrl: `https://github.com/example/gomameshi/actions/runs/${overrides.id}`,
+    jobs: [
+      { name: "prepare", status: "completed", conclusion: "success" },
+      { name: "check", status: "completed", conclusion: "success" },
+      { name: "pre-release-check", status: "completed", conclusion: "success" },
+      { name: "deploy", status: "waiting", conclusion: null },
+    ],
+    ...overrides,
+  };
+}
+
+describe("isGitSha / isSuccessfulDeploymentStatuses", () => {
+  it("validates full 40-char hexadecimal commit SHAs", () => {
+    expect(isGitSha(SHA_A)).toBe(true);
+    expect(isGitSha(SHA_A.toUpperCase())).toBe(true);
+    expect(isGitSha(` ${SHA_A} `)).toBe(true);
+    expect(isGitSha(SHA_A.slice(0, 7))).toBe(false);
+    expect(isGitSha(`${SHA_A}\n`)).toBe(true); // trimmed check
+    expect(isGitSha(`${SHA_A.slice(0, 39)}g`)).toBe(false);
+    expect(isGitSha("main")).toBe(false);
+    expect(isGitSha("")).toBe(false);
+  });
+
+  it("evaluates deployment statuses with optional id sorting and inactive history", () => {
+    expect(isSuccessfulDeploymentStatuses([])).toBe(false);
+    expect(isSuccessfulDeploymentStatuses([{ state: "success" }])).toBe(true);
+    expect(isSuccessfulDeploymentStatuses([{ state: "waiting" }, { state: "success" }])).toBe(false);
+    expect(isSuccessfulDeploymentStatuses([{ state: "error" }, { state: "waiting" }])).toBe(false);
+    expect(isSuccessfulDeploymentStatuses([{ state: "failure" }])).toBe(false);
+    expect(isSuccessfulDeploymentStatuses([{ state: "inactive" }, { state: "success" }])).toBe(true);
+    expect(isSuccessfulDeploymentStatuses([{ state: "inactive" }, { state: "waiting" }])).toBe(false);
+    expect(
+      isSuccessfulDeploymentStatuses([
+        { id: 1, state: "waiting" },
+        { id: 3, state: "success" },
+        { id: 2, state: "in_progress" },
+      ]),
+    ).toBe(true);
+    expect(
+      isSuccessfulDeploymentStatuses([
+        { id: 3, state: "error" },
+        { id: 2, state: "waiting" },
+      ]),
+    ).toBe(false);
+    expect(
+      isSuccessfulDeploymentStatuses([
+        { id: 4, state: "inactive" },
+        { id: 3, state: "success" },
+      ]),
+    ).toBe(true);
+  });
+});
+
+describe("classifyActiveReleaseRun", () => {
+  it("classifies approval-waiting runs including emergency bypass runs", () => {
+    expect(classifyActiveReleaseRun(makeActiveRun({ id: 10 }))).toBe("approval-waiting");
+    expect(
+      classifyActiveReleaseRun(
+        makeActiveRun({
+          id: 11,
+          jobs: [
+            { name: "prepare", status: "completed", conclusion: "success" },
+            { name: "check", status: "completed", conclusion: "success" },
+            { name: "pre-release-check", status: "completed", conclusion: "skipped" },
+            { name: "deploy", status: "waiting", conclusion: null },
+          ],
+        }),
+      ),
+    ).toBe("approval-waiting");
+  });
+
+  it("classifies active deploy jobs as deploy-active so they are never cancelled", () => {
+    for (const status of ["in_progress", "queued", "requested", "pending", undefined] as const) {
+      expect(
+        classifyActiveReleaseRun(
+          makeActiveRun({
+            id: 20,
+            status: "in_progress",
+            jobs: [
+              { name: "prepare", status: "completed", conclusion: "success" },
+              { name: "check", status: "completed", conclusion: "success" },
+              { name: "pre-release-check", status: "completed", conclusion: "success" },
+              { name: "deploy", status, conclusion: null },
+            ],
+          }),
+        ),
+      ).toBe("deploy-active");
+    }
+  });
+
+  it("classifies non-approval active runs as other-active", () => {
+    expect(
+      classifyActiveReleaseRun(
+        makeActiveRun({
+          id: 30,
+          status: "in_progress",
+          jobs: [
+            { name: "prepare", status: "completed", conclusion: "success" },
+            { name: "check", status: "in_progress", conclusion: null },
+          ],
+        }),
+      ),
+    ).toBe("other-active");
+    expect(
+      classifyActiveReleaseRun(
+        makeActiveRun({
+          id: 31,
+          status: "in_progress",
+          jobs: [
+            { name: "prepare", status: "completed", conclusion: "success" },
+            { name: "check", status: "completed", conclusion: "success" },
+            { name: "pre-release-check", status: "completed", conclusion: "success" },
+            { name: "deploy", status: "waiting", conclusion: null },
+          ],
+        }),
+      ),
+    ).toBe("other-active");
+    expect(
+      classifyActiveReleaseRun(
+        makeActiveRun({
+          id: 32,
+          status: "waiting",
+          jobs: [],
+        }),
+      ),
+    ).toBe("other-active");
+    expect(
+      classifyActiveReleaseRun(
+        makeActiveRun({
+          id: 33,
+          status: "waiting",
+          jobs: [
+            { name: "prepare", status: "completed", conclusion: "success" },
+            { name: "check", status: "completed", conclusion: "success" },
+            { name: "pre-release-check", status: "completed", conclusion: "success" },
+            { name: "deploy", status: "completed", conclusion: "success" },
+          ],
+        }),
+      ),
+    ).toBe("other-active");
+  });
+});
+
+describe("planReleasePreflight", () => {
+  it("runs without touching active runs for check-only manual dispatch", () => {
+    const plan = planReleasePreflight({
+      trigger: "workflow_dispatch",
+      deployToProduction: false,
+      headSha: SHA_B,
+      latestProductionDeploySha: SHA_B,
+      activeRuns: [makeActiveRun({ id: 100, headSha: SHA_A })],
+    });
+    expect(plan.action).toBe("run");
+    expect(plan.shouldRun).toBe(true);
+    expect(plan.cancelRunIds).toEqual([]);
+    expect(plan.blockingActiveRuns).toEqual([]);
+  });
+
+  it("handles manual production dispatch with stale waiting runs and active deploys", () => {
+    const withWaiting = planReleasePreflight({
+      trigger: "workflow_dispatch",
+      deployToProduction: true,
+      headSha: SHA_A,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [
+        makeActiveRun({ id: 101, headSha: SHA_B }),
+        makeActiveRun({ id: 103, headSha: SHA_A }),
+        makeActiveRun({
+          id: 102,
+          status: "in_progress",
+          jobs: [{ name: "check", status: "in_progress", conclusion: null }],
+        }),
+      ],
+    });
+    expect(withWaiting.action).toBe("run");
+    expect(withWaiting.shouldRun).toBe(true);
+    expect(withWaiting.cancelRunIds).toEqual([103, 101]);
+
+    const deployActive = makeActiveRun({
+      id: 200,
+      status: "in_progress",
+      jobs: [{ name: "deploy", status: "in_progress", conclusion: null }],
+    });
+    const withDeployActive = planReleasePreflight({
+      trigger: "workflow_dispatch",
+      deployToProduction: true,
+      headSha: SHA_C,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [deployActive, makeActiveRun({ id: 199, headSha: SHA_B })],
+    });
+    expect(withDeployActive.action).toBe("run");
+    expect(withDeployActive.shouldRun).toBe(true);
+    expect(withDeployActive.cancelRunIds).toEqual([]);
+    expect(withDeployActive.blockingActiveRuns).toEqual([deployActive]);
+  });
+
+  it("skips schedule when there are no unreleased changes or on active runs", () => {
+    const noChanges = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_A,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [makeActiveRun({ id: 10, headSha: SHA_B })],
+    });
+    expect(noChanges.action).toBe("skip-no-changes");
+    expect(noChanges.shouldRun).toBe(false);
+    expect(noChanges.cancelRunIds).toEqual([]);
+
+    const deployActive = makeActiveRun({
+      id: 20,
+      status: "in_progress",
+      jobs: [{ name: "deploy", status: "in_progress", conclusion: null }],
+    });
+    const blockedByDeploy = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_C,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [deployActive, makeActiveRun({ id: 15, headSha: SHA_B })],
+    });
+    expect(blockedByDeploy.action).toBe("skip-active-run");
+    expect(blockedByDeploy.shouldRun).toBe(false);
+    expect(blockedByDeploy.cancelRunIds).toEqual([]);
+    expect(blockedByDeploy.blockingActiveRuns).toEqual([deployActive]);
+
+    const otherActive = makeActiveRun({
+      id: 21,
+      status: "in_progress",
+      jobs: [{ name: "pre-release-check", status: "in_progress", conclusion: null }],
+    });
+    const blockedByOther = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_C,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [otherActive, makeActiveRun({ id: 15, headSha: SHA_B })],
+    });
+    expect(blockedByOther.action).toBe("skip-active-run");
+    expect(blockedByOther.shouldRun).toBe(false);
+    expect(blockedByOther.cancelRunIds).toEqual([]);
+    expect(blockedByOther.blockingActiveRuns).toEqual([otherActive]);
+  });
+
+  it("handles initial deploy, same-SHA waiting dedup, and stale waiting replacement on schedule", () => {
+    const initial = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_B,
+      latestProductionDeploySha: null,
+      activeRuns: [],
+    });
+    expect(initial.action).toBe("run");
+    expect(initial.shouldRun).toBe(true);
+    expect(initial.cancelRunIds).toEqual([]);
+
+    const newestSame = makeActiveRun({ id: 303, headSha: SHA_C });
+    const dupSame = makeActiveRun({ id: 302, headSha: SHA_C });
+    const staleOld = makeActiveRun({ id: 301, headSha: SHA_B });
+    const keepSame = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_C,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [staleOld, newestSame, dupSame],
+    });
+    expect(keepSame.action).toBe("skip-already-waiting");
+    expect(keepSame.shouldRun).toBe(false);
+    expect(keepSame.keepWaitingRun).toEqual(newestSame);
+    expect(keepSame.cancelRunIds).toEqual([302, 301]);
+
+    const replaceStale = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_C,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [staleOld],
+    });
+    expect(replaceStale.action).toBe("run");
+    expect(replaceStale.shouldRun).toBe(true);
+    expect(replaceStale.cancelRunIds).toEqual([301]);
+  });
+});
+
+describe("formatPreflightSummaryMarkdown / formatGithubOutputLines", () => {
+  it("returns null for clean run and concise Markdown for notes/skips", () => {
+    const cleanPlan = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_B,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [],
+    });
+    expect(
+      formatPreflightSummaryMarkdown({
+        trigger: "schedule",
+        headSha: SHA_B,
+        latestProductionDeploySha: SHA_A,
+        plan: cleanPlan,
+        cancelledRuns: [],
+      }),
+    ).toBeNull();
+
+    const cancelledRun = makeActiveRun({ id: 400, headSha: SHA_A });
+    const replacePlan = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_B,
+      latestProductionDeploySha: null,
+      activeRuns: [cancelledRun],
+    });
+    const noteMd = formatPreflightSummaryMarkdown({
+      trigger: "schedule",
+      headSha: SHA_B,
+      latestProductionDeploySha: null,
+      plan: replacePlan,
+      cancelledRuns: [cancelledRun],
+      warnings: ["警告テスト"],
+    });
+    expect(noteMd).toContain("事前整理メモ（prepare）");
+    expect(noteMd).toContain("[#400](https://github.com/example/gomameshi/actions/runs/400)");
+    expect(noteMd).toContain("警告テスト");
+
+    const waitingRun = makeActiveRun({ id: 401, headSha: SHA_B });
+    const skipWaitingPlan = planReleasePreflight({
+      trigger: "schedule",
+      deployToProduction: true,
+      headSha: SHA_B,
+      latestProductionDeploySha: SHA_A,
+      activeRuns: [waitingRun],
+    });
+    const skipMd = formatPreflightSummaryMarkdown({
+      trigger: "schedule",
+      headSha: SHA_B,
+      latestProductionDeploySha: SHA_A,
+      plan: skipWaitingPlan,
+      cancelledRuns: [],
+    });
+    expect(skipMd).toContain("# Release 自動準備 — 同一コミットの承認待ちランが既存のためスキップ");
+    expect(skipMd).toContain("[#401](https://github.com/example/gomameshi/actions/runs/401)");
+  });
+
+  it("sanitizes base_sha in GitHub output lines", () => {
+    expect(
+      formatGithubOutputLines({
+        shouldRun: true,
+        baseSha: SHA_A.toUpperCase(),
+        action: "run",
+      }),
+    ).toBe(`should_run=true\nbase_sha=${SHA_A}\naction=run\n`);
+
+    expect(
+      formatGithubOutputLines({
+        shouldRun: false,
+        baseSha: null,
+        action: "skip-no-changes",
+      }),
+    ).toBe("should_run=false\nbase_sha=\naction=skip-no-changes\n");
+
+    expect(
+      formatGithubOutputLines({
+        shouldRun: true,
+        baseSha: `${SHA_A}\nevil=1`,
+        action: "run",
+      }),
+    ).toBe("should_run=true\nbase_sha=\naction=run\n");
   });
 });

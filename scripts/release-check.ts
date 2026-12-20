@@ -36,7 +36,6 @@ import {
   parseJsonc,
   parsePackResult,
   runHttpSmokeChecks,
-  selectLatestProductionDeploySha,
   summarizeReport,
   type CheckAppMode,
   type CheckEnvironment,
@@ -48,6 +47,13 @@ import {
   type ReleaseCheckReport,
   type WorkflowRunStatus,
 } from "./releaseCheck";
+import {
+  detectLatestProductionDeploySha,
+  fetchWorkflowJobs,
+  ghEnv,
+  runCmd,
+  type RawWorkflowRun,
+} from "./releaseGithub";
 
 const USAGE = `usage: bun scripts/release-check.ts [options]
 
@@ -252,32 +258,6 @@ function parseArgs(argv: string[]): CliArgs {
   };
 }
 
-interface CmdResult {
-  ok: boolean;
-  stdout: string;
-  stderr: string;
-}
-
-function runCmd(cmd: string[], env: Record<string, string | undefined> = process.env): CmdResult {
-  const proc = Bun.spawnSync(cmd, {
-    stdout: "pipe",
-    stderr: "pipe",
-    env,
-  });
-  return {
-    ok: proc.exitCode === 0,
-    stdout: proc.stdout.toString("utf8"),
-    stderr: proc.stderr.toString("utf8"),
-  };
-}
-
-function ghEnv(): Record<string, string | undefined> {
-  if (!process.env.GH_TOKEN && process.env.GITHUB_TOKEN) {
-    return { ...process.env, GH_TOKEN: process.env.GITHUB_TOKEN };
-  }
-  return process.env;
-}
-
 function resolveRepo(flagRepo: string | null): string | null {
   if (flagRepo) return flagRepo;
   const envRepo = process.env.GITHUB_REPOSITORY?.trim();
@@ -297,69 +277,6 @@ function buildRunUrl(): string | null {
   const runId = process.env.GITHUB_RUN_ID?.trim();
   if (!server || !repo || !runId) return null;
   return `${server.replace(/\/+$/, "")}/${repo}/actions/runs/${runId}`;
-}
-
-interface RawWorkflowRun {
-  id: number;
-  head_sha: string;
-  status: string;
-  conclusion: string | null;
-  html_url?: string;
-  event?: string;
-}
-
-interface RawWorkflowJob {
-  name: string;
-  status: string;
-  conclusion: string | null;
-}
-
-function fetchWorkflowJobs(repo: string, runId: number): RawWorkflowJob[] | null {
-  const res = runCmd(
-    ["gh", "api", `repos/${repo}/actions/runs/${runId}/jobs?per_page=100`],
-    ghEnv(),
-  );
-  if (!res.ok) return null;
-  try {
-    const parsed = JSON.parse(res.stdout) as { jobs?: RawWorkflowJob[] };
-    return Array.isArray(parsed.jobs) ? parsed.jobs : null;
-  } catch {
-    return null;
-  }
-}
-
-function detectLatestProductionDeploySha(repo: string): string | null {
-  for (const workflowFile of ["release.yml", "ci.yml"]) {
-    const res = runCmd(
-      [
-        "gh",
-        "api",
-        `repos/${repo}/actions/workflows/${workflowFile}/runs?event=workflow_dispatch&branch=main&status=success&per_page=20`,
-      ],
-      ghEnv(),
-    );
-    if (!res.ok) {
-      console.error(`Warning: failed to query ${workflowFile} runs: ${res.stderr.trim()}`);
-      continue;
-    }
-    let runs: RawWorkflowRun[] = [];
-    try {
-      const parsed = JSON.parse(res.stdout) as { workflow_runs?: RawWorkflowRun[] };
-      runs = Array.isArray(parsed.workflow_runs) ? parsed.workflow_runs : [];
-    } catch {
-      continue;
-    }
-
-    const withJobs: Array<{ headSha: string; jobs: RawWorkflowJob[] }> = [];
-    for (const run of runs) {
-      const jobs = fetchWorkflowJobs(repo, run.id);
-      if (!jobs) continue;
-      withJobs.push({ headSha: run.head_sha, jobs });
-      const found = selectLatestProductionDeploySha(withJobs);
-      if (found) return found;
-    }
-  }
-  return null;
 }
 
 function fetchPushCiForHead(repo: string, headSha: string): WorkflowRunStatus | null {
@@ -526,7 +443,7 @@ async function main(): Promise<void> {
         fail(`could not resolve --base commit: ${args.base}`);
       }
     } else if (!args.skipCi && repo) {
-      baseSha = detectLatestProductionDeploySha(repo);
+      baseSha = detectLatestProductionDeploySha(repo, { strict: false });
     }
 
     let hasDiff = false;

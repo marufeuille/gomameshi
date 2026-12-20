@@ -2128,3 +2128,335 @@ export function formatSlackMessage(report: ReleaseCheckReport): string {
 
   return lines.join("\n");
 }
+
+export const ACTIVE_WORKFLOW_RUN_STATUSES = [
+  "waiting",
+  "in_progress",
+  "queued",
+  "pending",
+  "requested",
+  "action_required",
+] as const;
+
+const GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+export function isGitSha(value: string): boolean {
+  return GIT_SHA_RE.test(value.trim());
+}
+
+export function isSuccessfulDeploymentStatuses(
+  statuses: readonly { readonly id?: number; readonly state: string }[],
+): boolean {
+  if (statuses.length === 0) return false;
+  const allHaveId = statuses.every(
+    (entry) => typeof entry.id === "number" && Number.isFinite(entry.id),
+  );
+  const ordered = allHaveId
+    ? [...statuses].sort((a, b) => (b.id ?? 0) - (a.id ?? 0))
+    : statuses;
+  const latest = ordered[0];
+  if (!latest) return false;
+  if (latest.state === "success") return true;
+  if (latest.state === "inactive") {
+    return ordered.some((entry) => entry.state === "success");
+  }
+  return false;
+}
+
+export interface ActiveReleaseRun {
+  readonly id: number;
+  readonly headSha: string;
+  readonly status: string;
+  readonly htmlUrl?: string;
+  readonly createdAt?: string;
+  readonly jobs: readonly WorkflowJobStatus[];
+}
+
+export type ActiveRunClassification =
+  | "deploy-active"
+  | "approval-waiting"
+  | "other-active";
+
+export type ReleasePreflightTrigger = "schedule" | "workflow_dispatch";
+
+export type ReleasePreflightAction =
+  | "run"
+  | "skip-no-changes"
+  | "skip-already-waiting"
+  | "skip-active-run";
+
+export interface ReleasePreflightInput {
+  readonly trigger: ReleasePreflightTrigger;
+  readonly deployToProduction: boolean;
+  readonly headSha: string;
+  readonly latestProductionDeploySha: string | null;
+  readonly activeRuns: readonly ActiveReleaseRun[];
+}
+
+export interface ReleasePreflightPlan {
+  readonly action: ReleasePreflightAction;
+  readonly shouldRun: boolean;
+  readonly cancelRunIds: readonly number[];
+  readonly keepWaitingRun: ActiveReleaseRun | null;
+  readonly blockingActiveRuns: readonly ActiveReleaseRun[];
+  readonly reason: string;
+}
+
+export function classifyActiveReleaseRun(
+  run: ActiveReleaseRun,
+): ActiveRunClassification {
+  const deployJobs = run.jobs.filter((job) => job.name === "deploy");
+  const hasActiveDeployJob = deployJobs.some(
+    (job) => job.status !== "completed" && job.status !== "waiting",
+  );
+  if (hasActiveDeployJob) {
+    return "deploy-active";
+  }
+
+  const allDeployWaiting =
+    deployJobs.length > 0 &&
+    deployJobs.every(
+      (job) => job.status === "waiting" && job.conclusion === null,
+    );
+  const allOtherCompleted = run.jobs
+    .filter((job) => job.name !== "deploy")
+    .every((job) => job.status === "completed");
+  if (
+    run.status === "waiting" &&
+    run.jobs.length > 0 &&
+    allDeployWaiting &&
+    allOtherCompleted
+  ) {
+    return "approval-waiting";
+  }
+
+  return "other-active";
+}
+
+function sortRunsNewestFirst(
+  runs: readonly ActiveReleaseRun[],
+): ActiveReleaseRun[] {
+  return [...runs].sort((a, b) => b.id - a.id);
+}
+
+export function planReleasePreflight(
+  input: ReleasePreflightInput,
+): ReleasePreflightPlan {
+  const headNorm = input.headSha.trim().toLowerCase();
+  const baseNorm = input.latestProductionDeploySha?.trim().toLowerCase() ?? null;
+
+  if (input.trigger === "workflow_dispatch" && !input.deployToProduction) {
+    return {
+      action: "run",
+      shouldRun: true,
+      cancelRunIds: [],
+      keepWaitingRun: null,
+      blockingActiveRuns: [],
+      reason: "事前チェックのみの手動実行のため、既存ランへ触れず実行します。",
+    };
+  }
+
+  const deployActive: ActiveReleaseRun[] = [];
+  const approvalWaiting: ActiveReleaseRun[] = [];
+  const otherActive: ActiveReleaseRun[] = [];
+  for (const run of sortRunsNewestFirst(input.activeRuns)) {
+    const kind = classifyActiveReleaseRun(run);
+    if (kind === "deploy-active") deployActive.push(run);
+    else if (kind === "approval-waiting") approvalWaiting.push(run);
+    else otherActive.push(run);
+  }
+
+  if (input.trigger === "workflow_dispatch") {
+    if (deployActive.length > 0) {
+      return {
+        action: "run",
+        shouldRun: true,
+        cancelRunIds: [],
+        keepWaitingRun: null,
+        blockingActiveRuns: deployActive,
+        reason:
+          "実行中の本番デプロイがあるため既存ランはキャンセルせず、このまま実行します（deploy ジョブは concurrency で直列化されます）。",
+      };
+    }
+    const cancelRunIds = approvalWaiting.map((run) => run.id);
+    return {
+      action: "run",
+      shouldRun: true,
+      cancelRunIds,
+      keepWaitingRun: null,
+      blockingActiveRuns: [],
+      reason:
+        cancelRunIds.length > 0
+          ? `手動実行のため、未承認（waiting）の古いラン ${cancelRunIds.length} 件をキャンセルして続行します。`
+          : "手動実行のため、このまま実行します。",
+    };
+  }
+
+  // schedule trigger
+  if (baseNorm !== null && baseNorm === headNorm) {
+    return {
+      action: "skip-no-changes",
+      shouldRun: false,
+      cancelRunIds: [],
+      keepWaitingRun: null,
+      blockingActiveRuns: [],
+      reason: `前回本番デプロイ (${headNorm.slice(0, 7)}) から未リリース差分はありません。`,
+    };
+  }
+
+  if (deployActive.length > 0 || otherActive.length > 0) {
+    const blockingActiveRuns = [...deployActive, ...otherActive];
+    return {
+      action: "skip-active-run",
+      shouldRun: false,
+      cancelRunIds: [],
+      keepWaitingRun: null,
+      blockingActiveRuns,
+      reason: `実行中またはキュー済みの Release ランが ${blockingActiveRuns.length} 件あるため、今回はスキップします。`,
+    };
+  }
+
+  const sameShaWaiting =
+    approvalWaiting.find((run) => run.headSha.trim().toLowerCase() === headNorm) ??
+    null;
+  if (sameShaWaiting) {
+    const cancelRunIds = approvalWaiting
+      .filter((run) => run.id !== sameShaWaiting.id)
+      .map((run) => run.id);
+    return {
+      action: "skip-already-waiting",
+      shouldRun: false,
+      cancelRunIds,
+      keepWaitingRun: sameShaWaiting,
+      blockingActiveRuns: [],
+      reason:
+        cancelRunIds.length > 0
+          ? `同一コミット (${headNorm.slice(0, 7)}) の承認待ちラン #${sameShaWaiting.id} を維持し、古い未承認ラン ${cancelRunIds.length} 件のみキャンセルします。`
+          : `同一コミット (${headNorm.slice(0, 7)}) の承認待ちラン #${sameShaWaiting.id} がすでにあるため、新規作成と通知をスキップします。`,
+    };
+  }
+
+  const cancelRunIds = approvalWaiting.map((run) => run.id);
+  return {
+    action: "run",
+    shouldRun: true,
+    cancelRunIds,
+    keepWaitingRun: null,
+    blockingActiveRuns: [],
+    reason:
+      cancelRunIds.length > 0
+        ? `未リリース差分があるため、古い未承認ラン ${cancelRunIds.length} 件をキャンセルして最新コミット (${headNorm.slice(0, 7)}) で承認待ちを作り直します。`
+        : baseNorm === null
+          ? "過去の成功した本番デプロイが見つからないため、初回リリース準備を実行します。"
+          : `前回本番デプロイ (${baseNorm.slice(0, 7)}) から未リリース差分があるため、事前チェックと承認待ち準備を実行します。`,
+  };
+}
+
+function formatRunLink(run: ActiveReleaseRun): string {
+  const shortSha = run.headSha ? `\`${run.headSha.slice(0, 7)}\`` : "不明";
+  const label = `#${run.id}`;
+  const link = run.htmlUrl ? `[${label}](${run.htmlUrl})` : label;
+  return `${link} (${shortSha} / ${run.status})`;
+}
+
+export function formatPreflightSummaryMarkdown(params: {
+  readonly trigger: ReleasePreflightTrigger;
+  readonly headSha: string;
+  readonly latestProductionDeploySha: string | null;
+  readonly plan: ReleasePreflightPlan;
+  readonly cancelledRuns: readonly ActiveReleaseRun[];
+  readonly warnings?: readonly string[];
+}): string | null {
+  const warnings = params.warnings ?? [];
+  if (
+    params.plan.action === "run" &&
+    params.cancelledRuns.length === 0 &&
+    params.plan.blockingActiveRuns.length === 0 &&
+    warnings.length === 0
+  ) {
+    return null;
+  }
+
+  const headShort = `\`${params.headSha.trim().slice(0, 7)}\``;
+  const baseShort = params.latestProductionDeploySha
+    ? `\`${params.latestProductionDeploySha.trim().slice(0, 7)}\``
+    : "なし";
+
+  if (params.plan.action === "run") {
+    const lines: string[] = [
+      "> **事前整理メモ（prepare）**: " + params.plan.reason,
+    ];
+    if (params.cancelledRuns.length > 0) {
+      lines.push(
+        `> - キャンセルした古い未承認ラン: ${params.cancelledRuns.map(formatRunLink).join(", ")}`,
+      );
+    }
+    if (params.plan.blockingActiveRuns.length > 0) {
+      lines.push(
+        `> - 実行中のラン（継続）: ${params.plan.blockingActiveRuns.map(formatRunLink).join(", ")}`,
+      );
+    }
+    for (const warning of warnings) {
+      lines.push(`> - 注意: ${warning}`);
+    }
+    lines.push("");
+    return lines.join("\n");
+  }
+
+  let heading: string;
+  switch (params.plan.action) {
+    case "skip-no-changes":
+      heading = "差分なしのためスキップ";
+      break;
+    case "skip-already-waiting":
+      heading = "同一コミットの承認待ちランが既存のためスキップ";
+      break;
+    case "skip-active-run":
+      heading = "実行中ランがあるためスキップ";
+      break;
+  }
+
+  const lines: string[] = [
+    `# Release 自動準備 — ${heading}`,
+    "",
+    `- **理由**: ${params.plan.reason}`,
+    `- **対象コミット**: ${headShort} / 前回本番: ${baseShort}`,
+  ];
+  if (params.plan.keepWaitingRun) {
+    lines.push(
+      `- **維持した承認待ちラン**: ${formatRunLink(params.plan.keepWaitingRun)}`,
+    );
+  }
+  if (params.plan.blockingActiveRuns.length > 0) {
+    lines.push(
+      `- **実行中のラン**: ${params.plan.blockingActiveRuns.map(formatRunLink).join(", ")}`,
+    );
+  }
+  if (params.cancelledRuns.length > 0) {
+    lines.push(
+      `- **キャンセルした古い未承認ラン**: ${params.cancelledRuns.map(formatRunLink).join(", ")}`,
+    );
+  }
+  for (const warning of warnings) {
+    lines.push(`- **注意**: ${warning}`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+export function formatGithubOutputLines(values: {
+  readonly shouldRun: boolean;
+  readonly baseSha: string | null;
+  readonly action: ReleasePreflightAction;
+}): string {
+  const safeBaseSha =
+    values.baseSha !== null && isGitSha(values.baseSha)
+      ? values.baseSha.trim().toLowerCase()
+      : "";
+  return [
+    `should_run=${values.shouldRun ? "true" : "false"}`,
+    `base_sha=${safeBaseSha}`,
+    `action=${values.action}`,
+    "",
+  ].join("\n");
+}
