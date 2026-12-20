@@ -2638,9 +2638,10 @@ export const Actions = {
       const foodById = new Map(foodRows.map((f) => [f.id, f]));
 
       // Recompute every part from the master: a part counts only when
-      // its food resolves AND grams are set AND the food converts to
-      // grams. Everything else stays in the note as not-counted, with
-      // its status — never silently dropped, never zero-filled.
+      // part.status is "counted" AND its food resolves AND grams are set
+      // AND the food converts to grams. Everything else stays in the note
+      // as not-counted, with its status — never silently dropped, never
+      // zero-filled.
       let kcal = 0,
         protein = 0,
         fat = 0,
@@ -2656,10 +2657,10 @@ export const Actions = {
         const food =
           part.foodId != null ? foodById.get(part.foodId) : undefined;
         const n =
-          food && part.grams != null
+          part.status === "counted" && food && part.grams != null
             ? nutrientsForGrams(food, part.grams)
             : null;
-        if (food && part.grams != null && n) {
+        if (part.status === "counted" && food && part.grams != null && n) {
           countedCount += 1;
           kcal += n.kcal;
           protein += n.proteinG;
