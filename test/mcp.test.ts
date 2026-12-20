@@ -560,6 +560,72 @@ describe("OAuth + MCP", () => {
     expect(owners).toEqual([{ user_id: "selfhost" }]);
   });
 
+  it("does not count dish parts marked excluded or unmatched even when foodId and grams are provided", async () => {
+    const DASHI_ID = 1_017_019; // かつおだし 荒節
+    const logged = await tool<{
+      entries: Array<{
+        quantity: number;
+        kcal: number;
+        proteinG: number;
+        saltG?: number | null;
+        assist: {
+          mode?: string;
+          parts?: Array<{
+            partName: string;
+            foodName: string | null;
+            grams: number | null;
+            status: string;
+          }>;
+        } | null;
+      }>;
+    }>(token, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        {
+          type: "dish",
+          dishName: "だし除外テスト汁",
+          originalText: "だし除外テスト汁",
+          rationale: "excluded/unmatched が集計に含まれないことを確認",
+          parts: [
+            { partName: "ご飯", foodId: RICE_ID, grams: 10, rationale: "計上", status: "counted" },
+            { partName: "かつおだし", foodId: DASHI_ID, grams: 180, rationale: "だしは除外", status: "excluded" },
+            { partName: "未確認の具", foodId: RICE_ID, grams: 20, rationale: "未確認", status: "unmatched" },
+          ],
+        },
+      ],
+    });
+    expect(logged.isError).toBe(false);
+    const entry = logged.data.entries[0]!;
+    expect(entry.quantity).toBe(10);
+    expect(entry.kcal).toBe(16);
+    expect(entry.proteinG).toBe(0.3);
+    expect(entry.saltG).toBe(0);
+    expect(entry.assist?.mode).toBe("decomposed");
+    expect(entry.assist?.parts).toEqual([
+      { partName: "ご飯", foodName: "ご飯（精白米）", grams: 10, rationale: "計上", status: "counted" },
+      { partName: "かつおだし", foodName: "かつおだし 荒節", grams: 180, rationale: "だしは除外", status: "excluded" },
+      { partName: "未確認の具", foodName: "ご飯（精白米）", grams: 20, rationale: "未確認", status: "unmatched" },
+    ]);
+
+    const allExcluded = await tool(token, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        {
+          type: "dish",
+          dishName: "だしのみ",
+          originalText: "だしのみ",
+          rationale: "全件除外はエラー",
+          parts: [
+            { partName: "かつおだし", foodId: DASHI_ID, grams: 180, rationale: "除外", status: "excluded" },
+          ],
+        },
+      ],
+    });
+    expect(allExcluded.isError).toBe(true);
+  });
+
   it("refuses meal-log writes outside the last 7 days and audits the refusal", async () => {
     const old = await tool(token, "log_meal", {
       date: shift(today, -7),
