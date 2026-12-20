@@ -175,6 +175,8 @@ describe("helpers", () => {
   it("only sends codes to allowlisted or loopback redirect URIs", () => {
     const list = env.REDIRECT_URI_ALLOWLIST;
     expect(isAllowedRedirect("https://claude.ai/api/mcp/auth_callback", list)).toBe(true);
+    expect(isAllowedRedirect("https://claude.com/api/mcp/auth_callback", list)).toBe(true);
+    expect(isAllowedRedirect("https://chatgpt.com/connector_platform_oauth_redirect", list)).toBe(true);
     expect(isAllowedRedirect("https://chatgpt.com/connector/oauth/abc123", list)).toBe(true);
     expect(
       isAllowedRedirect(
@@ -182,15 +184,58 @@ describe("helpers", () => {
         list,
       ),
     ).toBe(true);
+    expect(
+      isAllowedRedirect("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-v1.2", list),
+    ).toBe(true);
     expect(isAllowedRedirect("https://oauth-redirect.googleusercontent.com/r/other-app", list)).toBe(false);
     expect(isAllowedRedirect("http://127.0.0.1:33418/callback", list)).toBe(true);
     expect(isAllowedRedirect("http://localhost:7777/oauth/callback", list)).toBe(true);
+    expect(isAllowedRedirect("http://[::1]:7777/oauth/callback", list)).toBe(true);
     expect(isAllowedRedirect("https://evil.example/api/mcp/auth_callback", list)).toBe(false);
     expect(isAllowedRedirect("https://claude.ai.evil.example/x", list)).toBe(false);
     expect(isAllowedRedirect("http://claude.ai/api/mcp/auth_callback", list)).toBe(false);
     expect(isAllowedRedirect("javascript:alert(1)", list)).toBe(false);
     expect(isAllowedRedirect("https://agent.meta.ai/api/hatch/oauth/callback", list)).toBe(true);
     expect(isAllowedRedirect("https://agent.meta.ai/api/hatch/oauth/callback/x", list)).toBe(false);
+  });
+
+  it("rejects path traversal, backslashes, encoding tricks, and malformed redirect URIs", () => {
+    const list = env.REDIRECT_URI_ALLOWLIST;
+    const cursorList = `${list},cursor://anysphere.cursor-retrieval/*`;
+    const cimdClientId = "https://newclient.example/.well-known/mcp-client";
+
+    const rejected = [
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-/../../r/attacker",
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-foo/../../r/attacker",
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-\\..\\..\\r\\attacker",
+      "https://chatgpt.com/connector/oauth/../../evil",
+      "https://chatgpt.com/connector/oauth/\\..\\..\\evil",
+      "https://chatgpt.com/connector/oauth/%2e%2e/%2e%2e/evil",
+      "https://chatgpt.com/connector/oauth/.%2e/evil",
+      "https://chatgpt.com/connector/oauth/%2e./evil",
+      "https://chatgpt.com/connector/oauth/%2E/abc",
+      "https://chatgpt.com/connector/oauth/./abc",
+      "https://chatgpt.com/connector/oauth/abc/..",
+      "https://chatgpt.com/connector/oauth/abc/.",
+      "https://chatgpt.com/connector/oauth/%252e%252e/evil",
+      "https://chatgpt.com/connector/oauth/..%2f..%2fevil",
+      "https://chatgpt.com/connector/oauth/..%5c..%5cevil",
+      "https://chatgpt.com/connector/oauth/..;/evil",
+      "https://chatgpt.com/connector/oauth/.\t./.\t./evil",
+      "https://chatgpt.com/connector/oauth/abc#frag",
+      "https://user:pass@chatgpt.com/connector/oauth/abc",
+      "https://@chatgpt.com/connector/oauth/abc",
+      "https:chatgpt.com/connector/oauth/abc",
+      "https:///chatgpt.com/connector/oauth/abc",
+    ];
+    for (const uri of rejected) {
+      expect(isAllowedRedirect(uri, list), uri).toBe(false);
+    }
+
+    expect(isAllowedRedirect("cursor://anysphere.cursor-retrieval/oauth/../../evil", cursorList)).toBe(false);
+    expect(isAllowedRedirect("cursor://anysphere.cursor-retrieval/oauth/\\..\\evil", cursorList)).toBe(false);
+    expect(isAllowedRedirect("https://example.com.evil.example/cb", "https://example.com*")).toBe(false);
+    expect(isAllowedRedirect("https://newclient.example/oauth/../other", list, cimdClientId)).toBe(false);
   });
 
   it("sends codes to a desktop client's own scheme only when it is listed", () => {
@@ -245,7 +290,7 @@ describe("OAuth + MCP", () => {
   it("refuses redirect URIs outside the allowlist on the consent page", async () => {
     const reg = await fetchWorker("/register", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.11" },
       body: JSON.stringify({
         client_name: "evil",
         redirect_uris: ["https://evil.example/cb"],
@@ -261,8 +306,133 @@ describe("OAuth + MCP", () => {
       code_challenge: "x".repeat(43),
       code_challenge_method: "S256",
     });
-    const res = await fetchWorker(`/authorize?${q}`);
+    const res = await fetchWorker(`/authorize?${q}`, {
+      headers: { "cf-connecting-ip": "198.51.100.11" },
+    });
     expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+  });
+
+  it("refuses wildcard traversal and backslash redirect URIs on /authorize", async () => {
+    const ip = "198.51.100.12";
+    const uris = [
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-/../../r/attacker",
+      "https://chatgpt.com/connector/oauth/\\..\\..\\evil",
+    ];
+    for (const redirectUri of uris) {
+      const reg = await fetchWorker("/register", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+        body: JSON.stringify({
+          client_name: "traversal",
+          redirect_uris: [redirectUri],
+          token_endpoint_auth_method: "none",
+        }),
+      });
+      expect(reg.status).toBe(201);
+      const { client_id } = (await reg.json()) as { client_id: string };
+      const q = new URLSearchParams({
+        response_type: "code",
+        client_id,
+        redirect_uri: redirectUri,
+        state: "s",
+        code_challenge: "x".repeat(43),
+        code_challenge_method: "S256",
+      });
+      const res = await fetchWorker(`/authorize?${q}`, {
+        headers: { "cf-connecting-ip": ip },
+      });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("location")).toBeNull();
+    }
+  });
+
+  it("does not redirect errors to unallowlisted URIs, and still redirects allowlisted error and deny responses", async () => {
+    const ip = "198.51.100.13";
+    const evilReg = await fetchWorker("/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+      body: JSON.stringify({
+        client_name: "evil-pkce",
+        redirect_uris: ["https://evil.example/cb"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(evilReg.status).toBe(201);
+    const evilClient = (await evilReg.json()) as { client_id: string };
+    const evilNoPkce = new URLSearchParams({
+      response_type: "code",
+      client_id: evilClient.client_id,
+      redirect_uri: "https://evil.example/cb",
+      state: "s",
+    });
+    const evilRes = await fetchWorker(`/authorize?${evilNoPkce}`, {
+      headers: { "cf-connecting-ip": ip },
+    });
+    expect(evilRes.status).toBe(400);
+    expect(evilRes.headers.get("location")).toBeNull();
+
+    const okReg = await fetchWorker("/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+      body: JSON.stringify({
+        client_name: "claude-ok",
+        redirect_uris: [REDIRECT],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    });
+    expect(okReg.status).toBe(201);
+    const okClient = (await okReg.json()) as { client_id: string };
+
+    const okNoPkce = new URLSearchParams({
+      response_type: "code",
+      client_id: okClient.client_id,
+      redirect_uri: REDIRECT,
+      state: "s",
+    });
+    const okErrorRes = await fetchWorker(`/authorize?${okNoPkce}`, {
+      headers: { "cf-connecting-ip": ip },
+    });
+    expect(okErrorRes.status).toBe(302);
+    const errLoc = new URL(okErrorRes.headers.get("location")!);
+    expect(`${errLoc.origin}${errLoc.pathname}`).toBe(REDIRECT);
+    expect(errLoc.searchParams.get("error")).toBe("invalid_request");
+
+    const okQuery = new URLSearchParams({
+      response_type: "code",
+      client_id: okClient.client_id,
+      redirect_uri: REDIRECT,
+      scope: "read",
+      state: "deny-st",
+      code_challenge: "x".repeat(43),
+      code_challenge_method: "S256",
+      resource: env.MCP_RESOURCE_URL,
+    });
+    const consent = await fetchWorker(`/authorize?${okQuery}`, {
+      headers: { "cf-connecting-ip": ip },
+    });
+    expect(consent.status).toBe(200);
+    const html = await consent.text();
+    const handle = /name="handle" value="([^"]+)"/.exec(html)![1]!;
+    const cookie = (consent.headers.getSetCookie?.() ?? [consent.headers.get("set-cookie") ?? ""])
+      .map((c) => c.split(";")[0])
+      .join("; ");
+    const denied = await fetchWorker("/authorize", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie,
+        "cf-connecting-ip": ip,
+      },
+      body: new URLSearchParams({ handle, decision: "deny" }),
+    });
+    expect(denied.status).toBe(302);
+    const denyLoc = new URL(denied.headers.get("location")!);
+    expect(`${denyLoc.origin}${denyLoc.pathname}`).toBe(REDIRECT);
+    expect(denyLoc.searchParams.get("error")).toBe("access_denied");
+    expect(denyLoc.searchParams.get("state")).toBe("deny-st");
   });
 
   it("lists the tools", async () => {

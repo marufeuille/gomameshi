@@ -82,7 +82,60 @@ function isSelfDescribedRedirect(redirect: URL, clientId: string | undefined): b
  */
 const DENIED_SCHEMES = new Set(["javascript:", "data:", "blob:", "file:", "about:", "vbscript:"]);
 
+/**
+ * Characters rejected before URL parsing: ASCII control characters (including
+ * tabs/newlines that WHATWG URL silently strips), spaces, backslashes (which
+ * WHATWG URL rewrites to `/` on special schemes and native handlers may treat
+ * as path separators), and fragments (disallowed by RFC 6749 §3.1.2).
+ */
+const UNSAFE_REDIRECT_CHARS = /[\u0000-\u0020\u007f-\u009f\\#]/;
+const ENCODED_PATH_SEPARATOR = /%(?:25)*(?:2f|5c)/i;
+const DOT_SEGMENT = /^(?:\.|%(?:25)*2e){1,2}$/i;
+
+function hasUnsafePath(rawPath: string): boolean {
+  if (ENCODED_PATH_SEPARATOR.test(rawPath)) return true;
+  for (const seg of rawPath.split("/")) {
+    if (DOT_SEGMENT.test(seg)) return true;
+    const semi = seg.search(/;|%(?:25)*3b/i);
+    if (semi !== -1 && DOT_SEGMENT.test(seg.slice(0, semi))) return true;
+  }
+  return false;
+}
+
+function matchesAllowlistPattern(url: URL, pattern: string): boolean {
+  const wildcard = pattern.endsWith("*");
+  const base = wildcard ? pattern.slice(0, -1) : pattern;
+  let patUrl: URL;
+  try {
+    patUrl = new URL(base);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== patUrl.protocol || url.host !== patUrl.host) return false;
+  return wildcard ? url.href.startsWith(patUrl.href) : url.href === patUrl.href;
+}
+
+function isSameRedirectTarget(redirectTo: string, redirectUri: string): boolean {
+  let target: URL;
+  let base: URL;
+  try {
+    target = new URL(redirectTo);
+    base = new URL(redirectUri);
+  } catch {
+    return false;
+  }
+  return (
+    target.protocol === base.protocol &&
+    target.host === base.host &&
+    target.pathname === base.pathname &&
+    target.username === "" &&
+    target.password === "" &&
+    target.hash === ""
+  );
+}
+
 export function isAllowedRedirect(uri: string, allowlist: string, clientId?: string): boolean {
+  if (!uri || UNSAFE_REDIRECT_CHARS.test(uri)) return false;
   let url: URL;
   try {
     url = new URL(uri);
@@ -90,6 +143,26 @@ export function isAllowedRedirect(uri: string, allowlist: string, clientId?: str
     return false;
   }
   if (DENIED_SCHEMES.has(url.protocol)) return false;
+  if (url.username !== "" || url.password !== "") return false;
+  if ((url.protocol === "http:" || url.protocol === "https:") && !/^https?:\/\/[^/]/i.test(uri)) {
+    return false;
+  }
+  const queryIndex = uri.indexOf("?");
+  const beforeQuery = queryIndex === -1 ? uri : uri.slice(0, queryIndex);
+  const colonIndex = beforeQuery.indexOf(":");
+  if (colonIndex === -1) return false;
+  const afterScheme = beforeQuery.slice(colonIndex + 1);
+  let rawPath: string;
+  if (afterScheme.startsWith("//")) {
+    const rest = afterScheme.slice(2);
+    const slashIndex = rest.indexOf("/");
+    const rawAuthority = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
+    if (rawAuthority.includes("@")) return false;
+    rawPath = slashIndex === -1 ? "" : rest.slice(slashIndex);
+  } else {
+    rawPath = afterScheme;
+  }
+  if (hasUnsafePath(rawPath)) return false;
   if (
     url.protocol === "http:" &&
     (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")
@@ -107,9 +180,7 @@ export function isAllowedRedirect(uri: string, allowlist: string, clientId?: str
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean)
-    .some((pattern) =>
-      pattern.endsWith("*") ? uri.startsWith(pattern.slice(0, -1)) : uri === pattern,
-    );
+    .some((pattern) => matchesAllowlistPattern(url, pattern));
 }
 
 /** Who is approving, as the consent page shows and the grant records. */
@@ -146,8 +217,8 @@ async function selfhostApprover(req: Request, env: AppEnv): Promise<Approver | n
 type C = Context<HonoEnv>;
 
 const signInRequired = () => page("ごまめし", '<div class="box"><p>サインインが必要です。</p></div>', 401);
-const badRequest = (message: string) =>
-  page("ごまめし", `<div class="warn-box"><p class="warn">${escapeHtml(message)}</p></div>`, 400);
+const badRequest = (message: string, headers?: HeadersInit) =>
+  page("ごまめし", `<div class="warn-box"><p class="warn">${escapeHtml(message)}</p></div>`, 400, headers);
 
 /**
  * Shown on the refusal page and written to the log beside it, so "it would
@@ -163,7 +234,11 @@ export const REDIRECT_REFUSED_CODE = "E-REDIRECT";
  * client id — a real callback's path can carry a per-connector identifier,
  * and this repository is public.
  */
-function logRefusedRedirect(stage: "authorize" | "approve", uri: string, clientId: string): void {
+function logRefusedRedirect(
+  stage: "authorize" | "approve" | "deny" | "error",
+  uri: string,
+  clientId: string,
+): void {
   let scheme = "(unparsable)";
   let host = "";
   try {
@@ -185,9 +260,19 @@ function logRefusedRedirect(stage: "authorize" | "approve", uri: string, clientI
   );
 }
 
-function authorizationFailure(e: unknown): Response {
+function authorizationFailure(e: unknown, allowlist: string, clientId?: string): Response {
   if (!(e instanceof AuthorizationError)) throw e;
-  if (e.redirectTo) return Response.redirect(e.redirectTo, 302);
+  if (e.redirectTo) {
+    if (
+      e.redirectUri &&
+      isAllowedRedirect(e.redirectUri, allowlist, clientId) &&
+      isSameRedirectTarget(e.redirectTo, e.redirectUri)
+    ) {
+      return redirect(e.redirectTo);
+    }
+    logRefusedRedirect("error", e.redirectUri ?? e.redirectTo, clientId ?? "");
+    return badRequest(`この移動先は、ごまめしでは許可されていません。（${REDIRECT_REFUSED_CODE}）`);
+  }
   return badRequest(e.description ?? "不正なリクエストです");
 }
 
@@ -378,7 +463,8 @@ export function createAuthApp(
         if (parsed instanceof Response) return parsed;
         return await consentPage(c, getOptions, parsed, approver);
       } catch (e) {
-        return authorizationFailure(e);
+        const clientId = new URL(c.req.url).searchParams.get("client_id") ?? undefined;
+        return authorizationFailure(e, c.env.REDIRECT_URI_ALLOWLIST, clientId);
       }
     }
 
@@ -410,7 +496,8 @@ ${blocked}`,
         setCookie: current.setCookie,
       });
     } catch (e) {
-      return authorizationFailure(e);
+      const clientId = new URL(c.req.url).searchParams.get("client_id") ?? undefined;
+      return authorizationFailure(e, c.env.REDIRECT_URI_ALLOWLIST, clientId);
     }
   });
 
@@ -435,9 +522,21 @@ ${blocked}`,
     const oauth = getOAuthApi(getOptions(), c.env);
     const form = await c.req.raw.clone().formData();
     const handle = String(form.get("handle") ?? "");
+    let approvedClientId: string | undefined;
     try {
       if (form.get("decision") !== "approve") {
         const denied = await oauth.denyConsent(c.req.raw, handle);
+        if (
+          !isAllowedRedirect(denied.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, denied.request.clientId) ||
+          !isSameRedirectTarget(denied.redirectTo, denied.request.redirectUri)
+        ) {
+          logRefusedRedirect("deny", denied.request.redirectUri, denied.request.clientId);
+          denied.headers.delete("location");
+          return badRequest(
+            `この移動先は、ごまめしでは許可されていません。（${REDIRECT_REFUSED_CODE}）`,
+            denied.headers,
+          );
+        }
         denied.headers.set("Location", denied.redirectTo);
         return new Response(null, { status: 302, headers: denied.headers });
       }
@@ -446,9 +545,14 @@ ${blocked}`,
         .map(String)
         .filter((s) => (SCOPES as readonly string[]).includes(s));
       const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
+      approvedClientId = approved.request.clientId;
       if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, approved.request.clientId)) {
         logRefusedRedirect("approve", approved.request.redirectUri, approved.request.clientId);
-        return badRequest(`この移動先は、ごまめしでは許可されていません。（${REDIRECT_REFUSED_CODE}）`);
+        approved.headers.delete("location");
+        return badRequest(
+          `この移動先は、ごまめしでは許可されていません。（${REDIRECT_REFUSED_CODE}）`,
+          approved.headers,
+        );
       }
       const props: AuthProps = { userId: approver.userId };
       const { redirectTo } = await oauth.completeAuthorization({
@@ -458,10 +562,18 @@ ${blocked}`,
         scope: approved.request.scope.length > 0 ? approved.request.scope : scope,
         props,
       });
+      if (!isSameRedirectTarget(redirectTo, approved.request.redirectUri)) {
+        logRefusedRedirect("approve", approved.request.redirectUri, approved.request.clientId);
+        approved.headers.delete("location");
+        return badRequest(
+          `この移動先は、ごまめしでは許可されていません。（${REDIRECT_REFUSED_CODE}）`,
+          approved.headers,
+        );
+      }
       approved.headers.set("Location", redirectTo);
       return new Response(null, { status: 302, headers: approved.headers });
     } catch (e) {
-      return authorizationFailure(e);
+      return authorizationFailure(e, c.env.REDIRECT_URI_ALLOWLIST, approvedClientId);
     }
   });
 

@@ -568,6 +568,173 @@ describe("OAuth + MCP in saas mode", () => {
     const { q } = await authorizeQuery(clientId, "https://evil.example/cb");
     const res = await call(`/authorize?${q}`);
     expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+  });
+
+  it("refuses unauthenticated error redirects for unallowlisted or traversal URIs", async () => {
+    const ip = "198.51.100.21";
+    const reg = async (redirect: string) => {
+      const r = await call("/register", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+        body: JSON.stringify({
+          client_name: "sec-test",
+          redirect_uris: [redirect],
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+        }),
+      });
+      expect(r.status).toBe(201);
+      return ((await r.json()) as { client_id: string }).client_id;
+    };
+
+    const evilClientId = await reg("https://evil.example/cb");
+    const badQueries = [
+      // Missing PKCE
+      new URLSearchParams({
+        response_type: "code",
+        client_id: evilClientId,
+        redirect_uri: "https://evil.example/cb",
+        state: "s",
+      }),
+      // Invalid response_type
+      new URLSearchParams({
+        response_type: "token",
+        client_id: evilClientId,
+        redirect_uri: "https://evil.example/cb",
+        state: "s",
+        code_challenge: "x".repeat(43),
+        code_challenge_method: "S256",
+      }),
+      // Invalid resource
+      new URLSearchParams({
+        response_type: "code",
+        client_id: evilClientId,
+        redirect_uri: "https://evil.example/cb",
+        state: "s",
+        code_challenge: "x".repeat(43),
+        code_challenge_method: "S256",
+        resource: "https://other.example/mcp",
+      }),
+    ];
+    for (const q of badQueries) {
+      const res = await call(`/authorize?${q}`, { headers: { "cf-connecting-ip": ip } });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("location")).toBeNull();
+    }
+
+    const traversalUris = [
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-/../../r/attacker",
+      "https://chatgpt.com/connector/oauth/\\..\\..\\evil",
+    ];
+    for (const uri of traversalUris) {
+      const clientId = await reg(uri);
+      const { q } = await authorizeQuery(clientId, uri);
+      const withPkce = await call(`/authorize?${q}`, { headers: { "cf-connecting-ip": ip } });
+      expect(withPkce.status).toBe(400);
+      expect(withPkce.headers.get("location")).toBeNull();
+
+      const withoutPkce = new URLSearchParams(q);
+      withoutPkce.delete("code_challenge");
+      withoutPkce.delete("code_challenge_method");
+      const noPkceRes = await call(`/authorize?${withoutPkce}`, { headers: { "cf-connecting-ip": ip } });
+      expect(noPkceRes.status).toBe(400);
+      expect(noPkceRes.headers.get("location")).toBeNull();
+    }
+  });
+
+  it("re-validates redirect URI on POST /authorize deny and approve, while allowing legitimate deny", async () => {
+    const ip = "198.51.100.22";
+    const tempRedirect = "https://temp.example/cb";
+    const expandedEnv: Env = {
+      ...saasEnv,
+      REDIRECT_URI_ALLOWLIST: `${saasEnv.REDIRECT_URI_ALLOWLIST},${tempRedirect}`,
+    };
+
+    const startConsent = async (sub: string, redirect: string, withEnv: Env) => {
+      const jar = new Jar();
+      await signIn(jar, sub);
+      const r = await call(
+        "/register",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+          body: JSON.stringify({
+            client_name: "consent-check",
+            redirect_uris: [redirect],
+            token_endpoint_auth_method: "none",
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+          }),
+        },
+        withEnv,
+      );
+      expect(r.status).toBe(201);
+      const clientId = ((await r.json()) as { client_id: string }).client_id;
+      const { q } = await authorizeQuery(clientId, redirect);
+      const consent = jar.take(
+        await call(`/authorize?${q}`, { headers: { cookie: jar.header(), "cf-connecting-ip": ip } }, withEnv),
+      );
+      expect(consent.status).toBe(200);
+      const html = await consent.text();
+      const handle = /name="handle" value="([^"]+)"/.exec(html)![1]!;
+      return { jar, handle };
+    };
+
+    // Deny when allowlist no longer includes redirect URI -> 400, no Location, cookie cleared
+    const denyCase = await startConsent("google-sub-deny-revoked", tempRedirect, expandedEnv);
+    const deniedRevoked = await call("/authorize", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: denyCase.jar.header(),
+        origin: ORIGIN,
+        "sec-fetch-site": "same-origin",
+        "cf-connecting-ip": ip,
+      },
+      body: new URLSearchParams({ handle: denyCase.handle, decision: "deny" }),
+    });
+    expect(deniedRevoked.status).toBe(400);
+    expect(deniedRevoked.headers.get("location")).toBeNull();
+    expect(deniedRevoked.headers.getSetCookie().some((c) => /max-age=0\b/i.test(c))).toBe(true);
+
+    // Approve when allowlist no longer includes redirect URI -> 400, no Location, cookie cleared
+    const approveCase = await startConsent("google-sub-approve-revoked", tempRedirect, expandedEnv);
+    const approveForm = new URLSearchParams({ handle: approveCase.handle, decision: "approve" });
+    approveForm.append("scope", "read");
+    const approvedRevoked = await call("/authorize", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: approveCase.jar.header(),
+        origin: ORIGIN,
+        "sec-fetch-site": "same-origin",
+        "cf-connecting-ip": ip,
+      },
+      body: approveForm,
+    });
+    expect(approvedRevoked.status).toBe(400);
+    expect(approvedRevoked.headers.get("location")).toBeNull();
+    expect(approvedRevoked.headers.getSetCookie().some((c) => /max-age=0\b/i.test(c))).toBe(true);
+
+    // Legitimate allowlisted deny still redirects with error=access_denied
+    const okDeny = await startConsent("google-sub-deny-ok", REDIRECT, saasEnv);
+    const deniedOk = await call("/authorize", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: okDeny.jar.header(),
+        origin: ORIGIN,
+        "sec-fetch-site": "same-origin",
+        "cf-connecting-ip": ip,
+      },
+      body: new URLSearchParams({ handle: okDeny.handle, decision: "deny" }),
+    });
+    expect(deniedOk.status).toBe(302);
+    const loc = new URL(deniedOk.headers.get("location")!);
+    expect(`${loc.origin}${loc.pathname}`).toBe(REDIRECT);
+    expect(loc.searchParams.get("error")).toBe("access_denied");
   });
 
   it("refuses consent without a session or from another site", async () => {
