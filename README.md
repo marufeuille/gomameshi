@@ -101,6 +101,8 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `THREAT-MODEL.md` | セキュリティ監査用の脅威モデル（`cloudflare/security-audit-skill` 形式） |
 | `docs/security-audit.md` | ローカルでのセキュリティ監査実行手順（`cloudflare/security-audit-skill`） |
 | `scripts/gen-changelog.ts` | `server/src/releaseNotes.ts` から `CHANGELOG.md` を生成（`bun run gen:changelog`） |
+| `scripts/sync-articles.ts` | 公開済み note・Zenn 記事を RSS から検知し、`server/src/articles.ts` 更新 PR の作成・CI 通過後の自動マージを行う CLI |
+| `scripts/articleSync.ts` | `sync-articles.ts` 用の RSS パース・Gemini 判定／要約・検証・通知ロジック |
 | `scripts/restore-control-sql.ts` | R2 の管理用 D1 JSON バックアップからリストア SQL を生成 |
 | `scripts/migrate-d1-to-do.ts` | D1 のバックアップ JSON から移行計画を作るドライラン |
 | `CHANGELOG.md` | セルフホスト向けの更新履歴（`server/src/releaseNotes.ts` から `bun run gen:changelog` で生成） |

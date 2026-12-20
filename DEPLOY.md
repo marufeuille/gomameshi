@@ -83,6 +83,19 @@ API トークンの権限:
 | `GEMINI_API_KEY` | Google AI Studio の API キー（major 更新の破壊的変更レビューおよび CI / audit 失敗ログ要約に使用。未設定の場合、major 更新 PR は安全側で保留になります） |
 | `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL（マージ・保留・エラー時のみ通知。未設定なら通知しません） |
 
+#### 公開記事の自動同期ワークフロー（任意）
+
+`.github/workflows/sync-articles.yml` を使う場合のみ、以下を設定します（未設定ならワークフローはスキップされます）。監視対象の RSS URL は公開リポジトリへ直書きせず Repository Variables から注入します。本番デプロイはこのワークフローから実行しません。
+
+| 種別 | 名前 | 中身 |
+|---|---|---|
+| Variable | `ARTICLE_NOTE_RSS_URL` | note の RSS URL（例: `https://note.com/<user>/rss`） |
+| Variable | `ARTICLE_ZENN_RSS_URL` | Zenn の RSS URL（例: `https://zenn.dev/<user>/feed`） |
+| Variable | `ARTICLE_SYNC_SINCE` | 任意。取り込み対象の下限公開日（JST `YYYY-MM-DD`。既定: `2026-12-15`） |
+| Secret | `ARTICLE_SYNC_TOKEN` | 任意。対象リポジトリ限定の Fine-grained PAT（`Contents: Read and write` / `Pull requests: Read and write`）。未設定時は `DEPENDABOT_AUTOMERGE_TOKEN` を流用します |
+| Secret | `GEMINI_API_KEY` | 関連記事判定および公開用要約の生成に使用（候補が見つかったとき未設定なら保留になります） |
+| Secret | `SLACK_WEBHOOK_URL` | マージ・保留・エラー時の通知先（未設定なら通知しません） |
+
 #### リリース（`.github/workflows/release.yml`）
 
 GitHub の **Settings → Environments → `production`** を作成し、以下を設定することを推奨します。

@@ -854,7 +854,7 @@ describe("articles page (/articles)", () => {
     expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
 
     expect(html).toContain("<h1>記事</h1>");
-    expect(ARTICLES).toHaveLength(3);
+    expect(ARTICLES.length).toBeGreaterThanOrEqual(3);
     for (const article of ARTICLES) {
       expect(html).toContain(article.title);
       expect(html).toContain(`href="${article.url}"`);
