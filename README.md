@@ -94,6 +94,9 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `scripts/release-preflight.ts` | `Release` ワークフローの事前判定・未承認ラン整理 CLI（`prepare` ジョブ用） |
 | `scripts/releaseGithub.ts` | `release-check.ts` / `release-preflight.ts` 共通の GitHub API ヘルパー |
 | `scripts/releaseCheck.ts` | リリースチェックのロジック・評価パック形式・HTTP スモーク・通知整形 |
+| `scripts/pr-risk.ts` | PR 変更パスのリスク判定（`low` / `high`）CLI（`bun run pr:risk`） |
+| `scripts/prRisk.ts` | `pr-risk.ts` 用のリスク判定ルール・パス正規化・出力整形ロジック |
+| `scripts/sensitivePaths.ts` | `releaseCheck.ts` と `prRisk.ts` で共有するセンシティブパス定義 |
 | `docs/release-check.md` | 本番リリースチェックと評価パック（`schemaVersion: 1`）の手順 |
 | `scripts/eval-workflow.ts` | 実 AI クライアント向け記録ワークフロー評価パックの CLI（`bun run eval:workflow`） |
 | `scripts/evalWorkflow.ts` | 評価パックの 9 シナリオ定義・自動検証・パック合算・プロンプト生成ロジック |

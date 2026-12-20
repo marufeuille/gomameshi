@@ -15,6 +15,7 @@
     "gen:food-table": "bun scripts/gen-food-table.ts",
     "cf-typegen": "wrangler types --strict-vars=false server/worker-configuration.d.ts",
     "release:check": "bun scripts/release-check.ts",
+    "pr:risk": "bun scripts/pr-risk.ts",
     "eval:workflow": "bun scripts/eval-workflow.ts",
     "eval:auto": "bun scripts/eval-auto.ts",
     "deploy": "wrangler deploy"

@@ -5,6 +5,19 @@
 // CLI runner and the Vitest suite (which runs inside Cloudflare Workers) can
 // import and test it directly.
 
+import {
+  AUTH_PATHS,
+  BILLING_PATHS,
+  D1_MIGRATION_PATHS,
+  DEPENDENCY_LOCK_PATHS,
+  PUBLIC_PAGE_PATHS,
+  USER_MIGRATION_PATH,
+  WRANGLER_CONFIG_PATHS,
+  matchesTrigger,
+} from "./sensitivePaths";
+
+export { matchesTrigger };
+
 export const RELEASE_CHECK_PACK_SCHEMA_VERSION = 1 as const;
 export const RELEASE_CHECK_USER_AGENT =
   "gomameshi-release-check/1.0 (+https://github.com/marufeuille/gomameshi)";
@@ -419,13 +432,6 @@ export function parsePackResult(raw: unknown, label: string): ReleaseCheckPackRe
   };
 }
 
-export function matchesTrigger(filePath: string, trigger: string): boolean {
-  if (trigger.endsWith("/")) {
-    return filePath.startsWith(trigger);
-  }
-  return filePath === trigger;
-}
-
 function findMatchedFiles(
   changedFiles: readonly string[],
   triggers: readonly string[],
@@ -460,7 +466,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     title: "管理用 D1 マイグレーション確認",
     category: "config",
     required: true,
-    triggers: ["drizzle-control/"],
+    triggers: D1_MIGRATION_PATHS,
     summary: "dev 適用済みであること、および本番ロールバック不可の前提を確認する",
     okCriteria: "dev で D1 マイグレーション適用済みで問題なければ OK（本番ロールバック不可）",
   },
@@ -469,14 +475,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     title: "公開ページ表示確認",
     category: "config",
     required: true,
-    triggers: [
-      "server/src/publicPages.ts",
-      "server/src/articles.ts",
-      "server/src/legalNotice.ts",
-      "server/src/styles.ts",
-      "server/src/html.ts",
-      "server/src/heroImageData.ts",
-    ],
+    triggers: PUBLIC_PAGE_PATHS,
     summary: "変更された /・/articles・/faq・/updates・法務ページの表示を目視する",
     okCriteria: "dev の変更ページが崩れず表示されていれば OK",
   },
@@ -504,12 +503,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     title: "課金・Stripe 確認",
     category: "config",
     required: true,
-    triggers: [
-      "server/src/billing.ts",
-      "server/src/billingRoutes.ts",
-      "server/src/stripe.ts",
-      "server/src/mcpGate.ts",
-    ],
+    triggers: BILLING_PATHS,
     summary:
       "テストモードでの Checkout・Webhook と managed_payments.enabled === false を確認する",
     okCriteria: "テストモードの Checkout / Webhook と managed_payments=false が確認できれば OK",
@@ -520,15 +514,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     title: "認証・アカウント確認",
     category: "config",
     required: true,
-    triggers: [
-      "server/src/oauth.ts",
-      "server/src/saasAuth.ts",
-      "server/src/google.ts",
-      "server/src/session.ts",
-      "server/src/turnstile.ts",
-      "server/src/accountRoutes.ts",
-      "server/src/access.ts",
-    ],
+    triggers: AUTH_PATHS,
     summary:
       "Google サインイン・Turnstile・MCP OAuth 同意画面・/account の動作を確認する",
     okCriteria: "dev で Google サインイン・OAuth 同意画面・/account が開ければ OK",
@@ -538,7 +524,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     title: "設定・シークレット確認",
     category: "config",
     required: true,
-    triggers: ["wrangler.jsonc", "server/src/config.ts"],
+    triggers: WRANGLER_CONFIG_PATHS,
     summary: "本番 Worker に必要な環境変数・シークレットが揃っているか確認する",
     okCriteria: "本番 Worker に必要な環境変数・Secrets が揃っていれば OK",
   },
@@ -547,7 +533,7 @@ const PRE_DIFF_RULES: readonly DiffRule[] = [
     title: "依存パッケージ更新確認",
     category: "config",
     required: false,
-    triggers: ["bun.lock"],
+    triggers: DEPENDENCY_LOCK_PATHS,
     summary: "dev での基本動作に回帰がないか確認する",
     okCriteria: "dev での基本動作に回帰がなければ OK",
   },
@@ -782,9 +768,7 @@ export function buildPreDiffAndPackChecks(params: {
       evalPack.items.every(
         (item) => item.status === "pass" || item.status === "skip",
       );
-    const hasUserDbMigration = params.changedFiles.includes(
-      "server/src/userMigrations.ts",
-    );
+    const hasUserDbMigration = params.changedFiles.includes(USER_MIGRATION_PATH);
     if (evalAllPassed && hasUserDbMigration) {
       items.push({
         id: "pack.dev-mcp-smoke",
@@ -794,7 +778,7 @@ export function buildPreDiffAndPackChecks(params: {
         required: true,
         okCriteria: "dev の既存アカウントで食事記録・一覧がエラーなく返れば OK",
         detail:
-          "server/src/userMigrations.ts に変更あり（自動評価パックは新規 DB で通過済み。dev の既存アカウントでも 1 回確認）",
+          `${USER_MIGRATION_PATH} に変更あり（自動評価パックは新規 DB で通過済み。dev の既存アカウントでも 1 回確認）`,
       });
     } else if (!evalAllPassed) {
       const okCriteria = hasUserDbMigration
@@ -804,7 +788,7 @@ export function buildPreDiffAndPackChecks(params: {
         aiWorkflowMatchedFiles.length > 0
           ? `変更あり: ${formatFileList(aiWorkflowMatchedFiles)}`
           : hasUserDbMigration
-            ? "対象: server/src/userMigrations.ts"
+            ? `対象: ${USER_MIGRATION_PATH}`
             : undefined;
       items.push({
         id: "pack.dev-mcp-smoke",
