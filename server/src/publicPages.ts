@@ -79,13 +79,16 @@ ${items}
 </ul>`;
 }
 
+export type LegalNoticeBannerVariant = "full" | "compact";
+
 /**
- * Renders the revision notice banner for `/` and `/account`, or `""` when no
- * revision notice is active at `now`.
+ * Renders the revision notice banner for `/` (`compact`) and `/account`
+ * (`full`), or `""` when no revision notice is active at `now`.
  */
 export function legalNoticeBanner(
   notice: LegalRevisionNotice | null = LEGAL_REVISION_NOTICE,
   now = Date.now(),
+  variant: LegalNoticeBannerVariant = "full",
 ): string {
   const active = activeLegalNotice(notice, now);
   if (!active) return "";
@@ -95,10 +98,16 @@ export function legalNoticeBanner(
       ? `${names}の改定のお知らせ（効力発生日: ${active.effectiveDateJa}）`
       : `${names}を改定しました（効力発生日: ${active.effectiveDateJa}）`;
   const links = active.documents.map((d) => `<a href="${d.path}">${escapeHtml(d.label)}</a>`).join("・");
+  if (variant === "compact") {
+    return `<aside class="notice-box legal-notice legal-notice--compact" aria-label="${escapeHtml(names)}の改定のお知らせ">
+<span class="legal-notice-badge">お知らせ</span>
+<span class="legal-notice-title"><strong>${escapeHtml(heading)}</strong></span>
+<span class="legal-notice-links">${links}を確認</span>
+</aside>`;
+  }
   return `<aside class="notice-box legal-notice" aria-label="${escapeHtml(names)}の改定のお知らせ">
 <p class="legal-notice-title"><strong>${escapeHtml(heading)}</strong></p>
-<p>${escapeHtml(active.summary)}</p>
-<p>詳しくは${links}をご確認ください。</p>
+<p>${escapeHtml(active.summary)} 詳しくは${links}をご確認ください。</p>
 </aside>`;
 }
 
@@ -276,7 +285,7 @@ export function saasLanding(
   if (channel) signUpQuery.set("ref", channel);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
   const notice = opts && "notice" in opts ? opts.notice : LEGAL_REVISION_NOTICE;
-  const banner = legalNoticeBanner(notice, opts?.now);
+  const banner = legalNoticeBanner(notice, opts?.now, "compact");
   const noticeSection = banner ? `<div class="legal-notice-wrap">${banner}</div>\n` : "";
   return saasPage(
     "ごまめし — AI から使う PFC 食事ログ MCP サーバー",

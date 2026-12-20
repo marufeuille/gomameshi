@@ -1373,7 +1373,7 @@ button.deny:hover {
 
 .legal-notice-wrap {
   max-width: 1052px;
-  margin: 24px auto 0;
+  margin: 14px auto 0;
   padding: 0 20px;
 }
 
@@ -1382,11 +1382,39 @@ button.deny:hover {
 }
 
 .legal-notice-wrap + .hero {
-  margin-top: 28px;
+  margin-top: 18px;
 }
 
 .legal-notice p:not(.legal-notice-title) {
   color: var(--ink-secondary);
+}
+
+.legal-notice.legal-notice--compact {
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.legal-notice-badge {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.legal-notice--compact .legal-notice-title {
+  color: var(--ink-primary);
+}
+
+.legal-notice--compact .legal-notice-links {
+  color: var(--ink-secondary);
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 .warn-box {
@@ -1928,11 +1956,14 @@ body.layout-narrow .site-footer {
   }
 
   .legal-notice-wrap + .hero {
-    margin-top: 20px;
+    margin-top: 14px;
   }
 }
 
 @media (max-width: 720px) {
+  .legal-notice--compact .legal-notice-links {
+    margin-left: 0;
+  }
   .hero-h1 {
     font-size: 31px;
     letter-spacing: -0.6px;
