@@ -10,9 +10,10 @@ GitHub Actions の Job Summary（Markdown）と Slack（任意、`SLACK_WEBHOOK_
 
 ## 全体の流れ
 
-1. **本番リリース実行（手動）**: GitHub Actions → **Release** → Run workflow を実行する（既定 `deploy_to_production: true`）
+1. **本番リリース準備（定期実行または手動実行）**: `.github/workflows/release.yml` が平日夕方に自動起動するか、GitHub Actions → **Release** → Run workflow を手動実行する（既定 `deploy_to_production: true`）
+   - `prepare` ジョブで入力検証、未リリース差分の有無判定、および既存の未承認（`waiting`）ランとの競合整理を行う
    - `check` ジョブで typecheck・テスト・型生成チェックを必ず実行する
-   - `pre-release-check` ジョブで直近の成功した本番デプロイ（`release.yml` または旧 `ci.yml` の `deploy` ジョブ）を自動検出し、`HEAD` までの差分を集計
+   - `pre-release-check` ジョブで直近の成功した本番デプロイ（GitHub Deployments API の `production` 環境、フォールバックとして `release.yml` / 旧 `ci.yml` の `deploy` ジョブ）を検出し、`HEAD` までの差分を集計
    - `HEAD` に対する push CI（`check`・`deploy-dev`）の完了を最大 180 秒待機し、`Security audit` の状態を確認
    - `dev` 環境へ HTTP スモークを実行（Access 保護の確認を含む）
    - 自動チェックで必須 NG が出た場合はここで終了し、本番デプロイ承認には進めない
@@ -20,6 +21,20 @@ GitHub Actions の Job Summary（Markdown）と Slack（任意、`SLACK_WEBHOOK_
 2. **確認と承認**: Summary または Slack に出た必須の確認項目を目視確認する（GitHub Actions の Summary 上ではチェックボックスを押せないため、Linear や手元メモへ貼って消化する。NG がある場合は Summary 末尾に Linear チケット起票用テンプレートが出力される）
    - 問題なければ該当ワークフロー実行の **Review deployments** から `production` Environment を承認（**Approve and deploy**）する（承認コメントに確認メモを残せる）
 3. **本番デプロイと事後スモーク（自動）**: 承認後に `deploy` ジョブが本番 Worker `gomameshi` へデプロイし、末尾で `--phase post` が自動実行されて結果を Summary と Slack へ出力する
+
+### 定期実行（自動準備）の挙動
+
+- **実行タイミング**: 平日 18:15 JST（`15 9 * * 1-5` UTC）。
+- **既定の動作**: `schedule` 起動時は `deploy_to_production=true` / `run_ai_eval=true` / `notify_slack=true` 相当として実行する（`workflow_dispatch` の入力仕様はそのまま維持）。
+- **未リリース差分 0 件時**: 直近の成功した本番デプロイ SHA と `main` の `HEAD` が一致する場合、`check`・`pre-release-check`・`deploy` をすべてスキップし、Slack 通知も出さず静かに終了する。
+- **既存の承認待ち・実行中ランの扱い**:
+  - 同一 `HEAD` の未承認（`waiting`）ランが既にある場合: 新規の承認待ちランを作らず既存ランを維持して終了する（重複通知を出さない。ほかに古い未承認ランがあればそれのみキャンセルする）。
+  - `HEAD` が進んでいて古い未承認（`waiting`）ランがある場合: `deploy` ジョブが `waiting` かつ他ジョブがすべて完了していることを確認できたランに限り自動キャンセルし、最新 `HEAD` で承認待ちを作り直す。
+  - 実行中（`in_progress` / `queued` 等）のランや実行中の本番デプロイがある場合: 絶対にキャンセルせず、定期実行側をスキップする。
+  - 手動実行（`deploy_to_production=true`）時も、実行中の本番デプロイが無ければ古い未承認（`waiting`）ランを自動キャンセルして `concurrency` 待ちでの滞留を防ぐ。
+- **GitHub API 失敗時の安全弁**:
+  - 定期実行で前回本番デプロイの取得・既存ラン確認・キャンセルのいずれかに失敗した場合は、誤スキップや誤キャンセルを防ぐため明示エラーで停止し、手動実行を案内する。
+  - 手動実行（非常口を含む）では既存ラン確認・キャンセルに失敗しても警告のみで続行し、緊急対応を塞がない。
 
 ### 事前チェックのみ実行・非常口
 

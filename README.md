@@ -91,6 +91,8 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `drizzle-control/` | 管理用 D1 のマイグレーション（saas だけ。アカウント・セッション・契約・処理済み Webhook・管理監査ログ） |
 | `scripts/admin.ts` | 管理者 CLI（`account` / `comp` / `uncomp` / `ban` / `invite` / `purge` / `audit`） |
 | `scripts/release-check.ts` | 本番リリース前チェック・本番デプロイ後スモークの CLI（`bun run release:check`） |
+| `scripts/release-preflight.ts` | `Release` ワークフローの事前判定・未承認ラン整理 CLI（`prepare` ジョブ用） |
+| `scripts/releaseGithub.ts` | `release-check.ts` / `release-preflight.ts` 共通の GitHub API ヘルパー |
 | `scripts/releaseCheck.ts` | リリースチェックのロジック・評価パック形式・HTTP スモーク・通知整形 |
 | `docs/release-check.md` | 本番リリースチェックと評価パック（`schemaVersion: 1`）の手順 |
 | `scripts/eval-workflow.ts` | 実 AI クライアント向け記録ワークフロー評価パックの CLI（`bun run eval:workflow`） |
@@ -150,7 +152,7 @@ Google でのサインインと Stripe（テストモード）の課金を、手
 
 ## デプロイ
 
-`main` にマージすると GitHub Actions が dev（Worker `gomameshi-dev`）へ自動でデプロイする。本番（Worker `gomameshi`）へは GitHub Actions の **Release** ワークフローを手動実行し、チェック通過後に `production` Environment を承認して出す。UserDb のスキーマは起動時に自動で当たる。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
+`main` にマージすると GitHub Actions が dev（Worker `gomameshi-dev`）へ自動でデプロイする。本番（Worker `gomameshi`）へは GitHub Actions の **Release** ワークフロー（平日夕方の定期実行による事前チェック自動準備、または手動実行）でチェック通過後に `production` Environment を承認して出す。UserDb のスキーマは起動時に自動で当たる。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
 
 ## データについて
 
