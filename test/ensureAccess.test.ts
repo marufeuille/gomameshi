@@ -43,21 +43,8 @@ describe("ensureAccessPolicy", () => {
     expect(res).toEqual({
       include: [{ service_token: { token_id: "tok-match" } }],
       scope: "specific-token",
+      tokenCount: 2,
     });
-  });
-
-  it("returns an error without leaking client_id when no token matches", () => {
-    const res = resolveServiceTokenPolicyInclude({
-      clientId: "secret-like-id.access",
-      serviceTokens: [{ id: "tok-other", client_id: "other.access" }],
-      listForbidden: false,
-    });
-    expect(res).toEqual({
-      error: "CF_ACCESS_CLIENT_ID に一致する Service Token が見つかりません。",
-    });
-    if (res && "error" in res) {
-      expect(res.error).not.toContain("secret-like-id");
-    }
   });
 
   it("falls back to any_valid_service_token when listing tokens is forbidden", () => {
@@ -69,7 +56,75 @@ describe("ensureAccessPolicy", () => {
     expect(res).toEqual({
       include: [{ any_valid_service_token: {} }],
       scope: "any-valid-fallback",
+      tokenCount: 0,
     });
+  });
+
+  it("falls back to any_valid_service_token when API returns an empty list or null", () => {
+    expect(
+      resolveServiceTokenPolicyInclude({
+        clientId: "abc.access",
+        serviceTokens: [],
+        listForbidden: false,
+      }),
+    ).toEqual({
+      include: [{ any_valid_service_token: {} }],
+      scope: "empty-list-fallback",
+      tokenCount: 0,
+    });
+    expect(
+      resolveServiceTokenPolicyInclude({
+        clientId: "abc.access",
+        serviceTokens: null,
+        listForbidden: false,
+      }),
+    ).toEqual({
+      include: [{ any_valid_service_token: {} }],
+      scope: "empty-list-fallback",
+      tokenCount: 0,
+    });
+  });
+
+  it("returns safe diagnostics without leaking values when 1+ tokens do not match", () => {
+    const res = resolveServiceTokenPolicyInclude({
+      clientId: "CF-Access-Client-Id: secret-like-id.access",
+      serviceTokens: [
+        { id: "uuid-secret-1", client_id: "other-secret.access" },
+        { id: "uuid-secret-2", client_id: "another.access.example.com" },
+      ],
+      listForbidden: false,
+    });
+    expect(res).not.toBeNull();
+    expect(res && "error" in res).toBe(true);
+    if (res && "error" in res) {
+      expect(res.diagnostics).toEqual({
+        tokenCount: 2,
+        inputLength: "CF-Access-Client-Id: secret-like-id.access".length,
+        inputEndsWithAccess: true,
+        inputHasColon: true,
+        inputHasWhitespace: true,
+        matchedTokenUuid: false,
+        apiClientIdFormats: [".access", ".access.*"],
+      });
+      expect(res.error).not.toContain("secret-like-id");
+      expect(res.error).not.toContain("other-secret");
+      expect(res.error).not.toContain("uuid-secret-1");
+      expect(res.error).not.toContain("uuid-secret-2");
+    }
+
+    const uuidRes = resolveServiceTokenPolicyInclude({
+      clientId: "uuid-secret-1",
+      serviceTokens: [{ id: "uuid-secret-1", client_id: "other-secret.access" }],
+      listForbidden: false,
+    });
+    expect(uuidRes && "error" in uuidRes).toBe(true);
+    if (uuidRes && "error" in uuidRes) {
+      expect(uuidRes.diagnostics).toMatchObject({
+        matchedTokenUuid: true,
+        inputEndsWithAccess: false,
+      });
+      expect(uuidRes.error).not.toContain("uuid-secret-1");
+    }
   });
 
   it("builds a non_identity policy body without session_duration", () => {
