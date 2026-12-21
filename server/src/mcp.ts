@@ -221,6 +221,31 @@ function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/**
+ * Strips existing record names from action errors returned to write-only grants
+ * (no `read` scope). Uses exact prefix/suffix checks instead of scanning for an
+ * inner closing bracket so names containing `」` cannot leak.
+ */
+export function redactWriteOnlyError(message: string): string {
+  if (!message.startsWith("「")) return message;
+  if (message.endsWith("」はグラム換算できない食品のため部品にできません")) {
+    return "グラム換算できない食品が含まれているため部品にできません";
+  }
+  if (message.endsWith("」の1単位のグラム数が不正なため、その単位では記録できません")) {
+    return "対象食品の1単位のグラム数が不正なため、その単位では記録できません";
+  }
+  if (message.endsWith("あたりのグラム数が未設定のため、その単位では記録できません")) {
+    return "対象食品はその単位あたりのグラム数が未設定のため、その単位では記録できません";
+  }
+  if (message.endsWith("」は1単位のグラム数が未設定のため、グラムでは記録できません")) {
+    return "対象食品は1単位のグラム数が未設定のため、グラムでは記録できません";
+  }
+  if (message.endsWith("」の1単位のグラム数が不正なため、グラムでは記録できません")) {
+    return "対象食品の1単位のグラム数が不正なため、グラムでは記録できません";
+  }
+  return "対象食品を処理できません";
+}
+
 function assertWritableFoodSource(args: {
   source: string;
   sourceName?: string | null;
@@ -412,8 +437,10 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     await db.delete(schema.auditLogs).where(lt(schema.auditLogs.at, cutoff));
   }
 
+  const canRead = grant.scopes.includes("read");
+
   async function read<T>(fn: () => Promise<T>) {
-    if (!grant.scopes.includes("read")) {
+    if (!canRead) {
       return failure("この接続には読み取り権限（read スコープ）がありません");
     }
     try {
@@ -427,7 +454,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     tool: string,
     input: unknown,
     targetType: string,
-    fn: () => Promise<{ result: T; targetId?: number | null }>,
+    fn: () => Promise<{ result: T; targetId?: number | null; writeOnlyResult?: unknown }>,
   ) {
     if (!grant.scopes.includes("write")) {
       return failure("この接続には書き込み権限（write スコープ）がありません");
@@ -448,13 +475,22 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       return failure("書き込みが多すぎます。1 分ほど待ってから再試行してください");
     }
     try {
-      const { result, targetId } = await fn();
+      const { result, targetId, writeOnlyResult } = await fn();
       await audit(tool, input, true, result, { type: targetType, id: targetId });
+      if (!canRead) {
+        return text(
+          writeOnlyResult !== undefined
+            ? writeOnlyResult
+            : targetId != null
+              ? { ok: true, id: targetId }
+              : { ok: true },
+        );
+      }
       return text(result);
     } catch (e) {
       const message = messageOf(e);
       await audit(tool, input, false, { error: message }, { type: targetType });
-      return failure(message);
+      return failure(canRead ? message : redactWriteOnlyError(message));
     }
   }
 
@@ -1162,7 +1198,14 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       return write("log_meal", args, "meal_log", async () => {
         assertRecentDate(args.date);
         const base = { date: args.date, slot: args.slot, eatingOut: args.eatingOut };
-        const entries: Array<{ kcal: number; proteinG: number; fatG: number; carbsG: number }> = [];
+        const entries: Array<{
+          id: number;
+          kcal: number;
+          proteinG: number;
+          fatG: number;
+          carbsG: number;
+        }> = [];
+        const auditErrors: Array<{ index: number; error: string }> = [];
         const errors: Array<{ index: number; error: string }> = [];
         for (const [index, item] of args.items.entries()) {
           try {
@@ -1194,11 +1237,27 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
               entries.push(entry);
             }
           } catch (e) {
-            errors.push({ index, error: messageOf(e) });
+            const rawError = messageOf(e);
+            auditErrors.push({ index, error: rawError });
+            errors.push({
+              index,
+              error: canRead ? rawError : redactWriteOnlyError(rawError),
+            });
           }
         }
         if (entries.length === 0) {
           throw new Error(errors.map((e) => `#${e.index}: ${e.error}`).join(" / "));
+        }
+        if (!canRead) {
+          return {
+            result: { entries, errors: auditErrors },
+            writeOnlyResult: {
+              ok: true,
+              ids: entries.map((e) => e.id),
+              loggedCount: entries.length,
+              errors,
+            },
+          };
         }
         return { result: { entries, errors, ...(await mealReport(args.date, entries)) } };
       });
@@ -1480,6 +1539,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         return {
           result,
           targetId: result.entries.length === 1 ? result.entries[0]!.id : null,
+          writeOnlyResult: { ok: true, ids: result.entries.map((e) => e.id) },
         };
       }),
   );
@@ -1548,7 +1608,11 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       const args = sanitize(raw) as typeof raw;
       return write("set_note", args, "user_note", async () => {
         const result = await call("setUserNote", args);
-        return { result, targetId: result.note?.id ?? result.before?.id ?? null };
+        return {
+          result,
+          targetId: result.note?.id ?? result.before?.id ?? null,
+          writeOnlyResult: result.note ? { ok: true, id: result.note.id } : { ok: true },
+        };
       });
     },
   );

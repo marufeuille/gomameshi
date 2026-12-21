@@ -13,6 +13,7 @@ import {
   AUDIT_LOG_MAX_JSON_BYTES,
   AUDIT_LOG_RETENTION_DAYS,
   createUserMcpHandler,
+  redactWriteOnlyError,
   serializeAuditJson,
 } from "../server/src/mcp";
 import { createAuthApp, isAllowedRedirect } from "../server/src/oauth";
@@ -1884,5 +1885,424 @@ describe("MCP / Actions input validation regressions", () => {
     expect(Number.isFinite(row!.protein_g)).toBe(true);
   });
 });
+
+describe("write-only OAuth grant redaction", () => {
+  async function callToolWithScopes<T = Record<string, unknown>>(
+    userName: string,
+    scopes: string[],
+    name: string,
+    args: unknown,
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "write-only-cli",
+          audience: "https://gomameshi.app/mcp",
+          scope: scopes,
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const json = res.headers.get("content-type")?.includes("text/event-stream")
+        ? body
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+            .find((m) => "result" in m || "error" in m)
+        : (JSON.parse(body) as Record<string, unknown>);
+      const result = (json as { result: { content: Array<{ text: string }>; isError?: boolean } })
+        .result;
+      const text = result.content[0]!.text;
+      return {
+        isError: result.isError === true,
+        text,
+        data: (result.isError ? null : JSON.parse(text)) as T | null,
+      };
+    });
+  }
+
+  it("redacts food names in write-only errors even when the name contains closing brackets", () => {
+    expect(
+      redactWriteOnlyError("「秘密」りんご」はグラム換算できない食品のため部品にできません"),
+    ).toBe("グラム換算できない食品が含まれているため部品にできません");
+    expect(
+      redactWriteOnlyError("「秘密」食品」の1単位のグラム数が不正なため、その単位では記録できません"),
+    ).toBe("対象食品の1単位のグラム数が不正なため、その単位では記録できません");
+    expect(
+      redactWriteOnlyError("「秘密」食品」は杯あたりのグラム数が未設定のため、その単位では記録できません"),
+    ).toBe("対象食品はその単位あたりのグラム数が未設定のため、その単位では記録できません");
+    expect(
+      redactWriteOnlyError("「秘密」食品」は1単位のグラム数が未設定のため、グラムでは記録できません"),
+    ).toBe("対象食品は1単位のグラム数が未設定のため、グラムでは記録できません");
+    expect(
+      redactWriteOnlyError("「秘密」食品」の1単位のグラム数が不正なため、グラムでは記録できません"),
+    ).toBe("対象食品の1単位のグラム数が不正なため、グラムでは記録できません");
+    expect(redactWriteOnlyError("「秘密食品」の未知のエラー")).toBe("対象食品を処理できません");
+    expect(redactWriteOnlyError("指定された記録が見つかりません")).toBe(
+      "指定された記録が見つかりません",
+    );
+  });
+
+  it("returns minimal acknowledgments and hides existing data from write-only grants", async () => {
+    const user = `write-only-${crypto.randomUUID()}`;
+    const today = todayJst();
+    const secretFoodName = "秘密プロテインバーXYZ";
+    const secretDeletedName = "秘密削除済み」スナックXYZ";
+    const secretCitationName = "公式秘密ページXYZ";
+    const secretRecipeTitle = "秘密レシピXYZ";
+    const secretNoteContent = "秘密の常用品メモXYZ";
+
+    // Seed data with read+write grant.
+    const foodRes = await callToolWithScopes<{ id: number }>(user, ["read", "write"], "create_food", {
+      name: secretFoodName,
+      basisType: "serving",
+      basisLabel: "1本",
+      kcal: 210,
+      proteinG: 20,
+      fatG: 8,
+      carbsG: 15,
+      source: "ai",
+      sourceName: secretCitationName,
+      sourceUrl: "https://example.com/secret-food",
+      sourceKind: "official",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(foodRes.isError, foodRes.text).toBe(false);
+    const customFoodId = foodRes.data!.id;
+
+    const deletedFoodRes = await callToolWithScopes<{ id: number }>(
+      user,
+      ["read", "write"],
+      "create_food",
+      {
+        name: secretDeletedName,
+        basisType: "serving",
+        basisLabel: "1袋",
+        kcal: 120,
+        proteinG: 2,
+        fatG: 5,
+        carbsG: 18,
+        source: "manual",
+        defaultAmount: 1,
+        defaultUnit: "袋",
+      },
+    );
+    expect(deletedFoodRes.isError, deletedFoodRes.text).toBe(false);
+    const deletedFoodId = deletedFoodRes.data!.id;
+    const delFood = await callToolWithScopes(user, ["read", "write"], "delete_food", {
+      id: deletedFoodId,
+    });
+    expect(delFood.isError, delFood.text).toBe(false);
+
+    const recipeRes = await callToolWithScopes<{ id: number }>(
+      user,
+      ["read", "write"],
+      "create_recipe",
+      {
+        title: secretRecipeTitle,
+        servings: 2,
+        ingredients: [{ name: "ご飯", foodId: RICE_ID, grams: 200 }],
+      },
+    );
+    expect(recipeRes.isError, recipeRes.text).toBe(false);
+    const recipeId = recipeRes.data!.id;
+
+    const seedTarget = await callToolWithScopes<{ id: number }>(
+      user,
+      ["read", "write"],
+      "set_target",
+      { effectiveDate: today, kcal: 1850, proteinG: 110 },
+    );
+    expect(seedTarget.isError, seedTarget.text).toBe(false);
+    const targetId = seedTarget.data!.id;
+
+    const seedNutrientTarget = await callToolWithScopes<{ entries: Array<{ id: number }> }>(
+      user,
+      ["read", "write"],
+      "set_nutrient_target",
+      {
+        items: [{ nutrient: "saltG", effectiveDate: today, max: 7.0, source: "user" }],
+      },
+    );
+    expect(seedNutrientTarget.isError, seedNutrientTarget.text).toBe(false);
+    const nutrientTargetId = seedNutrientTarget.data!.entries[0]!.id;
+
+    const seedNote = await callToolWithScopes<{ note: { id: number } }>(
+      user,
+      ["read", "write"],
+      "set_note",
+      { key: "staple_breakfast", category: "staple", content: secretNoteContent },
+    );
+    expect(seedNote.isError, seedNote.text).toBe(false);
+    const noteId = seedNote.data!.note.id;
+
+    // Seed one meal log with decomposition history so log_meal inherits it.
+    const seedLog = await callToolWithScopes<{ entries: Array<{ id: number }> }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "breakfast",
+        items: [
+          {
+            type: "food",
+            foodId: customFoodId,
+            quantity: 1,
+            unit: "本",
+            decomposition: {
+              rationale: "秘密の分解履歴XYZ",
+              parts: [
+                {
+                  partName: "秘密の部品XYZ",
+                  foodId: RICE_ID,
+                  grams: 50,
+                  rationale: "テスト用",
+                  status: "counted",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    );
+    expect(seedLog.isError, seedLog.text).toBe(false);
+    const seededLogId = seedLog.data!.entries[0]!.id;
+
+    // 1. log_meal (food with inherited decomposition + recipe + failing non-gram food)
+    const writeLog = await callToolWithScopes<{
+      ok: boolean;
+      ids: number[];
+      loggedCount: number;
+      errors: Array<{ index: number; error: string }>;
+    }>(user, ["write"], "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: customFoodId, quantity: 1, unit: "本" },
+        { type: "recipe", recipeId, servings: 1 },
+        { type: "food", foodId: customFoodId, quantity: 100, unit: "g" },
+      ],
+    });
+    expect(writeLog.isError, writeLog.text).toBe(false);
+    expect(writeLog.data!.ok).toBe(true);
+    expect(writeLog.data!.loggedCount).toBe(2);
+    expect(writeLog.data!.ids).toHaveLength(2);
+    expect(writeLog.data!.errors).toHaveLength(1);
+    expect(Object.keys(writeLog.data!).sort()).toEqual(["errors", "ids", "loggedCount", "ok"]);
+    for (const secret of [
+      secretFoodName,
+      secretCitationName,
+      secretRecipeTitle,
+      "秘密の分解履歴XYZ",
+      "秘密の部品XYZ",
+      "1850",
+      "mealReport",
+    ]) {
+      expect(writeLog.text).not.toContain(secret);
+    }
+
+    // 1b. log_meal all-failure path also strips food name
+    const writeLogFail = await callToolWithScopes(user, ["write"], "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: customFoodId, quantity: 100, unit: "g" }],
+    });
+    expect(writeLogFail.isError).toBe(true);
+    expect(writeLogFail.text).not.toContain(secretFoodName);
+
+    // 2. update_meal_log no-op returns only { ok: true, id }
+    const writeUpdateLog = await callToolWithScopes(user, ["write"], "update_meal_log", {
+      id: seededLogId,
+    });
+    expect(writeUpdateLog.isError, writeUpdateLog.text).toBe(false);
+    expect(writeUpdateLog.data).toEqual({ ok: true, id: seededLogId });
+
+    // 3. save_consumption_group hides resolved custom food names
+    const writeGroup = await callToolWithScopes(user, ["write"], "save_consumption_group", {
+      name: "グループテスト",
+      foodIds: [customFoodId],
+    });
+    expect(writeGroup.isError, writeGroup.text).toBe(false);
+    expect(Object.keys(writeGroup.data!).sort()).toEqual(["id", "ok"]);
+    expect(writeGroup.data!.ok).toBe(true);
+    expect(writeGroup.text).not.toContain(secretFoodName);
+
+    // 4. create_blend_food hides non-gram-convertible active & soft-deleted food names
+    const writeBlend = await callToolWithScopes(user, ["write"], "create_blend_food", {
+      name: "配合テスト",
+      totalGrams: 200,
+      defaultAmount: 100,
+      parts: [
+        { foodId: RICE_ID, grams: 100 },
+        { foodId: deletedFoodId, grams: 100 },
+      ],
+    });
+    expect(writeBlend.isError).toBe(true);
+    expect(writeBlend.text).not.toContain(secretDeletedName);
+    expect(writeBlend.text).not.toContain("スナックXYZ");
+
+    // 5. update_food hides before record
+    const writeUpdateFood = await callToolWithScopes(user, ["write"], "update_food", {
+      id: customFoodId,
+      name: "更新後食品",
+      basisType: "serving",
+      basisLabel: "1本",
+      kcal: 200,
+      proteinG: 20,
+      fatG: 7,
+      carbsG: 14,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(writeUpdateFood.isError, writeUpdateFood.text).toBe(false);
+    expect(writeUpdateFood.data).toEqual({ ok: true, id: customFoodId });
+    expect(writeUpdateFood.text).not.toContain(secretFoodName);
+
+    // 6. delete_meal_log / set_target / delete_target / set_nutrient_target / delete_nutrient_target
+    const writeDeleteLog = await callToolWithScopes(user, ["write"], "delete_meal_log", {
+      id: seededLogId,
+    });
+    expect(writeDeleteLog.isError, writeDeleteLog.text).toBe(false);
+    expect(writeDeleteLog.data).toEqual({ ok: true, id: seededLogId });
+
+    const writeSetTarget = await callToolWithScopes<{ ok: boolean; id: number }>(
+      user,
+      ["write"],
+      "set_target",
+      { effectiveDate: shift(today, -1), kcal: 1900 },
+    );
+    expect(writeSetTarget.isError, writeSetTarget.text).toBe(false);
+    expect(Object.keys(writeSetTarget.data!).sort()).toEqual(["id", "ok"]);
+    expect(writeSetTarget.text).not.toContain("1900");
+
+    const writeDeleteTarget = await callToolWithScopes(user, ["write"], "delete_target", {
+      id: targetId,
+    });
+    expect(writeDeleteTarget.isError, writeDeleteTarget.text).toBe(false);
+    expect(writeDeleteTarget.data).toEqual({ ok: true, id: targetId });
+    expect(writeDeleteTarget.text).not.toContain("1850");
+
+    const writeSetNutrientTarget = await callToolWithScopes<{ ok: boolean; ids: number[] }>(
+      user,
+      ["write"],
+      "set_nutrient_target",
+      {
+        items: [{ nutrient: "sugarG", effectiveDate: today, max: 120, source: "user" }],
+      },
+    );
+    expect(writeSetNutrientTarget.isError, writeSetNutrientTarget.text).toBe(false);
+    expect(Object.keys(writeSetNutrientTarget.data!).sort()).toEqual(["ids", "ok"]);
+    expect(writeSetNutrientTarget.data!.ok).toBe(true);
+    expect(writeSetNutrientTarget.data!.ids).toHaveLength(1);
+
+    const writeDeleteNutrientTarget = await callToolWithScopes(
+      user,
+      ["write"],
+      "delete_nutrient_target",
+      { id: nutrientTargetId },
+    );
+    expect(writeDeleteNutrientTarget.isError, writeDeleteNutrientTarget.text).toBe(false);
+    expect(writeDeleteNutrientTarget.data).toEqual({ ok: true, id: nutrientTargetId });
+    expect(writeDeleteNutrientTarget.text).not.toContain("saltG");
+
+    // 7. set_note hides before on replace and hides deleted note id on remove
+    const writeReplaceNote = await callToolWithScopes(user, ["write"], "set_note", {
+      key: "staple_breakfast",
+      category: "staple",
+      content: "上書き後のメモ",
+    });
+    expect(writeReplaceNote.isError, writeReplaceNote.text).toBe(false);
+    expect(writeReplaceNote.data).toEqual({ ok: true, id: noteId });
+    expect(writeReplaceNote.text).not.toContain(secretNoteContent);
+
+    const writeRemoveNote = await callToolWithScopes(user, ["write"], "set_note", {
+      key: "staple_breakfast",
+      remove: true,
+    });
+    expect(writeRemoveNote.isError, writeRemoveNote.text).toBe(false);
+    expect(writeRemoveNote.data).toEqual({ ok: true });
+    expect(writeRemoveNote.text).not.toContain("上書き後のメモ");
+
+    // 8. read+write caller still gets full audit trail & normal log_meal report
+    const auditLogs = await callToolWithScopes<{
+      logs: Array<{ tool: string; result: unknown }>;
+    }>(user, ["read"], "list_audit_logs", { limit: 20 });
+    expect(auditLogs.isError, auditLogs.text).toBe(false);
+    const updateFoodAudit = auditLogs.data!.logs.find((e) => e.tool === "update_food");
+    expect(JSON.stringify(updateFoodAudit?.result)).toContain(secretFoodName);
+    const groupAudit = auditLogs.data!.logs.find((e) => e.tool === "save_consumption_group");
+    expect(JSON.stringify(groupAudit?.result)).toContain(secretFoodName);
+    const blendAudit = auditLogs.data!.logs.find((e) => e.tool === "create_blend_food");
+    expect(JSON.stringify(blendAudit?.result)).toContain(secretDeletedName);
+
+    // 9. write-only token still cannot call read tools
+    const readBlocked = await callToolWithScopes(user, ["write"], "get_targets", {});
+    expect(readBlocked.isError).toBe(true);
+    expect(readBlocked.text).toContain("read");
+
+    // 10. read+write log_meal still returns full mealReport
+    const fullLog = await callToolWithScopes<{ entries: unknown[]; meal: unknown; day: unknown }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "dinner",
+        items: [{ type: "food", foodId: RICE_ID, quantity: 100, unit: "g" }],
+      },
+    );
+    expect(fullLog.isError, fullLog.text).toBe(false);
+    expect(fullLog.data!.entries).toHaveLength(1);
+    expect(fullLog.data!.meal).toBeTruthy();
+    expect(fullLog.data!.day).toBeTruthy();
+  });
+
+  it("enforces write-only redaction end-to-end through OAuth authorize('write')", async () => {
+    const writeOnly = await authorize("write");
+    const today = todayJst();
+    const res = await tool<{ ok: boolean; ids: number[]; loggedCount: number; errors: unknown[] }>(
+      writeOnly,
+      "log_meal",
+      {
+        date: today,
+        slot: "snack",
+        items: [{ type: "food", foodId: RICE_ID, quantity: 50, unit: "g" }],
+      },
+    );
+    expect(res.isError, res.text).toBe(false);
+    expect(Object.keys(res.data!).sort()).toEqual(["errors", "ids", "loggedCount", "ok"]);
+    expect(res.data!.ok).toBe(true);
+    expect(res.data!.loggedCount).toBe(1);
+    const denied = await tool(writeOnly, "get_targets", {});
+    expect(denied.isError).toBe(true);
+    expect(denied.text).toContain("read");
+  });
+});
+
 
 
