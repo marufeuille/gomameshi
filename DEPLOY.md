@@ -131,7 +131,7 @@ GitHub の **Settings → Environments → `production`** を作成し、以下�
 | --- | --- |
 | production（selfhost） | `<MCP のホスト>/authorize` だけ。同意画面の本人確認。Worker 側も Access の JWT を検証し、下の owner allowlist と突き合わせる（`server/src/access.ts`） |
 | production（saas） | なし。Google でサインインするので、`/authorize` を Access に入れると全利用者が締め出される |
-| dev | ホスト全体（`CF_ACCESS_CLIENT_ID` 設定時は Service Auth ポリシーを `precedence: 1` で維持し、API トークンに `Access: Service Tokens (Read)` があればそのトークンへ限定、無ければアカウント内の有効な Service Token を許可）。機械が叩くパスは bypass で開ける |
+| dev | ホスト全体（`CF_ACCESS_CLIENT_ID` 設定時は Service Auth ポリシーを `precedence: 1` で維持し、API トークンに `Access: Service Tokens (Read)` があればそのトークンへ限定、権限が無い／一覧が 0 件のときは `any_valid_service_token` にフォールバック）。機械が叩くパスは bypass で開ける |
 
 Zero Trust の初期設定（チーム名の作成）だけはダッシュボードで1回必要。selfhost でそれが無いあいだは同意画面が全員を拒否する（どの AI も接続できない）。できた Access のチーム名と AUD は `wrangler deploy --var` で Worker に渡す（selfhost でのみ使う）。
 

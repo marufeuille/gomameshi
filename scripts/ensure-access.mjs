@@ -262,6 +262,12 @@ if (target === "dev") {
         console.log(
           "::notice::API トークンに Access: Service Tokens (Read) 権限がないためアカウント内の有効な Service Token を許可しました。特定トークンへ限定するには Access: Service Tokens (Read) 権限を追加してください。",
         );
+      } else if (resolved.scope === "empty-list-fallback") {
+        console.log(
+          "::notice::Cloudflare API から取得できた Service Token が 0 件だったためアカウント内の有効な Service Token を許可しました（API トークンに Access: Service Tokens (Read) 権限が無いか、対象アカウントに未作成の可能性があります）。",
+        );
+      } else if (resolved.scope === "specific-token") {
+        console.log("Access service auth policy scoped to the configured service token.");
       }
       const stBody = buildServiceTokenPolicyBody(resolved.include);
       const stExisting = policies.find((p) => p.name === SERVICE_TOKEN_POLICY_NAME);

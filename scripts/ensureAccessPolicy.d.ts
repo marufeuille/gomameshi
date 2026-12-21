@@ -9,14 +9,28 @@ export type ServiceTokenIncludeRule =
   | { any_valid_service_token: Record<string, never> }
   | { service_token: { token_id: string } };
 
+export type ServiceTokenClientIdFormat = ".access" | ".access.*" | "other" | "missing";
+
+export interface ServiceTokenMismatchDiagnostics {
+  tokenCount: number;
+  inputLength: number;
+  inputEndsWithAccess: boolean;
+  inputHasColon: boolean;
+  inputHasWhitespace: boolean;
+  matchedTokenUuid: boolean;
+  apiClientIdFormats: ServiceTokenClientIdFormat[];
+}
+
 export type ResolveServiceTokenPolicyIncludeResult =
   | null
   | {
       include: ServiceTokenIncludeRule[];
-      scope: "any-valid-fallback" | "specific-token";
+      scope: "any-valid-fallback" | "empty-list-fallback" | "specific-token";
+      tokenCount: number;
     }
   | {
       error: string;
+      diagnostics: ServiceTokenMismatchDiagnostics;
     };
 
 export function resolveServiceTokenPolicyInclude(params: {
