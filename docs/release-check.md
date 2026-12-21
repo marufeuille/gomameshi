@@ -95,23 +95,24 @@ bun run release:check -- --phase post
 
 | 変数 | 用途 |
 | --- | --- |
-| `GH_TOKEN` / `GITHUB_TOKEN` | `gh` 経由での前回本番デプロイ検出・CI 状態確認 |
+| `GH_TOKEN` / `GITHUB_TOKEN` | `gh` 経由での前回本番デプロイ検出・CI 状態確認・PR 免除状況確認 |
 | `SLACK_WEBHOOK_URL` | `--notify-slack` 指定時の通知先（未設定ならスキップ） |
-| `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | 任意。設定時は `dev` の画面系ページも Access 経由で自動スモークする |
+| `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | 任意。設定時は `dev` の画面系 HTTP スモークと Playwright 公開ページ自動確認（`public-pages-visual`）を実行する |
+| `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | 任意。設定時は本番 Worker の必須シークレット名一覧と `dev` D1 マイグレーション適用状況を自動突合する |
 
 ## 差分トリガー一覧（`pre`）
 
 | 変更パス | チェック項目 | 必須 |
 | --- | --- | --- |
-| `drizzle-control/` | 管理用 D1 マイグレーション確認 | 必須 |
-| `server/src/userMigrations.ts` | （`dev で AI クライアントから 1 回試す` に統合。自動評価パック通過時も既存アカウント確認を残す） | 必須 |
-| `server/src/publicPages.ts`, `articles.ts`, `legalNotice.ts`, `styles.ts`, `html.ts`, `heroImageData.ts` | 公開ページ表示確認（`releaseNotes.ts` と両方変更時は 1 行に統合） | 必須 |
-| `server/src/releaseNotes.ts`, `CHANGELOG.md` | リリースノート確認（`publicPages.ts` 等と両方変更時は 1 行に統合） | 必須 |
-| `USER_FACING_RELEASE_NOTE_PATHS`（`server/src/instructions.ts`, `skills/meal-logging/SKILL.md`, `mcp.ts`, `actions.ts`, `foodMatch.ts`, `foodTableData.ts`, `catalog.ts`, `nutrients.ts`, `referenceIntakes.ts`, `publicPages.ts`, `accountRoutes.ts`, `billingRoutes.ts`, `mcpGate.ts`, `oauth.ts`、`releaseNotes.ts` 未変更時） | リリースノート追記の確認（利用者向け変更あり） | 必須 |
+| `drizzle-control/` | 管理用 D1 マイグレーション確認（Cloudflare D1 API で `dev` 適用済み＋既存 SQL 不変＋追加的 DDL のみなら自動 OK。破壊的/更新 SQL 検出時や API 未設定時は手動） | 必須 |
+| `server/src/userMigrations.ts` | （`dev で AI クライアントから 1 回試す` に統合。CI 緑＋`ai-workflow-eval` 通過＋既存エントリ追記のみのときは自動 OK） | 必須 |
+| `server/src/publicPages.ts`, `articles.ts`, `legalNotice.ts`, `styles.ts`, `html.ts`, `heroImageData.ts` | 公開ページ表示確認（`public-pages-visual` パックが通過時は自動省略） | 必須 |
+| `server/src/releaseNotes.ts`, `CHANGELOG.md` | リリースノート確認（`public-pages-visual` の `/updates` 通過＋`CHANGELOG.md` 同期確認済みなら自動省略） | 必須 |
+| `USER_FACING_RELEASE_NOTE_PATHS`（`server/src/instructions.ts`, `skills/meal-logging/SKILL.md`, `mcp.ts`, `actions.ts`, `foodMatch.ts`, `foodTableData.ts`, `catalog.ts`, `nutrients.ts`, `referenceIntakes.ts`, `publicPages.ts`, `accountRoutes.ts`, `billingRoutes.ts`, `mcpGate.ts`, `oauth.ts`、`releaseNotes.ts` 未変更時） | リリースノート追記の確認（該当コミットに紐づくマージ済み PR がすべて `No-Release-Note` で免除確認済みなら自動 OK） | 必須 |
 | その他の `server/src/`（`releaseNotes.ts` および上記対象外のみ変更時） | リリースノート追記要否の確認（その他 `server/src/`） | 任意 |
 | `server/src/billing.ts`, `billingRoutes.ts`, `stripe.ts`, `mcpGate.ts` | 課金・Stripe 確認 | 必須 |
 | `server/src/oauth.ts`, `saasAuth.ts`, `google.ts`, `session.ts`, `turnstile.ts`, `accountRoutes.ts`, `access.ts` | 認証・アカウント確認 | 必須 |
-| `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認 | 必須 |
+| `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認（Cloudflare API で本番 Worker の必須シークレット名一覧が揃っていれば自動 OK） | 必須 |
 | `bun.lock` | 依存パッケージ更新確認 | 任意 |
 | `server/src/instructions.ts`, `mcp.ts`, `actions.ts`, `nutrients.ts`, `foodMatch.ts`, `skills/meal-logging/SKILL.md` | 評価パック `ai-workflow-eval`（Actions の `run_ai_eval: true` かつ `GEMINI_API_KEY` 設定時は `bun scripts/eval-auto.ts` で 8 シナリオ自動評価。`ai_eval_model` でモデル切替可。手順: [docs/ai-workflow-eval.md](ai-workflow-eval.md)） | 必須 |
 

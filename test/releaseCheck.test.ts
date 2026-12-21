@@ -6,14 +6,21 @@ import {
   buildRepoLinks,
   classifyActiveReleaseRun,
   computeVerdict,
+  evaluateChangelogSync,
   evaluateCiAndDevDeploy,
+  evaluateD1Migrations,
+  evaluateProductionSecrets,
+  evaluateReleaseNotesNeeded,
   evaluateSecurityAudit,
+  extractWranglerMetadata,
   extractWranglerTarget,
+  findDestructiveDdlPatterns,
   formatGithubOutputLines,
   formatJstTimestamp,
   formatMarkdownReport,
   formatPreflightSummaryMarkdown,
   formatSlackMessage,
+  isAppendOnlyUserMigrations,
   isGitSha,
   isSafeGitRef,
   isSafeRepo,
@@ -23,9 +30,11 @@ import {
   parseJsonc,
   parsePackResult,
   planReleasePreflight,
+  requiredProductionSecrets,
   resolveDocUrl,
   runHttpSmokeChecks,
   selectLatestProductionDeploySha,
+  stripSqlCommentsAndStrings,
   summarizeReport,
   type ActiveReleaseRun,
   type ReleaseCheckPackResult,
@@ -1417,5 +1426,267 @@ describe("formatPreflightSummaryMarkdown / formatGithubOutputLines", () => {
         action: "run",
       }),
     ).toBe("should_run=true\nbase_sha=\naction=run\n");
+  });
+});
+
+describe("automated release-check rules", () => {
+  it("evaluates CHANGELOG.md sync", () => {
+    expect(evaluateChangelogSync("same\n", "same\n").status).toBe("pass");
+    const fail = evaluateChangelogSync("old\n", "new\n");
+    expect(fail.status).toBe("fail");
+    expect(fail.detail).toContain("gen:changelog");
+  });
+
+  it("extracts wrangler metadata and checks required production secrets", () => {
+    const meta = extractWranglerMetadata({
+      name: "gomameshi",
+      d1_databases: [{ database_id: "prod-db", migrations_dir: "drizzle-control" }],
+      env: {
+        dev: {
+          d1_databases: [{ database_id: "dev-db", migrations_dir: "drizzle-control" }],
+        },
+      },
+    });
+    expect(meta).toEqual({
+      productionScriptName: "gomameshi",
+      productionD1: { databaseId: "prod-db", migrationsDir: "drizzle-control" },
+      devD1: { databaseId: "dev-db", migrationsDir: "drizzle-control" },
+    });
+
+    const saasReq = requiredProductionSecrets("saas");
+    expect(
+      evaluateProductionSecrets({
+        mode: "saas",
+        scriptName: "gomameshi",
+        presentSecretNames: [...saasReq.allOf],
+      }).status,
+    ).toBe("pass");
+
+    const missing = evaluateProductionSecrets({
+      mode: "saas",
+      scriptName: "gomameshi",
+      presentSecretNames: saasReq.allOf.slice(1),
+    });
+    expect(missing.status).toBe("fail");
+    expect(missing.detail).toContain("GOOGLE_CLIENT_ID");
+
+    expect(
+      evaluateProductionSecrets({
+        mode: "selfhost",
+        scriptName: "gomameshi",
+        presentSecretNames: ["ACCESS_ALLOWED_EMAILS"],
+      }).status,
+    ).toBe("pass");
+    expect(
+      evaluateProductionSecrets({
+        mode: "selfhost",
+        scriptName: "gomameshi",
+        presentSecretNames: [],
+      }).status,
+    ).toBe("fail");
+    expect(
+      evaluateProductionSecrets({
+        mode: "saas",
+        scriptName: "gomameshi",
+        presentSecretNames: null,
+        fetchError: "HTTP 403",
+      }).status,
+    ).toBe("manual");
+  });
+
+  it("strips SQL comments/strings, detects destructive DDL, and evaluates D1 migrations", () => {
+    const safeSql = `
+      -- DROP TABLE should be ignored in comment
+      /* DELETE FROM ignored */
+      CREATE TABLE foo (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'UPDATE me');
+    `;
+    expect(stripSqlCommentsAndStrings(safeSql)).not.toContain("DROP TABLE");
+    expect(findDestructiveDdlPatterns(safeSql)).toEqual([]);
+    expect(findDestructiveDdlPatterns("ALTER TABLE foo RENAME TO bar;")).toEqual([
+      "ALTER TABLE ... RENAME",
+    ]);
+    expect(findDestructiveDdlPatterns("DROP COLUMN x;")).toEqual(["DROP COLUMN"]);
+
+    expect(
+      evaluateD1Migrations({
+        changes: [{ status: "M", path: "drizzle-control/0001_initial.sql" }],
+        addedSqlByFile: {},
+        repoMigrationFiles: ["0001_initial.sql"],
+        devAppliedMigrations: ["0001_initial.sql"],
+      }).status,
+    ).toBe("fail");
+
+    expect(
+      evaluateD1Migrations({
+        changes: [{ status: "A", path: "drizzle-control/0005_new.sql" }],
+        addedSqlByFile: { "drizzle-control/0005_new.sql": safeSql },
+        repoMigrationFiles: ["0001_initial.sql", "0005_new.sql"],
+        devAppliedMigrations: ["0001_initial.sql"],
+      }).status,
+    ).toBe("fail");
+
+    expect(
+      evaluateD1Migrations({
+        changes: [{ status: "A", path: "drizzle-control/0005_new.sql" }],
+        addedSqlByFile: { "drizzle-control/0005_new.sql": "DROP TABLE legacy;" },
+        repoMigrationFiles: ["0001_initial.sql", "0005_new.sql"],
+        devAppliedMigrations: ["0001_initial.sql", "0005_new.sql"],
+      }).status,
+    ).toBe("manual");
+
+    expect(
+      evaluateD1Migrations({
+        changes: [{ status: "A", path: "drizzle-control/0005_new.sql" }],
+        addedSqlByFile: { "drizzle-control/0005_new.sql": safeSql },
+        repoMigrationFiles: ["0001_initial.sql", "0005_new.sql"],
+        devAppliedMigrations: ["0001_initial.sql", "0005_new.sql"],
+      }).status,
+    ).toBe("pass");
+
+    expect(
+      evaluateD1Migrations({
+        changes: [{ status: "A", path: "drizzle-control/0005_new.sql" }],
+        addedSqlByFile: {},
+        repoMigrationFiles: ["0005_new.sql"],
+        devAppliedMigrations: null,
+      }).status,
+    ).toBe("manual");
+  });
+
+  it("evaluates PR No-Release-Note exemptions for user-facing commits", () => {
+    const commitA = { sha: "a".repeat(40), shortSha: "aaaaaaa", subject: "refactor" };
+    const commitB = { sha: "b".repeat(40), shortSha: "bbbbbbb", subject: "feature" };
+
+    expect(
+      evaluateReleaseNotesNeeded({
+        userFacingCommits: [commitA],
+        prByCommitSha: {
+          [commitA.sha]: [
+            {
+              number: 120,
+              body: "No-Release-Note: 内部リファクタリングのみで利用者影響なし",
+              mergedAt: "2026-12-21T00:00:00Z",
+            },
+          ],
+        },
+      }).status,
+    ).toBe("pass");
+
+    expect(
+      evaluateReleaseNotesNeeded({
+        userFacingCommits: [commitA, commitB],
+        prByCommitSha: {
+          [commitA.sha]: [
+            {
+              number: 120,
+              body: "No-Release-Note: 内部リファクタリングのみで利用者影響なし",
+              mergedAt: "2026-12-21T00:00:00Z",
+            },
+          ],
+          [commitB.sha]: [{ number: 121, body: "普通の本文", mergedAt: "2026-12-21T01:00:00Z" }],
+        },
+      }).status,
+    ).toBe("manual");
+
+    expect(
+      evaluateReleaseNotesNeeded({
+        userFacingCommits: [commitA],
+        prByCommitSha: null,
+        apiError: "API error",
+      }).status,
+    ).toBe("manual");
+  });
+
+  it("detects strictly append-only USER_MIGRATIONS changes", () => {
+    const base = `const COLS = ["a"] as const;\nexport const USER_MIGRATIONS: UserMigration[] = [\n  { tag: "0001_init", statements: ["CREATE TABLE t (id INT)"] },\n];\n`;
+    const appended = `const COLS = ["a"] as const;\nexport const USER_MIGRATIONS: UserMigration[] = [\n  { tag: "0001_init", statements: ["CREATE TABLE t (id INT)"] },\n  { tag: "0002_add", statements: ["ALTER TABLE t ADD COLUMN b INT"] },\n];\n`;
+    const modified = `const COLS = ["a"] as const;\nexport const USER_MIGRATIONS: UserMigration[] = [\n  { tag: "0001_init", statements: ["CREATE TABLE t (id INTEGER)"] },\n];\n`;
+    const changedConst = `const COLS = ["a", "b"] as const;\nexport const USER_MIGRATIONS: UserMigration[] = [\n  { tag: "0001_init", statements: ["CREATE TABLE t (id INT)"] },\n];\n`;
+
+    expect(isAppendOnlyUserMigrations(base, appended)).toBe(true);
+    expect(isAppendOnlyUserMigrations(base, base)).toBe(true);
+    expect(isAppendOnlyUserMigrations(base, modified)).toBe(false);
+    expect(isAppendOnlyUserMigrations(base, changedConst)).toBe(false);
+    expect(isAppendOnlyUserMigrations("invalid", appended)).toBe(false);
+  });
+
+  it("suppresses public-pages and release-notes manual checks when visual pack passes and CHANGELOG syncs", () => {
+    const visualPass: ReleaseCheckPackResult = {
+      schemaVersion: RELEASE_CHECK_PACK_SCHEMA_VERSION,
+      packId: "public-pages-visual",
+      title: "公開ページ表示・リリースノート自動確認",
+      items: [
+        { id: "landing", title: "トップ", status: "pass" },
+        { id: "updates", title: "更新履歴", status: "pass" },
+      ],
+    };
+
+    const itemsAllAuto = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/publicPages.ts", "server/src/releaseNotes.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [visualPass],
+      origin: "https://dev.example.app",
+      latestReleaseId: "2026-12-21",
+      changelogSynced: true,
+    });
+    expect(itemsAllAuto.find((i) => i.id === "config.public-pages-and-notes")).toBeUndefined();
+    expect(itemsAllAuto.find((i) => i.id === "config.public-pages")).toBeUndefined();
+    expect(itemsAllAuto.find((i) => i.id === "config.release-notes")).toBeUndefined();
+
+    // Without changelog sync, only release-notes manual stays.
+    const itemsNoSync = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/publicPages.ts", "server/src/releaseNotes.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [visualPass],
+      origin: "https://dev.example.app",
+      latestReleaseId: "2026-12-21",
+      changelogSynced: false,
+    });
+    expect(itemsNoSync.find((i) => i.id === "config.public-pages")).toBeUndefined();
+    expect(itemsNoSync.find((i) => i.id === "config.release-notes")?.status).toBe("manual");
+
+    // Without visual pack, combined manual item stays (backward compatible).
+    const itemsLegacy = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/publicPages.ts", "server/src/releaseNotes.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [],
+      origin: "https://dev.example.app",
+      latestReleaseId: "2026-12-21",
+      changelogSynced: true,
+    });
+    expect(itemsLegacy.find((i) => i.id === "config.public-pages-and-notes")?.status).toBe(
+      "manual",
+    );
+  });
+
+  it("auto-passes dev-mcp-smoke for append-only userMigrations when CI and eval pack pass", () => {
+    const evalPass = makePack();
+    const autoItems = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/userMigrations.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [evalPass],
+      ciPassed: true,
+      userMigrationsAppendOnly: true,
+    });
+    expect(autoItems.find((i) => i.id === "pack.dev-mcp-smoke")?.status).toBe("pass");
+
+    const manualItems = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/userMigrations.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [evalPass],
+      ciPassed: true,
+      userMigrationsAppendOnly: false,
+    });
+    expect(manualItems.find((i) => i.id === "pack.dev-mcp-smoke")?.status).toBe("manual");
   });
 });

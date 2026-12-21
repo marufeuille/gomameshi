@@ -19,19 +19,30 @@
 //   GITHUB_RUN_ID                  Used to build runUrl in Actions
 //   GITHUB_STEP_SUMMARY            Optional path to append Markdown summary
 
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { RELEASE_NOTES, releasesForMode } from "../server/src/releaseNotes";
+import {
+  RELEASE_NOTES,
+  releasesForMode,
+  renderChangelogMarkdown,
+} from "../server/src/releaseNotes";
 import { postSlackWebhook } from "./dependabotTriage";
 import {
   buildPostManualChecks,
   buildPreDiffAndPackChecks,
+  evaluateChangelogSync,
   evaluateCiAndDevDeploy,
+  evaluateD1Migrations,
+  evaluateProductionSecrets,
+  evaluateReleaseNotesNeeded,
   evaluateSecurityAudit,
+  extractWranglerMetadata,
   extractWranglerTarget,
   formatMarkdownReport,
   formatSlackMessage,
+  isAppendOnlyUserMigrations,
   isSafeGitRef,
+  matchesTrigger,
   normalizeOrigin,
   parseJsonc,
   parsePackResult,
@@ -40,7 +51,9 @@ import {
   type CheckAppMode,
   type CheckEnvironment,
   type CheckPhase,
+  type CommitPullRequestInfo,
   type CommitSummary,
+  type D1MigrationChange,
   type LoadedPackMeta,
   type ReleaseCheckItem,
   type ReleaseCheckPackResult,
@@ -49,11 +62,19 @@ import {
 } from "./releaseCheck";
 import {
   detectLatestProductionDeploySha,
+  fetchMergedPrsForCommit,
   fetchWorkflowJobs,
   ghEnv,
   runCmd,
   type RawWorkflowRun,
 } from "./releaseGithub";
+import {
+  D1_MIGRATION_PATHS,
+  RELEASE_NOTES_PATH,
+  USER_FACING_RELEASE_NOTE_PATHS,
+  USER_MIGRATION_PATH,
+  WRANGLER_CONFIG_PATHS,
+} from "./sensitivePaths";
 
 const USAGE = `usage: bun scripts/release-check.ts [options]
 
@@ -398,11 +419,147 @@ function loadPackFiles(paths: readonly string[]): ReleaseCheckPackResult[] {
   return results;
 }
 
+async function fetchProductionSecretNames(
+  accountId: string,
+  token: string,
+  scriptName: string,
+): Promise<{ names: string[] | null; error: string | null }> {
+  try {
+    const res = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/secrets`,
+      {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    const body = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      result?: Array<{ name?: unknown }>;
+      errors?: Array<{ code?: unknown; message?: unknown }>;
+    } | null;
+    if (!res.ok || body?.success === false || !Array.isArray(body?.result)) {
+      const errText = (body?.errors ?? [])
+        .map((e) => `${String(e.code ?? "")}: ${String(e.message ?? "")}`)
+        .join("; ");
+      return {
+        names: null,
+        error: `Cloudflare API HTTP ${res.status}${errText ? ` (${errText})` : ""}`,
+      };
+    }
+    const names = body.result
+      .map((entry) => (typeof entry?.name === "string" ? entry.name.trim() : ""))
+      .filter(Boolean);
+    return { names, error: null };
+  } catch (e) {
+    return {
+      names: null,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+async function fetchDevAppliedD1Migrations(
+  accountId: string,
+  token: string,
+  databaseId: string,
+): Promise<{ applied: string[] | null; error: string | null }> {
+  try {
+    const res = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(databaseId)}/query`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          sql: "SELECT name FROM d1_migrations ORDER BY id ASC",
+        }),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    const body = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      result?: Array<{ results?: Array<{ name?: unknown }> }>;
+      errors?: Array<{ code?: unknown; message?: unknown }>;
+    } | null;
+    if (!res.ok || body?.success === false || !Array.isArray(body?.result)) {
+      const errText = (body?.errors ?? [])
+        .map((e) => `${String(e.code ?? "")}: ${String(e.message ?? "")}`)
+        .join("; ");
+      return {
+        applied: null,
+        error: `Cloudflare D1 API HTTP ${res.status}${errText ? ` (${errText})` : ""}`,
+      };
+    }
+    const rows = body.result[0]?.results;
+    if (!Array.isArray(rows)) {
+      return { applied: null, error: "Cloudflare D1 API response missing results" };
+    }
+    const applied = rows
+      .map((r) => (typeof r?.name === "string" ? r.name.trim() : ""))
+      .filter(Boolean);
+    return { applied, error: null };
+  } catch (e) {
+    return {
+      applied: null,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+function listFilesInCommit(sha: string): string[] | null {
+  const res = runCmd([
+    "git",
+    "diff-tree",
+    "--no-commit-id",
+    "--name-only",
+    "-r",
+    "--root",
+    sha,
+  ]);
+  if (!res.ok) return null;
+  return res.stdout.trim().split("\n").filter(Boolean);
+}
+
+function readGitFileAtRef(ref: string, filePath: string): string | null {
+  const res = runCmd(["git", "show", `${ref}:${filePath}`]);
+  if (!res.ok) return null;
+  return res.stdout;
+}
+
+function parseD1MigrationChanges(baseSha: string, headSha: string): D1MigrationChange[] | null {
+  const res = runCmd([
+    "git",
+    "diff",
+    "--name-status",
+    `${baseSha}..${headSha}`,
+    "--",
+    "drizzle-control/",
+  ]);
+  if (!res.ok) return null;
+  const changes: D1MigrationChange[] = [];
+  for (const line of res.stdout.trim().split("\n").filter(Boolean)) {
+    const parts = line.split("\t");
+    const status = parts[0]?.trim() ?? "";
+    const filePath = parts[parts.length - 1]?.trim() ?? "";
+    if (status && filePath) {
+      changes.push({ status, path: filePath });
+    }
+  }
+  return changes;
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
 
   const wranglerRaw = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
-  const wranglerTarget = extractWranglerTarget(parseJsonc(wranglerRaw), args.env);
+  const wranglerConfig = parseJsonc(wranglerRaw);
+  const wranglerTarget = extractWranglerTarget(wranglerConfig, args.env);
+  const wranglerMeta = extractWranglerMetadata(wranglerConfig);
   const mode: CheckAppMode = args.mode ?? wranglerTarget.mode;
   const origin = args.url ? normalizeOrigin(args.url) : wranglerTarget.origin;
   const resourceUrl = args.url
@@ -526,6 +683,7 @@ async function main(): Promise<void> {
       }
     }
 
+    let ciPassed = false;
     if (!args.skipCi && repo && headSha) {
       let ciRun = fetchPushCiForHead(repo, headSha);
       if (args.waitCiSeconds > 0) {
@@ -542,7 +700,9 @@ async function main(): Promise<void> {
           ciRun = fetchPushCiForHead(repo, headSha);
         }
       }
-      items.push(evaluateCiAndDevDeploy(ciRun, headSha.slice(0, 7)));
+      const ciItem = evaluateCiAndDevDeploy(ciRun, headSha.slice(0, 7));
+      ciPassed = ciItem.status === "pass";
+      items.push(ciItem);
       const audit = fetchSecurityAudit(repo, headSha);
       items.push(evaluateSecurityAudit(audit.run, audit.matchedHead));
     } else if (args.skipCi) {
@@ -574,6 +734,152 @@ async function main(): Promise<void> {
       items.push(...httpItems);
     }
 
+    let changelogSynced = false;
+    try {
+      const changelogPath = new URL("../CHANGELOG.md", import.meta.url);
+      const actualChangelog = readFileSync(changelogPath, "utf8");
+      const expectedChangelog = renderChangelogMarkdown();
+      const changelogItem = evaluateChangelogSync(actualChangelog, expectedChangelog);
+      changelogSynced = changelogItem.status === "pass";
+      items.push(changelogItem);
+    } catch (e) {
+      items.push({
+        id: "config.changelog-sync",
+        title: "CHANGELOG.md と releaseNotes.ts の同期確認",
+        category: "config",
+        status: "fail",
+        required: true,
+        detail: `CHANGELOG.md の読込失敗: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+
+    const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim() || "";
+    const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || "";
+    const hasCfApi = Boolean(cfToken && cfAccountId);
+
+    let productionSecretsResult: ReleaseCheckItem | null = null;
+    if (
+      hasDiff &&
+      changedFiles.some((f) => WRANGLER_CONFIG_PATHS.some((t) => matchesTrigger(f, t)))
+    ) {
+      const scriptName = wranglerMeta.productionScriptName;
+      if (hasCfApi && scriptName) {
+        const fetched = await fetchProductionSecretNames(cfAccountId, cfToken, scriptName);
+        productionSecretsResult = evaluateProductionSecrets({
+          mode,
+          scriptName,
+          presentSecretNames: fetched.names,
+          fetchError: fetched.error,
+        });
+      } else {
+        productionSecretsResult = evaluateProductionSecrets({
+          mode,
+          scriptName,
+          presentSecretNames: null,
+        });
+      }
+    }
+
+    let d1MigrationsResult: ReleaseCheckItem | null = null;
+    if (
+      hasDiff &&
+      baseSha &&
+      headSha &&
+      changedFiles.some((f) => D1_MIGRATION_PATHS.some((t) => matchesTrigger(f, t)))
+    ) {
+      const changes = parseD1MigrationChanges(baseSha, headSha);
+      if (changes) {
+        const addedSqlByFile: Record<string, string> = {};
+        for (const change of changes) {
+          if (change.status.startsWith("A") && change.path.toLowerCase().endsWith(".sql")) {
+            const sql = readGitFileAtRef(headSha, change.path);
+            if (sql !== null) addedSqlByFile[change.path] = sql;
+          }
+        }
+        const migDir = path.resolve(
+          path.dirname(new URL(import.meta.url).pathname),
+          "..",
+          wranglerMeta.devD1.migrationsDir ?? "drizzle-control",
+        );
+        let repoMigrationFiles: string[] = [];
+        try {
+          repoMigrationFiles = readdirSync(migDir)
+            .filter((name) => name.toLowerCase().endsWith(".sql"))
+            .sort();
+        } catch {
+          repoMigrationFiles = [];
+        }
+        const devDbId = wranglerMeta.devD1.databaseId;
+        if (hasCfApi && devDbId) {
+          const fetched = await fetchDevAppliedD1Migrations(cfAccountId, cfToken, devDbId);
+          d1MigrationsResult = evaluateD1Migrations({
+            changes,
+            addedSqlByFile,
+            repoMigrationFiles,
+            devAppliedMigrations: fetched.applied,
+            fetchError: fetched.error,
+          });
+        } else {
+          d1MigrationsResult = evaluateD1Migrations({
+            changes,
+            addedSqlByFile,
+            repoMigrationFiles,
+            devAppliedMigrations: null,
+          });
+        }
+      }
+    }
+
+    let releaseNotesNeededResult: ReleaseCheckItem | null = null;
+    const hasUserFacingChange = changedFiles.some((f) =>
+      USER_FACING_RELEASE_NOTE_PATHS.some((t) => matchesTrigger(f, t)),
+    );
+    const hasReleaseNotesChange = changedFiles.some((f) =>
+      matchesTrigger(f, RELEASE_NOTES_PATH),
+    );
+    if (
+      hasDiff &&
+      hasUserFacingChange &&
+      !hasReleaseNotesChange &&
+      !args.skipCi &&
+      repo &&
+      baseSha &&
+      headSha
+    ) {
+      const userFacingCommits = commits.filter((c) => {
+        const files = listFilesInCommit(c.sha);
+        if (!files) return true;
+        return files.some((f) =>
+          USER_FACING_RELEASE_NOTE_PATHS.some((t) => matchesTrigger(f, t)),
+        );
+      });
+      try {
+        const prByCommitSha: Record<string, readonly CommitPullRequestInfo[]> = {};
+        for (const c of userFacingCommits) {
+          prByCommitSha[c.sha] = fetchMergedPrsForCommit(repo, c.sha);
+        }
+        releaseNotesNeededResult = evaluateReleaseNotesNeeded({
+          userFacingCommits,
+          prByCommitSha,
+        });
+      } catch (e) {
+        releaseNotesNeededResult = evaluateReleaseNotesNeeded({
+          userFacingCommits,
+          prByCommitSha: null,
+          apiError: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+
+    let userMigrationsAppendOnly = false;
+    if (hasDiff && baseSha && headSha && changedFiles.includes(USER_MIGRATION_PATH)) {
+      const baseSrc = readGitFileAtRef(baseSha, USER_MIGRATION_PATH);
+      const headSrc = readGitFileAtRef(headSha, USER_MIGRATION_PATH);
+      if (baseSrc !== null && headSrc !== null) {
+        userMigrationsAppendOnly = isAppendOnlyUserMigrations(baseSrc, headSrc);
+      }
+    }
+
     try {
       const diffAndPackItems = buildPreDiffAndPackChecks({
         changedFiles,
@@ -583,6 +889,12 @@ async function main(): Promise<void> {
         packResults,
         origin,
         latestReleaseId,
+        changelogSynced,
+        productionSecretsResult,
+        d1MigrationsResult,
+        releaseNotesNeededResult,
+        userMigrationsAppendOnly,
+        ciPassed,
       });
       items.push(...diffAndPackItems);
     } catch (e) {

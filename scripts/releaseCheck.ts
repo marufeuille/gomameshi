@@ -5,6 +5,7 @@
 // CLI runner and the Vitest suite (which runs inside Cloudflare Workers) can
 // import and test it directly.
 
+import { parseNoReleaseNoteReason } from "./releaseNotesCheck";
 import {
   AUTH_PATHS,
   BILLING_PATHS,
@@ -582,6 +583,12 @@ export function buildPreDiffAndPackChecks(params: {
   readonly packResults: readonly ReleaseCheckPackResult[];
   readonly origin?: string;
   readonly latestReleaseId?: string | null;
+  readonly changelogSynced?: boolean;
+  readonly productionSecretsResult?: ReleaseCheckItem | null;
+  readonly d1MigrationsResult?: ReleaseCheckItem | null;
+  readonly releaseNotesNeededResult?: ReleaseCheckItem | null;
+  readonly userMigrationsAppendOnly?: boolean;
+  readonly ciPassed?: boolean;
 }): ReleaseCheckItem[] {
   const knownPacks = new Map(RELEASE_CHECK_PACKS.map((p) => [p.id, p]));
   for (const id of params.includePacks) {
@@ -598,6 +605,26 @@ export function buildPreDiffAndPackChecks(params: {
     resultMap.set(packResult.packId, packResult);
   }
 
+  const visualPack = resultMap.get("public-pages-visual");
+  const visualAllPassed =
+    visualPack !== undefined &&
+    visualPack.items.some((item) => item.status === "pass") &&
+    visualPack.items.every(
+      (item) => item.status === "pass" || item.status === "skip",
+    );
+  const visualHasFail =
+    visualPack !== undefined &&
+    visualPack.items.some((item) => item.status === "fail");
+  const updatesVisualItem = visualPack?.items.find((item) => item.id === "updates");
+  const updatesVisualPassed = updatesVisualItem?.status === "pass";
+  const updatesVisualFailed = updatesVisualItem?.status === "fail";
+  const publicPagesAutoHandled =
+    visualPack !== undefined && (visualAllPassed || visualHasFail);
+  const releaseNotesAutoHandled =
+    visualPack !== undefined &&
+    ((updatesVisualPassed && params.changelogSynced === true) ||
+      updatesVisualFailed);
+
   const items: ReleaseCheckItem[] = [];
 
   if (params.hasDiff) {
@@ -610,7 +637,10 @@ export function buildPreDiffAndPackChecks(params: {
       ? findMatchedFiles(params.changedFiles, releaseNotesRule.triggers)
       : [];
     const combinePagesAndNotes =
-      publicPagesMatched.length > 0 && releaseNotesMatched.length > 0;
+      publicPagesMatched.length > 0 &&
+      releaseNotesMatched.length > 0 &&
+      !publicPagesAutoHandled &&
+      !releaseNotesAutoHandled;
     const latestNoteText = params.latestReleaseId
       ? `最新項目 \`${params.latestReleaseId}\` の表示と文言を確認`
       : "最新項目の表示と文言を確認";
@@ -650,12 +680,35 @@ export function buildPreDiffAndPackChecks(params: {
         continue;
       }
 
+      if (rule.id === "config.public-pages" && publicPagesAutoHandled) {
+        continue;
+      }
+      if (rule.id === "config.release-notes" && releaseNotesAutoHandled) {
+        continue;
+      }
+
       const matched = findMatchedFiles(params.changedFiles, rule.triggers);
       if (matched.length === 0) continue;
       if (
         rule.excludeIfChanged &&
         findMatchedFiles(params.changedFiles, rule.excludeIfChanged).length > 0
       ) {
+        continue;
+      }
+
+      if (rule.id === "config.wrangler-secrets" && params.productionSecretsResult) {
+        items.push(params.productionSecretsResult);
+        continue;
+      }
+      if (rule.id === "config.d1-migrations" && params.d1MigrationsResult) {
+        items.push(params.d1MigrationsResult);
+        continue;
+      }
+      if (
+        rule.id === "config.release-notes-needed" &&
+        params.releaseNotesNeededResult
+      ) {
+        items.push(params.releaseNotesNeededResult);
         continue;
       }
 
@@ -785,16 +838,28 @@ export function buildPreDiffAndPackChecks(params: {
       );
     const hasUserDbMigration = params.changedFiles.includes(USER_MIGRATION_PATH);
     if (evalAllPassed && hasUserDbMigration) {
-      items.push({
-        id: "pack.dev-mcp-smoke",
-        title: "dev の既存アカウントで 1 回試す（DB 移行確認）",
-        category: "pack",
-        status: "manual",
-        required: true,
-        okCriteria: "dev の既存アカウントで食事記録・一覧がエラーなく返れば OK",
-        detail:
-          `${USER_MIGRATION_PATH} に変更あり（自動評価パックは新規 DB で通過済み。dev の既存アカウントでも 1 回確認）`,
-      });
+      if (params.ciPassed === true && params.userMigrationsAppendOnly === true) {
+        items.push({
+          id: "pack.dev-mcp-smoke",
+          title: "既存アカウント DB 移行確認（自動）",
+          category: "pack",
+          status: "pass",
+          required: true,
+          detail:
+            "既存アカウント移行テスト（test/userDb.test.ts）＋AI 評価パック通過済み・追記のみ",
+        });
+      } else {
+        items.push({
+          id: "pack.dev-mcp-smoke",
+          title: "dev の既存アカウントで 1 回試す（DB 移行確認）",
+          category: "pack",
+          status: "manual",
+          required: true,
+          okCriteria: "dev の既存アカウントで食事記録・一覧がエラーなく返れば OK",
+          detail:
+            `${USER_MIGRATION_PATH} に変更あり（自動評価パックは新規 DB で通過済み。dev の既存アカウントでも 1 回確認）`,
+        });
+      }
     } else if (!evalAllPassed) {
       const okCriteria = hasUserDbMigration
         ? "dev の既存アカウントで食事記録・一覧がエラーなく返れば OK（DB 移行確認を兼ねる）"
@@ -2458,4 +2523,454 @@ export function formatGithubOutputLines(values: {
     `action=${values.action}`,
     "",
   ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Automated release-check helpers (CHANGELOG sync, Wrangler secrets,
+// D1 migrations, PR release-notes exemptions, append-only UserDb migrations)
+
+export function evaluateChangelogSync(
+  actualChangelog: string,
+  expectedChangelog: string,
+): ReleaseCheckItem {
+  const ok = actualChangelog === expectedChangelog;
+  return {
+    id: "config.changelog-sync",
+    title: "CHANGELOG.md と releaseNotes.ts の同期確認",
+    category: "config",
+    status: ok ? "pass" : "fail",
+    required: true,
+    detail: ok
+      ? "CHANGELOG.md は server/src/releaseNotes.ts から生成された内容と一致"
+      : "CHANGELOG.md が server/src/releaseNotes.ts と不一致です（bun run gen:changelog を実行してください）",
+  };
+}
+
+export interface WranglerD1Info {
+  readonly databaseId: string | null;
+  readonly migrationsDir: string | null;
+}
+
+export interface WranglerMetadata {
+  readonly productionScriptName: string | null;
+  readonly productionD1: WranglerD1Info;
+  readonly devD1: WranglerD1Info;
+}
+
+function readFirstD1(section: Record<string, unknown> | null): WranglerD1Info {
+  if (!section || !Array.isArray(section.d1_databases)) {
+    return { databaseId: null, migrationsDir: null };
+  }
+  const first = section.d1_databases[0];
+  if (!isPlainObject(first)) {
+    return { databaseId: null, migrationsDir: null };
+  }
+  return {
+    databaseId:
+      typeof first.database_id === "string" && first.database_id.trim()
+        ? first.database_id.trim()
+        : null,
+    migrationsDir:
+      typeof first.migrations_dir === "string" && first.migrations_dir.trim()
+        ? first.migrations_dir.trim()
+        : null,
+  };
+}
+
+export function extractWranglerMetadata(config: unknown): WranglerMetadata {
+  if (!isPlainObject(config)) {
+    return {
+      productionScriptName: null,
+      productionD1: { databaseId: null, migrationsDir: null },
+      devD1: { databaseId: null, migrationsDir: null },
+    };
+  }
+  const envBlock = isPlainObject(config.env) ? config.env : null;
+  const devSection = envBlock && isPlainObject(envBlock.dev) ? envBlock.dev : null;
+  const rawName = typeof config.name === "string" ? config.name.trim() : "";
+  return {
+    productionScriptName: rawName || null,
+    productionD1: readFirstD1(config),
+    devD1: readFirstD1(devSection),
+  };
+}
+
+export interface RequiredSecretsSpec {
+  readonly allOf: readonly string[];
+  readonly anyOfGroups: readonly (readonly string[])[];
+}
+
+export function requiredProductionSecrets(mode: CheckAppMode): RequiredSecretsSpec {
+  if (mode === "saas") {
+    return {
+      allOf: [
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "SESSION_SECRET",
+        "TRIAL_HASH_PEPPER",
+        "TURNSTILE_SITE_KEY",
+        "TURNSTILE_SECRET_KEY",
+        "STRIPE_SECRET_KEY",
+        "STRIPE_WEBHOOK_SECRET",
+        "STRIPE_PRICE_ID",
+        "PLAN_MONTHLY_YEN",
+      ],
+      anyOfGroups: [],
+    };
+  }
+  return {
+    allOf: [],
+    anyOfGroups: [["ACCESS_ALLOWED_EMAILS", "ACCESS_ALLOWED_SUBS"]],
+  };
+}
+
+export function evaluateProductionSecrets(params: {
+  readonly mode: CheckAppMode;
+  readonly scriptName: string | null;
+  readonly presentSecretNames: readonly string[] | null;
+  readonly fetchError?: string | null;
+}): ReleaseCheckItem {
+  const title = "設定・シークレット確認";
+  if (params.fetchError || params.presentSecretNames === null) {
+    const reason = params.fetchError
+      ? `取得失敗のため手動確認（${params.fetchError}）`
+      : "Cloudflare API 認証情報未設定のため手動確認";
+    return {
+      id: "config.wrangler-secrets",
+      title,
+      category: "config",
+      status: "manual",
+      required: true,
+      okCriteria: "本番 Worker に必要な環境変数・Secrets が揃っていれば OK",
+      detail: reason,
+    };
+  }
+
+  const present = new Set(params.presentSecretNames);
+  const spec = requiredProductionSecrets(params.mode);
+  const missing: string[] = [];
+  for (const name of spec.allOf) {
+    if (!present.has(name)) missing.push(name);
+  }
+  for (const group of spec.anyOfGroups) {
+    if (!group.some((name) => present.has(name))) {
+      missing.push(`(${group.join(" または ")})`);
+    }
+  }
+
+  const label = params.scriptName ?? "production";
+  if (missing.length > 0) {
+    return {
+      id: "config.wrangler-secrets",
+      title,
+      category: "config",
+      status: "fail",
+      required: true,
+      detail: `本番 Worker (${label}) に必須シークレットが不足: ${missing.join(", ")}`,
+    };
+  }
+
+  const requiredCount = spec.allOf.length + spec.anyOfGroups.length;
+  return {
+    id: "config.wrangler-secrets",
+    title,
+    category: "config",
+    status: "pass",
+    required: true,
+    detail: `本番 Worker (${label}) の必須シークレット ${requiredCount} 件を確認済み`,
+  };
+}
+
+/**
+ * Replaces SQL comments (`-- ...`, `/* ... *\/`) and single-quoted string
+ * literals (`'...'`) with spaces so keyword scanning avoids false positives.
+ */
+export function stripSqlCommentsAndStrings(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i] ?? "";
+    const next = sql[i + 1] ?? "";
+    if (ch === "-" && next === "-") {
+      while (i < sql.length && sql[i] !== "\n") i++;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+const DESTRUCTIVE_DDL_CHECKS: readonly { readonly label: string; readonly pattern: RegExp }[] = [
+  { label: "DROP TABLE", pattern: /\bDROP\s+TABLE\b/i },
+  { label: "DROP INDEX", pattern: /\bDROP\s+INDEX\b/i },
+  { label: "DROP VIEW", pattern: /\bDROP\s+VIEW\b/i },
+  { label: "DROP TRIGGER", pattern: /\bDROP\s+TRIGGER\b/i },
+  { label: "DROP COLUMN", pattern: /\bDROP\s+COLUMN\b/i },
+  { label: "ALTER TABLE ... RENAME", pattern: /\bALTER\s+TABLE\b[\s\S]*?\bRENAME\b/i },
+  { label: "DELETE FROM", pattern: /\bDELETE\s+FROM\b/i },
+  { label: "UPDATE", pattern: /\bUPDATE\b/i },
+  { label: "REPLACE INTO", pattern: /\bREPLACE\s+INTO\b/i },
+];
+
+export function findDestructiveDdlPatterns(sql: string): string[] {
+  const cleaned = stripSqlCommentsAndStrings(sql);
+  const found: string[] = [];
+  for (const check of DESTRUCTIVE_DDL_CHECKS) {
+    if (check.pattern.test(cleaned)) {
+      found.push(check.label);
+    }
+  }
+  return found;
+}
+
+export interface D1MigrationChange {
+  readonly status: string;
+  readonly path: string;
+}
+
+export function evaluateD1Migrations(params: {
+  readonly changes: readonly D1MigrationChange[];
+  readonly addedSqlByFile: Readonly<Record<string, string>>;
+  readonly repoMigrationFiles: readonly string[];
+  readonly devAppliedMigrations: readonly string[] | null;
+  readonly fetchError?: string | null;
+}): ReleaseCheckItem {
+  const title = "管理用 D1 マイグレーション確認";
+
+  const mutated = params.changes.filter(
+    (c) => !c.status.startsWith("A") && c.path.toLowerCase().endsWith(".sql"),
+  );
+  if (mutated.length > 0) {
+    return {
+      id: "config.d1-migrations",
+      title,
+      category: "config",
+      status: "fail",
+      required: true,
+      detail: `既存マイグレーション SQL の改変・削除・リネームを検出: ${mutated.map((m) => `${m.status} ${m.path}`).join(", ")}`,
+    };
+  }
+
+  if (params.fetchError || params.devAppliedMigrations === null) {
+    const reason = params.fetchError
+      ? `dev 適用状況の取得失敗のため手動確認（${params.fetchError}）`
+      : "Cloudflare API 認証情報未設定のため dev 適用状況を手動確認";
+    return {
+      id: "config.d1-migrations",
+      title,
+      category: "config",
+      status: "manual",
+      required: true,
+      okCriteria: "dev で D1 マイグレーション適用済みで問題なければ OK（本番ロールバック不可）",
+      detail: reason,
+    };
+  }
+
+  const applied = new Set(params.devAppliedMigrations);
+  const unapplied = params.repoMigrationFiles.filter((file) => !applied.has(file));
+  if (unapplied.length > 0) {
+    return {
+      id: "config.d1-migrations",
+      title,
+      category: "config",
+      status: "fail",
+      required: true,
+      detail: `dev に未適用の D1 マイグレーションがあります: ${unapplied.join(", ")}`,
+    };
+  }
+
+  const destructiveHits: string[] = [];
+  for (const [file, sql] of Object.entries(params.addedSqlByFile)) {
+    const hits = findDestructiveDdlPatterns(sql);
+    if (hits.length > 0) {
+      destructiveHits.push(`${file} (${hits.join(", ")})`);
+    }
+  }
+  if (destructiveHits.length > 0) {
+    return {
+      id: "config.d1-migrations",
+      title,
+      category: "config",
+      status: "manual",
+      required: true,
+      okCriteria:
+        "dev 適用済みだが不可逆/破壊的 SQL を含むため、本番ロールバック不可の前提を確認できれば OK",
+      detail: `破壊的/更新 SQL を検出: ${destructiveHits.join(" / ")}`,
+    };
+  }
+
+  const addedCount = params.changes.filter(
+    (c) => c.status.startsWith("A") && c.path.toLowerCase().endsWith(".sql"),
+  ).length;
+  return {
+    id: "config.d1-migrations",
+    title,
+    category: "config",
+    status: "pass",
+    required: true,
+    detail: `dev 適用済み・追加的 DDL のみ（新規 ${addedCount} 件）`,
+  };
+}
+
+export interface CommitPullRequestInfo {
+  readonly number: number;
+  readonly body: string | null;
+  readonly mergedAt: string | null;
+}
+
+export function evaluateReleaseNotesNeeded(params: {
+  readonly userFacingCommits: readonly CommitSummary[];
+  readonly prByCommitSha: Readonly<Record<string, readonly CommitPullRequestInfo[]>> | null;
+  readonly apiError?: string | null;
+}): ReleaseCheckItem {
+  const title = "リリースノート追記の確認（利用者向け変更あり）";
+  const okCriteria =
+    "利用者から見える変更があれば server/src/releaseNotes.ts に追記済み（内部変更のみなら不要と判断できれば OK）";
+
+  if (params.apiError || params.prByCommitSha === null) {
+    return {
+      id: "config.release-notes-needed",
+      title,
+      category: "config",
+      status: "manual",
+      required: true,
+      okCriteria,
+      detail: params.apiError
+        ? `PR 免除状況の確認失敗のため手動確認（${params.apiError}）`
+        : "PR 免除状況を取得できなかったため手動確認",
+    };
+  }
+
+  if (params.userFacingCommits.length === 0) {
+    return {
+      id: "config.release-notes-needed",
+      title,
+      category: "config",
+      status: "manual",
+      required: true,
+      okCriteria,
+      detail: "対象コミットを特定できなかったため手動確認",
+    };
+  }
+
+  const exemptPrNumbers = new Set<number>();
+  const unexempted: string[] = [];
+
+  for (const commit of params.userFacingCommits) {
+    const prs = (params.prByCommitSha[commit.sha] ?? []).filter(
+      (pr) => pr.mergedAt !== null && pr.mergedAt.trim().length > 0,
+    );
+    const exemptPr = prs.find((pr) => parseNoReleaseNoteReason(pr.body ?? "").found);
+    if (exemptPr) {
+      exemptPrNumbers.add(exemptPr.number);
+    } else if (prs.length > 0) {
+      unexempted.push(`${commit.shortSha} (PR #${prs.map((p) => p.number).join("/#")})`);
+    } else {
+      unexempted.push(commit.shortSha);
+    }
+  }
+
+  if (unexempted.length > 0) {
+    return {
+      id: "config.release-notes-needed",
+      title,
+      category: "config",
+      status: "manual",
+      required: true,
+      okCriteria,
+      detail: `No-Release-Note 免除が確認できない変更あり: ${unexempted.join(", ")}`,
+    };
+  }
+
+  const prList = Array.from(exemptPrNumbers)
+    .sort((a, b) => a - b)
+    .map((n) => `#${n}`)
+    .join(", ");
+  return {
+    id: "config.release-notes-needed",
+    title,
+    category: "config",
+    status: "pass",
+    required: true,
+    detail: `対象 PR ${prList} はすべて No-Release-Note で免除確認済み`,
+  };
+}
+
+function extractUserMigrationsArrayInner(source: string): string | null {
+  const declIdx = source.indexOf("export const USER_MIGRATIONS");
+  if (declIdx === -1) return null;
+  const assignIdx = source.indexOf("=", declIdx);
+  if (assignIdx === -1) return null;
+  const openIdx = source.indexOf("[", assignIdx);
+  if (openIdx === -1) return null;
+  // Match the closing `];` on its own line (as used in server/src/userMigrations.ts).
+  const closeMatch = /\n\];/.exec(source.slice(openIdx));
+  if (!closeMatch || closeMatch.index === undefined) return null;
+  return source.slice(openIdx + 1, openIdx + closeMatch.index);
+}
+
+function extractConstPrefixBeforeMigrations(source: string): string | null {
+  const idx = source.indexOf("export const USER_MIGRATIONS");
+  if (idx === -1) return null;
+  return source.slice(0, idx).replace(/\r\n/g, "\n").trim();
+}
+
+function normalizeMigrationArrayBody(raw: string): string {
+  return raw.replace(/\r\n/g, "\n").trim().replace(/,+\s*$/, "");
+}
+
+/**
+ * Returns true strictly when `headSource` keeps everything before
+ * `USER_MIGRATIONS` and every existing entry inside `USER_MIGRATIONS`
+ * byte-for-byte identical, only appending new entries at the end (fail-closed).
+ */
+export function isAppendOnlyUserMigrations(
+  baseSource: string,
+  headSource: string,
+): boolean {
+  const basePrefix = extractConstPrefixBeforeMigrations(baseSource);
+  const headPrefix = extractConstPrefixBeforeMigrations(headSource);
+  if (basePrefix === null || headPrefix === null || basePrefix !== headPrefix) {
+    return false;
+  }
+
+  const baseInner = extractUserMigrationsArrayInner(baseSource);
+  const headInner = extractUserMigrationsArrayInner(headSource);
+  if (baseInner === null || headInner === null) {
+    return false;
+  }
+
+  const baseNorm = normalizeMigrationArrayBody(baseInner);
+  const headNorm = normalizeMigrationArrayBody(headInner);
+  if (!baseNorm || !headNorm) return false;
+  if (headNorm === baseNorm) return true;
+  if (!headNorm.startsWith(baseNorm)) return false;
+
+  const tail = headNorm.slice(baseNorm.length).trimStart();
+  return tail.startsWith(",");
 }

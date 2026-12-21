@@ -204,9 +204,34 @@ jobs:
             echo "::notice::AI workflow eval skipped (run_ai_eval=$RUN_AI_EVAL)."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Check public pages visual check availability
+        id: pages_visual
+        env:
+          SKIP_HTTP: ${{ needs.prepare.outputs.skip_http }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          if [ "$SKIP_HTTP" != "true" ] && [ -n "$CF_ACCESS_CLIENT_ID" ] && [ -n "$CF_ACCESS_CLIENT_SECRET" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Public pages visual check skipped (skip_http=$SKIP_HTTP or Access service token unset)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install dependencies for AI workflow eval
         if: steps.ai_eval.outputs.enabled == 'true'
         run: bun install --frozen-lockfile
+      - name: Install dependencies for visual check
+        if: steps.pages_visual.outputs.enabled == 'true' && steps.ai_eval.outputs.enabled != 'true'
+        run: bun install --frozen-lockfile
+      - name: Install Chromium for public pages visual check
+        if: steps.pages_visual.outputs.enabled == 'true'
+        run: bunx playwright-core install --with-deps chromium
+      - name: Run public pages visual check (Playwright)
+        if: steps.pages_visual.outputs.enabled == 'true'
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: bun scripts/check-pages-visual.ts --env dev --out /tmp/public-pages-visual.json --no-fail-exit
       - name: Run AI workflow evaluation pack (Gemini)
         if: steps.ai_eval.outputs.enabled == 'true'
         env:
@@ -220,6 +245,8 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           BASE_REF: ${{ inputs.base_ref || needs.prepare.outputs.base_sha }}
           INCLUDE_PACKS: ${{ inputs.include_packs }}
           INCLUDE_ALL_PACKS: ${{ inputs.include_all_packs == true }}
@@ -239,6 +266,9 @@ jobs:
           fi
           if [ -f /tmp/ai-workflow-eval.json ]; then
             set -- "$@" --pack /tmp/ai-workflow-eval.json
+          fi
+          if [ -f /tmp/public-pages-visual.json ]; then
+            set -- "$@" --pack /tmp/public-pages-visual.json
           fi
           if [ "$SKIP_HTTP" = "true" ]; then
             set -- "$@" --skip-http

@@ -26,6 +26,12 @@
 // Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_OUTPUT (optional)
 
 import { appendFileSync, readFileSync } from "node:fs";
+import {
+  SERVICE_TOKEN_POLICY_NAME,
+  buildDevAppPolicies,
+  buildServiceTokenPolicyBody,
+  resolveServiceTokenPolicyInclude,
+} from "./ensureAccessPolicy.mjs";
 
 const token = process.env.CLOUDFLARE_API_TOKEN;
 const account = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -225,9 +231,62 @@ if (target === "dev") {
     PUBLIC_PATHS.map((path) => `${host}${path}`),
     [{ id: bypass.id, precedence: 1 }],
   );
-  app = await upsertApp(DEV_APP_NAME, [host], [{ id: policy.id, precedence: 1 }]);
 
-  console.log(`Access protects https://${host} except ${PUBLIC_PATHS.join(", ")} (team ${teamDomain}).`);
+  // Optional Service Auth (non_identity) policy so CI / release-check can reach
+  // dev pages using CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET.
+  let serviceTokenPolicyId = null;
+  const serviceClientId = process.env.CF_ACCESS_CLIENT_ID?.trim() ?? "";
+  if (serviceClientId) {
+    let serviceTokens = [];
+    let listForbidden = false;
+    try {
+      serviceTokens = await api(`${base}/service_tokens?per_page=100`);
+    } catch (e) {
+      if (e && (e.status === 401 || e.status === 403)) {
+        listForbidden = true;
+      } else {
+        throw e;
+      }
+    }
+    const resolved = resolveServiceTokenPolicyInclude({
+      clientId: serviceClientId,
+      serviceTokens,
+      listForbidden,
+    });
+    if (resolved && "error" in resolved) {
+      console.log(`::error::${resolved.error}`);
+      process.exit(1);
+    }
+    if (resolved) {
+      if (resolved.scope === "any-valid-fallback") {
+        console.log(
+          "::notice::API トークンに Access: Service Tokens (Read) 権限がないためアカウント内の有効な Service Token を許可しました。特定トークンへ限定するには Access: Service Tokens (Read) 権限を追加してください。",
+        );
+      }
+      const stBody = buildServiceTokenPolicyBody(resolved.include);
+      const stExisting = policies.find((p) => p.name === SERVICE_TOKEN_POLICY_NAME);
+      const stPolicy = stExisting
+        ? await api(`${base}/policies/${stExisting.id}`, {
+            method: "PUT",
+            body: JSON.stringify(stBody),
+          })
+        : await api(`${base}/policies`, {
+            method: "POST",
+            body: JSON.stringify(stBody),
+          });
+      serviceTokenPolicyId = stPolicy.id;
+    }
+  }
+
+  const devAppPolicies = buildDevAppPolicies({
+    ownerPolicyId: policy.id,
+    serviceTokenPolicyId,
+  });
+  app = await upsertApp(DEV_APP_NAME, [host], devAppPolicies);
+
+  console.log(
+    `Access protects https://${host} except ${PUBLIC_PATHS.join(", ")} (team ${teamDomain}${serviceTokenPolicyId ? ", service auth enabled" : ""}).`,
+  );
 } else {
   // selfhost: only the consent page. /mcp, /token, /register and /.well-known
   // must stay outside Access or OAuth cannot work.
