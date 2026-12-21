@@ -16,9 +16,11 @@ import path from "node:path";
 import {
   DEFAULT_GEMINI_MODEL,
   buildHeliumFailureSummaryPayload,
-  buildHeliumMajorReviewPayload,
+  buildHeliumMajorReviewRequest,
+  buildPrMergeArgs,
   callGeminiHelium,
   classifyDependabotPr,
+  decideMajorReviewOutcome,
   extractPackageJsonDiff,
   formatJobSummaryMarkdown,
   formatPrHoldComment,
@@ -27,6 +29,7 @@ import {
   hasProcessedMarker,
   parseGeminiFailureSummary,
   parseGeminiReviewResult,
+  parsePrCommentsApiResponse,
   postSlackWebhook,
   shouldSendSlackNotification,
   sortDependabotPrs,
@@ -34,8 +37,9 @@ import {
   type DependabotPr,
   type GeminiFailureSummary,
   type MainVerificationResult,
+  type MarkerTrustOptions,
   type PrClassification,
-  type PrOutcome,
+  type PrComment,
 } from "./dependabotTriage";
 
 const POLL_INTERVAL_MS = 15_000;
@@ -136,6 +140,26 @@ interface RawPrItem {
   author?: { login?: string };
 }
 
+const PR_JSON_FIELDS =
+  "number,title,body,url,headRefName,headRefOid,baseRefName,isDraft,mergeable,mergeStateStatus,labels,author";
+
+function mapRawPrItem(item: RawPrItem): DependabotPr {
+  return {
+    number: item.number,
+    title: item.title,
+    body: item.body ?? "",
+    url: item.url,
+    headRefName: item.headRefName,
+    headRefOid: item.headRefOid,
+    baseRefName: item.baseRefName,
+    isDraft: item.isDraft,
+    mergeable: item.mergeable,
+    mergeStateStatus: item.mergeStateStatus,
+    labels: (item.labels ?? []).map((label) => label.name),
+    authorLogin: item.author?.login ?? "",
+  };
+}
+
 function listOpenDependabotPrs(repo: string): DependabotPr[] {
   const stdout = runGhOrThrow(
     [
@@ -150,25 +174,27 @@ function listOpenDependabotPrs(repo: string): DependabotPr[] {
       "--limit",
       "30",
       "--json",
-      "number,title,body,url,headRefName,headRefOid,baseRefName,isDraft,mergeable,mergeStateStatus,labels,author",
+      PR_JSON_FIELDS,
     ],
     "list open Dependabot PRs",
   );
   const parsed = JSON.parse(stdout) as RawPrItem[];
-  return parsed.map((item) => ({
-    number: item.number,
-    title: item.title,
-    body: item.body ?? "",
-    url: item.url,
-    headRefName: item.headRefName,
-    headRefOid: item.headRefOid,
-    baseRefName: item.baseRefName,
-    isDraft: item.isDraft,
-    mergeable: item.mergeable,
-    mergeStateStatus: item.mergeStateStatus,
-    labels: (item.labels ?? []).map((label) => label.name),
-    authorLogin: item.author?.login ?? "",
-  }));
+  return parsed.map(mapRawPrItem);
+}
+
+function fetchPrDetails(repo: string, prNumber: number): DependabotPr {
+  const stdout = runGhOrThrow(
+    ["pr", "view", String(prNumber), "-R", repo, "--json", PR_JSON_FIELDS],
+    `view full PR #${prNumber}`,
+  );
+  return mapRawPrItem(JSON.parse(stdout) as RawPrItem);
+}
+
+function resolveCurrentActorLogin(): string | undefined {
+  const res = runGh(["api", "user", "--jq", ".login"]);
+  if (!res.ok) return undefined;
+  const login = res.stdout.trim();
+  return login || undefined;
 }
 
 function fetchPrStatus(
@@ -195,7 +221,10 @@ function fetchPrDiff(repo: string, prNumber: number): string {
   return runGhOrThrow(["pr", "diff", String(prNumber), "-R", repo], `diff PR #${prNumber}`);
 }
 
-function fetchPrCommentBodies(repo: string, prNumber: number): string[] {
+function fetchPrComments(
+  repo: string,
+  prNumber: number,
+): { ok: true; comments: PrComment[] } | { ok: false; error: string } {
   const res = runGh([
     "api",
     `repos/${repo}/issues/${prNumber}/comments?per_page=100`,
@@ -203,18 +232,15 @@ function fetchPrCommentBodies(repo: string, prNumber: number): string[] {
     "--slurp",
   ]);
   if (!res.ok) {
-    console.error(`Warning: failed to read comments for PR #${prNumber}: ${res.stderr.trim()}`);
-    return [];
+    const err = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+    console.error(`Warning: failed to read comments for PR #${prNumber}: ${err}`);
+    return { ok: false, error: err };
   }
-  const pages = JSON.parse(res.stdout) as Array<Array<{ body?: string }>>;
-  const bodies: string[] = [];
-  for (const page of pages) {
-    if (!Array.isArray(page)) continue;
-    for (const comment of page) {
-      if (typeof comment.body === "string") bodies.push(comment.body);
-    }
+  const parsed = parsePrCommentsApiResponse(res.stdout);
+  if (!parsed.ok) {
+    console.error(`Warning: failed to parse comments for PR #${prNumber}: ${parsed.error}`);
   }
-  return bodies;
+  return parsed;
 }
 
 function postPrComment(repo: string, prNumber: number, body: string): void {
@@ -321,8 +347,8 @@ function collectFiles(targetPath: string, acc: string[]): void {
   }
 }
 
-function collectUsageSnippets(packageNames: string[]): string {
-  if (packageNames.length === 0) return "";
+function collectUsageSnippets(packageNames: string[]): { text: string; truncated: boolean } {
+  if (packageNames.length === 0) return { text: "", truncated: false };
   const repoRoot = process.cwd();
   const files: string[] = [];
   for (const entry of USAGE_SCAN_ROOTS) {
@@ -331,9 +357,13 @@ function collectUsageSnippets(packageNames: string[]): string {
 
   const snippets: string[] = [];
   let totalChars = 0;
+  let truncated = false;
 
   for (const filePath of files) {
-    if (totalChars >= MAX_USAGE_SNIPPETS_CHARS) break;
+    if (totalChars >= MAX_USAGE_SNIPPETS_CHARS) {
+      truncated = true;
+      break;
+    }
     if (!/\.(?:ts|mts|js|mjs|jsonc?|yml|yaml)$/.test(filePath)) continue;
     // Skip very large generated type files.
     if (filePath.endsWith("worker-configuration.d.ts")) continue;
@@ -348,13 +378,14 @@ function collectUsageSnippets(packageNames: string[]): string {
         totalChars += entry.length + 1;
         if (totalChars >= MAX_USAGE_SNIPPETS_CHARS) {
           snippets.push("... (truncated)");
+          truncated = true;
           break;
         }
       }
     }
   }
 
-  return snippets.join("\n");
+  return { text: snippets.join("\n"), truncated };
 }
 
 function readPackageJsonDeps(): {
@@ -412,16 +443,20 @@ async function updateBranchIfBehindMain(
   repo: string,
   prNumber: number,
   currentHeadSha: string,
-): Promise<string> {
+): Promise<{ ok: true; headRefOid: string; updated: boolean } | { ok: false; reason: string }> {
   const mainSha = getMainSha(repo);
   const aheadBy = getAheadByMain(repo, currentHeadSha, mainSha);
-  if (aheadBy <= 0) return currentHeadSha;
+  if (aheadBy <= 0) return { ok: true, headRefOid: currentHeadSha, updated: false };
 
   console.log(`PR #${prNumber} is ${aheadBy} commit(s) behind main; running update-branch...`);
   const updateRes = runGh(["pr", "update-branch", String(prNumber), "-R", repo]);
   if (!updateRes.ok) {
-    console.error(`Warning: update-branch failed for PR #${prNumber}: ${updateRes.stderr.trim()}`);
-    return currentHeadSha;
+    const err = updateRes.stderr.trim() || updateRes.stdout.trim() || `exit ${updateRes.exitCode}`;
+    console.error(`Warning: update-branch failed for PR #${prNumber}: ${err}`);
+    return {
+      ok: false,
+      reason: `main への追従（update-branch）に失敗したため安全側で保留しました: ${err.slice(0, 240)}`,
+    };
   }
 
   const deadline = Date.now() + UPDATE_BRANCH_WAIT_MS;
@@ -430,10 +465,71 @@ async function updateBranchIfBehindMain(
     const status = fetchPrStatus(repo, prNumber);
     if (status.headRefOid !== currentHeadSha) {
       console.log(`PR #${prNumber} updated to ${status.headRefOid.slice(0, 7)}`);
-      return status.headRefOid;
+      return { ok: true, headRefOid: status.headRefOid, updated: true };
     }
   }
-  return fetchPrStatus(repo, prNumber).headRefOid;
+  const finalStatus = fetchPrStatus(repo, prNumber);
+  if (finalStatus.headRefOid !== currentHeadSha) {
+    console.log(`PR #${prNumber} updated to ${finalStatus.headRefOid.slice(0, 7)}`);
+    return { ok: true, headRefOid: finalStatus.headRefOid, updated: true };
+  }
+  return {
+    ok: false,
+    reason: "main への追従（update-branch）後に head commit SHA の更新が確認できなかったため保留しました。",
+  };
+}
+
+interface PrCandidate {
+  pr: DependabotPr;
+  classification: PrClassification;
+  fullDiff: string;
+  comments: PrComment[];
+}
+
+function revalidatePrAtHead(
+  repo: string,
+  prNumber: number,
+  expectedHeadSha: string,
+  dependencies: Record<string, string>,
+  devDependencies: Record<string, string>,
+): { ok: true; candidate: PrCandidate } | { ok: false; headSha: string; reason: string } {
+  const pr = fetchPrDetails(repo, prNumber);
+  if (pr.headRefOid !== expectedHeadSha) {
+    return {
+      ok: false,
+      headSha: pr.headRefOid,
+      reason: `再検証中に head commit が変更されたため保留しました（expected=${expectedHeadSha.slice(0, 7)}, actual=${pr.headRefOid.slice(0, 7)}）。`,
+    };
+  }
+  const changedFiles = fetchPrChangedFiles(repo, prNumber);
+  const fullDiff = fetchPrDiff(repo, prNumber);
+  const commentsRes = fetchPrComments(repo, prNumber);
+  if (!commentsRes.ok) {
+    return {
+      ok: false,
+      headSha: expectedHeadSha,
+      reason: `再検証時の PR コメント取得に失敗したため安全側で保留しました: ${commentsRes.error.slice(0, 240)}`,
+    };
+  }
+  const statusAfter = fetchPrStatus(repo, prNumber);
+  if (statusAfter.headRefOid !== expectedHeadSha) {
+    return {
+      ok: false,
+      headSha: statusAfter.headRefOid,
+      reason: `再検証中に head commit が変更されたため保留しました（expected=${expectedHeadSha.slice(0, 7)}, actual=${statusAfter.headRefOid.slice(0, 7)}）。`,
+    };
+  }
+  const classification = classifyDependabotPr(
+    pr,
+    changedFiles,
+    fullDiff,
+    dependencies,
+    devDependencies,
+  );
+  return {
+    ok: true,
+    candidate: { pr, classification, fullDiff, comments: commentsRes.comments },
+  };
 }
 
 async function summarizeFailureIfPossible(
@@ -496,18 +592,50 @@ async function main(): Promise<void> {
       return;
     }
 
+    const repoOwner = report.repo.split("/")[0] || undefined;
+    const currentActorLogin = resolveCurrentActorLogin();
+    const markerTrust: MarkerTrustOptions = { repoOwner, currentActorLogin };
+
     const { dependencies, devDependencies } = readPackageJsonDeps();
-    const candidates: Array<{
-      pr: DependabotPr;
-      classification: PrClassification;
-      fullDiff: string;
-      commentBodies: string[];
-    }> = [];
+    const candidates: PrCandidate[] = [];
 
     for (const pr of openPrs) {
       const changedFiles = fetchPrChangedFiles(report.repo, pr.number);
       const fullDiff = fetchPrDiff(report.repo, pr.number);
-      const commentBodies = fetchPrCommentBodies(report.repo, pr.number);
+      const commentsRes = fetchPrComments(report.repo, pr.number);
+      if (!commentsRes.ok) {
+        const reason = `PR コメントの取得に失敗したため安全側で保留しました: ${commentsRes.error.slice(0, 240)}`;
+        if (!args.dryRun) {
+          postPrComment(report.repo, pr.number, formatPrHoldComment(pr.headRefOid, reason));
+        }
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: pr.headRefOid,
+          category: "unknown",
+          status: args.dryRun ? "dry-run" : "held",
+          reason,
+        });
+        continue;
+      }
+      const statusAfter = fetchPrStatus(report.repo, pr.number);
+      if (statusAfter.headRefOid !== pr.headRefOid) {
+        const reason = `初期検証中に head commit が変更されたため保留しました（expected=${pr.headRefOid.slice(0, 7)}, actual=${statusAfter.headRefOid.slice(0, 7)}）。`;
+        if (!args.dryRun) {
+          postPrComment(report.repo, pr.number, formatPrHoldComment(statusAfter.headRefOid, reason));
+        }
+        report.outcomes.push({
+          prNumber: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: statusAfter.headRefOid,
+          category: "unknown",
+          status: args.dryRun ? "dry-run" : "held",
+          reason,
+        });
+        continue;
+      }
       const classification = classifyDependabotPr(
         pr,
         changedFiles,
@@ -515,52 +643,63 @@ async function main(): Promise<void> {
         dependencies,
         devDependencies,
       );
-      candidates.push({ pr, classification, fullDiff, commentBodies });
+      candidates.push({ pr, classification, fullDiff, comments: commentsRes.comments });
     }
 
     const sorted = sortDependabotPrs(candidates);
     let mergedCount = 0;
 
     for (const item of sorted) {
-      const { pr, classification, fullDiff, commentBodies } = item;
-      console.log(`\nProcessing PR #${pr.number} (${classification.category}): ${pr.title}`);
+      let currentPr = item.pr;
+      let currentClassification = item.classification;
+      let currentFullDiff = item.fullDiff;
+      let currentComments = item.comments;
+      console.log(
+        `\nProcessing PR #${currentPr.number} (${currentClassification.category}): ${currentPr.title}`,
+      );
 
-      if (hasProcessedMarker(commentBodies, pr.headRefOid)) {
-        console.log(`PR #${pr.number} already reviewed at ${pr.headRefOid.slice(0, 7)}; skipping.`);
+      if (hasProcessedMarker(currentComments, currentPr.headRefOid, markerTrust)) {
+        console.log(
+          `PR #${currentPr.number} already reviewed at ${currentPr.headRefOid.slice(0, 7)}; skipping.`,
+        );
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
-          headSha: pr.headRefOid,
-          category: classification.category,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
+          headSha: currentPr.headRefOid,
+          category: currentClassification.category,
           status: "skipped-already-reviewed",
-          reason: `commit ${pr.headRefOid.slice(0, 7)} は確認済みのためスキップしました。`,
+          reason: `commit ${currentPr.headRefOid.slice(0, 7)} は確認済みのためスキップしました。`,
         });
         continue;
       }
 
-      if (classification.rejectReason) {
+      if (currentClassification.rejectReason) {
         if (!args.dryRun) {
-          postPrComment(report.repo, pr.number, formatPrHoldComment(pr.headRefOid, classification.rejectReason));
+          postPrComment(
+            report.repo,
+            currentPr.number,
+            formatPrHoldComment(currentPr.headRefOid, currentClassification.rejectReason),
+          );
         }
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
-          headSha: pr.headRefOid,
-          category: classification.category,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
+          headSha: currentPr.headRefOid,
+          category: currentClassification.category,
           status: args.dryRun ? "dry-run" : "held",
-          reason: classification.rejectReason,
+          reason: currentClassification.rejectReason,
         });
         continue;
       }
 
       if (args.dryRun) {
-        const runs = listRunsForCommit(report.repo, pr.headRefOid);
+        const runs = listRunsForCommit(report.repo, currentPr.headRefOid);
         const ci = pickLatestRun(runs, "CI");
         const audit = pickLatestRun(runs, "Security audit");
         let reason = `dry-run: CI=${ci?.conclusion ?? ci?.status ?? "missing"}, audit=${audit?.conclusion ?? audit?.status ?? "missing"}`;
-        if (classification.needsAiReview) {
+        if (currentClassification.needsAiReview) {
           if (!geminiApiKey) {
             reason += " / major 更新だが GEMINI_API_KEY 未設定のため本番実行では保留になります。";
           } else {
@@ -570,44 +709,205 @@ async function main(): Promise<void> {
           reason += " / CI・audit 成功なら自動マージ予定です。";
         }
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
-          headSha: pr.headRefOid,
-          category: classification.category,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
+          headSha: currentPr.headRefOid,
+          category: currentClassification.category,
           status: "dry-run",
           reason,
         });
         continue;
       }
 
-      const mergeableCheck = await waitForMergeable(report.repo, pr);
+      const mergeableCheck = await waitForMergeable(report.repo, currentPr);
       if (!mergeableCheck.ok) {
-        postPrComment(report.repo, pr.number, formatPrHoldComment(pr.headRefOid, mergeableCheck.reason));
+        postPrComment(
+          report.repo,
+          currentPr.number,
+          formatPrHoldComment(currentPr.headRefOid, mergeableCheck.reason),
+        );
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
-          headSha: pr.headRefOid,
-          category: classification.category,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
+          headSha: currentPr.headRefOid,
+          category: currentClassification.category,
           status: "held",
           reason: mergeableCheck.reason,
         });
         continue;
       }
 
-      const headSha = await updateBranchIfBehindMain(report.repo, pr.number, mergeableCheck.headRefOid);
+      if (mergeableCheck.headRefOid !== currentPr.headRefOid) {
+        console.log(
+          `PR #${currentPr.number} head moved while waiting for mergeable (${currentPr.headRefOid.slice(0, 7)} -> ${mergeableCheck.headRefOid.slice(0, 7)}); revalidating...`,
+        );
+        const reval = revalidatePrAtHead(
+          report.repo,
+          currentPr.number,
+          mergeableCheck.headRefOid,
+          dependencies,
+          devDependencies,
+        );
+        if (!reval.ok) {
+          postPrComment(report.repo, currentPr.number, formatPrHoldComment(reval.headSha, reval.reason));
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: reval.headSha,
+            category: currentClassification.category,
+            status: "held",
+            reason: reval.reason,
+          });
+          continue;
+        }
+        currentPr = reval.candidate.pr;
+        currentClassification = reval.candidate.classification;
+        currentFullDiff = reval.candidate.fullDiff;
+        currentComments = reval.candidate.comments;
+
+        if (hasProcessedMarker(currentComments, currentPr.headRefOid, markerTrust)) {
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: currentPr.headRefOid,
+            category: currentClassification.category,
+            status: "skipped-already-reviewed",
+            reason: `commit ${currentPr.headRefOid.slice(0, 7)} は確認済みのためスキップしました。`,
+          });
+          continue;
+        }
+        if (currentClassification.rejectReason) {
+          postPrComment(
+            report.repo,
+            currentPr.number,
+            formatPrHoldComment(currentPr.headRefOid, currentClassification.rejectReason),
+          );
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: currentPr.headRefOid,
+            category: currentClassification.category,
+            status: "held",
+            reason: currentClassification.rejectReason,
+          });
+          continue;
+        }
+        if (currentPr.mergeable !== "MERGEABLE") {
+          const reason = `head 更新後の再検証で mergeable=${currentPr.mergeable} のため保留しました。`;
+          postPrComment(report.repo, currentPr.number, formatPrHoldComment(currentPr.headRefOid, reason));
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: currentPr.headRefOid,
+            category: currentClassification.category,
+            status: "held",
+            reason,
+          });
+          continue;
+        }
+      }
+
+      const updateRes = await updateBranchIfBehindMain(
+        report.repo,
+        currentPr.number,
+        currentPr.headRefOid,
+      );
+      if (!updateRes.ok) {
+        postPrComment(
+          report.repo,
+          currentPr.number,
+          formatPrHoldComment(currentPr.headRefOid, updateRes.reason),
+        );
+        report.outcomes.push({
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
+          headSha: currentPr.headRefOid,
+          category: currentClassification.category,
+          status: "held",
+          reason: updateRes.reason,
+        });
+        continue;
+      }
+
+      if (updateRes.headRefOid !== currentPr.headRefOid) {
+        console.log(
+          `PR #${currentPr.number} head updated (${currentPr.headRefOid.slice(0, 7)} -> ${updateRes.headRefOid.slice(0, 7)}); revalidating...`,
+        );
+        const reval = revalidatePrAtHead(
+          report.repo,
+          currentPr.number,
+          updateRes.headRefOid,
+          dependencies,
+          devDependencies,
+        );
+        if (!reval.ok) {
+          postPrComment(report.repo, currentPr.number, formatPrHoldComment(reval.headSha, reval.reason));
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: reval.headSha,
+            category: currentClassification.category,
+            status: "held",
+            reason: reval.reason,
+          });
+          continue;
+        }
+        currentPr = reval.candidate.pr;
+        currentClassification = reval.candidate.classification;
+        currentFullDiff = reval.candidate.fullDiff;
+        currentComments = reval.candidate.comments;
+
+        if (hasProcessedMarker(currentComments, currentPr.headRefOid, markerTrust)) {
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: currentPr.headRefOid,
+            category: currentClassification.category,
+            status: "skipped-already-reviewed",
+            reason: `commit ${currentPr.headRefOid.slice(0, 7)} は確認済みのためスキップしました。`,
+          });
+          continue;
+        }
+        if (currentClassification.rejectReason) {
+          postPrComment(
+            report.repo,
+            currentPr.number,
+            formatPrHoldComment(currentPr.headRefOid, currentClassification.rejectReason),
+          );
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: currentPr.headRefOid,
+            category: currentClassification.category,
+            status: "held",
+            reason: currentClassification.rejectReason,
+          });
+          continue;
+        }
+      }
+
+      const headSha = currentPr.headRefOid;
       const waitRes = await waitForWorkflowRuns(report.repo, headSha, PR_CI_TIMEOUT_MS);
 
       if (waitRes.timedOut || !waitRes.ci || !waitRes.audit) {
         const reason = `CI または Security audit の完了待ちがタイムアウトしました（CI=${waitRes.ci?.status ?? "missing"}, audit=${waitRes.audit?.status ?? "missing"}）。`;
-        postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+        postPrComment(report.repo, currentPr.number, formatPrHoldComment(headSha, reason));
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
           headSha,
-          category: classification.category,
+          category: currentClassification.category,
           status: "held",
           reason,
         });
@@ -623,7 +923,7 @@ async function main(): Promise<void> {
       if (failedRun) {
         const reason = `${failedRun.name} が失敗しました（conclusion: ${failedRun.conclusion ?? "unknown"}）。`;
         const failureSummary = await summarizeFailureIfPossible(
-          pr,
+          currentPr,
           failedRun,
           report.repo,
           geminiApiKey,
@@ -631,15 +931,15 @@ async function main(): Promise<void> {
         );
         postPrComment(
           report.repo,
-          pr.number,
+          currentPr.number,
           formatPrHoldComment(headSha, reason, failureSummary, model),
         );
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
           headSha,
-          category: classification.category,
+          category: currentClassification.category,
           status: "held",
           reason,
           failureSummary,
@@ -647,16 +947,16 @@ async function main(): Promise<void> {
         continue;
       }
 
-      if (classification.needsAiReview) {
+      if (currentClassification.needsAiReview) {
         if (!geminiApiKey) {
           const reason = "major 更新のレビューに必要な GEMINI_API_KEY が未設定のため保留しました。";
-          postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+          postPrComment(report.repo, currentPr.number, formatPrHoldComment(headSha, reason));
           report.outcomes.push({
-            prNumber: pr.number,
-            title: pr.title,
-            url: pr.url,
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
             headSha,
-            category: classification.category,
+            category: currentClassification.category,
             status: "held",
             reason,
           });
@@ -664,63 +964,108 @@ async function main(): Promise<void> {
         }
 
         let review;
+        let truncation;
         try {
-          const usageSnippets = collectUsageSnippets(
-            classification.packageBumps.map((bump) => bump.name),
+          const usage = collectUsageSnippets(
+            currentClassification.packageBumps.map((bump) => bump.name),
           );
-          const payload = buildHeliumMajorReviewPayload({
-            pr,
-            classification,
-            packageJsonDiff: extractPackageJsonDiff(fullDiff),
-            usageSnippets,
+          const req = buildHeliumMajorReviewRequest({
+            pr: currentPr,
+            classification: currentClassification,
+            packageJsonDiff: extractPackageJsonDiff(currentFullDiff),
+            usageSnippets: usage.text,
+            usageSnippetsTruncated: usage.truncated,
           });
-          const aiRes = await callGeminiHelium({ apiKey: geminiApiKey, model, payload });
+          truncation = req.truncation;
+          const aiRes = await callGeminiHelium({
+            apiKey: geminiApiKey,
+            model,
+            payload: req.payload,
+          });
           if (aiRes.usage) {
-            console.log(`Gemini review usage for PR #${pr.number}: ${JSON.stringify(aiRes.usage)}`);
+            console.log(
+              `Gemini review usage for PR #${currentPr.number}: ${JSON.stringify(aiRes.usage)}`,
+            );
           }
           review = parseGeminiReviewResult(aiRes.text);
         } catch (e) {
           const errMsg = e instanceof Error ? e.message : String(e);
           const reason = `${model} による影響分析に失敗したため安全側で保留しました: ${errMsg.slice(0, 240)}`;
-          postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+          postPrComment(report.repo, currentPr.number, formatPrHoldComment(headSha, reason));
           report.outcomes.push({
-            prNumber: pr.number,
-            title: pr.title,
-            url: pr.url,
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
             headSha,
-            category: classification.category,
+            category: currentClassification.category,
             status: "held",
             reason,
           });
           continue;
         }
 
-        if (!review.safe_to_merge || review.risk_level === "high") {
-          postPrComment(report.repo, pr.number, formatPrReviewComment(headSha, model, "held", review));
+        const reviewOutcome = decideMajorReviewOutcome(review, truncation, model);
+        if (reviewOutcome.decision === "held") {
+          postPrComment(
+            report.repo,
+            currentPr.number,
+            formatPrReviewComment(
+              headSha,
+              model,
+              "held",
+              review,
+              truncation.anyTruncated ? reviewOutcome.reason : undefined,
+            ),
+          );
           report.outcomes.push({
-            prNumber: pr.number,
-            title: pr.title,
-            url: pr.url,
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
             headSha,
-            category: classification.category,
+            category: currentClassification.category,
             status: "held",
-            reason: `${model} 判定により保留（risk=${review.risk_level}, safe_to_merge=${review.safe_to_merge}）。`,
+            reason: reviewOutcome.reason,
             aiReview: review,
           });
           continue;
         }
 
-        postPrComment(report.repo, pr.number, formatPrReviewComment(headSha, model, "merged", review));
-        const mergeRes = runGh(["pr", "merge", String(pr.number), "-R", report.repo, "--squash"]);
+        const preMergeStatus = fetchPrStatus(report.repo, currentPr.number);
+        if (preMergeStatus.headRefOid !== headSha) {
+          const reason = `マージ直前に head commit が変更されたため保留しました（expected=${headSha.slice(0, 7)}, actual=${preMergeStatus.headRefOid.slice(0, 7)}）。`;
+          postPrComment(
+            report.repo,
+            currentPr.number,
+            formatPrHoldComment(preMergeStatus.headRefOid, reason),
+          );
+          report.outcomes.push({
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
+            headSha: preMergeStatus.headRefOid,
+            category: currentClassification.category,
+            status: "held",
+            reason,
+            aiReview: review,
+          });
+          continue;
+        }
+
+        postPrComment(
+          report.repo,
+          currentPr.number,
+          formatPrReviewComment(headSha, model, "merged", review),
+        );
+        const mergeRes = runGh(buildPrMergeArgs(report.repo, currentPr.number, headSha));
         if (!mergeRes.ok) {
           const reason = `自動マージに失敗しました: ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`;
-          postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+          postPrComment(report.repo, currentPr.number, formatPrHoldComment(headSha, reason));
           report.outcomes.push({
-            prNumber: pr.number,
-            title: pr.title,
-            url: pr.url,
+            prNumber: currentPr.number,
+            title: currentPr.title,
+            url: currentPr.url,
             headSha,
-            category: classification.category,
+            category: currentClassification.category,
             status: "held",
             reason,
             aiReview: review,
@@ -730,28 +1075,48 @@ async function main(): Promise<void> {
 
         mergedCount++;
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
           headSha,
-          category: classification.category,
+          category: currentClassification.category,
           status: "merged",
-          reason: `CI・audit 成功および ${model} 安全判定（${review.risk_level}）のため squash merge しました。`,
+          reason: reviewOutcome.reason,
           aiReview: review,
         });
         continue;
       }
 
-      const mergeRes = runGh(["pr", "merge", String(pr.number), "-R", report.repo, "--squash"]);
+      const preMergeStatus = fetchPrStatus(report.repo, currentPr.number);
+      if (preMergeStatus.headRefOid !== headSha) {
+        const reason = `マージ直前に head commit が変更されたため保留しました（expected=${headSha.slice(0, 7)}, actual=${preMergeStatus.headRefOid.slice(0, 7)}）。`;
+        postPrComment(
+          report.repo,
+          currentPr.number,
+          formatPrHoldComment(preMergeStatus.headRefOid, reason),
+        );
+        report.outcomes.push({
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
+          headSha: preMergeStatus.headRefOid,
+          category: currentClassification.category,
+          status: "held",
+          reason,
+        });
+        continue;
+      }
+
+      const mergeRes = runGh(buildPrMergeArgs(report.repo, currentPr.number, headSha));
       if (!mergeRes.ok) {
         const reason = `自動マージに失敗しました: ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`;
-        postPrComment(report.repo, pr.number, formatPrHoldComment(headSha, reason));
+        postPrComment(report.repo, currentPr.number, formatPrHoldComment(headSha, reason));
         report.outcomes.push({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
+          prNumber: currentPr.number,
+          title: currentPr.title,
+          url: currentPr.url,
           headSha,
-          category: classification.category,
+          category: currentClassification.category,
           status: "held",
           reason,
         });
@@ -760,11 +1125,11 @@ async function main(): Promise<void> {
 
       mergedCount++;
       report.outcomes.push({
-        prNumber: pr.number,
-        title: pr.title,
-        url: pr.url,
+        prNumber: currentPr.number,
+        title: currentPr.title,
+        url: currentPr.url,
         headSha,
-        category: classification.category,
+        category: currentClassification.category,
         status: "merged",
         reason: "CI・audit 成功のため squash merge しました。",
       });

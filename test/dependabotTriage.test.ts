@@ -5,8 +5,14 @@ import {
   buildCommentMarker,
   buildHeliumFailureSummaryPayload,
   buildHeliumMajorReviewPayload,
+  buildHeliumMajorReviewRequest,
+  buildPrMergeArgs,
   callGeminiHelium,
   classifyDependabotPr,
+  decideMajorReviewOutcome,
+  escapeMarkdownInlineCode,
+  escapeMarkdownText,
+  escapeSlackText,
   extractGeminiText,
   formatJobSummaryMarkdown,
   formatPrHoldComment,
@@ -14,17 +20,22 @@ import {
   formatSlackMessage,
   hasProcessedMarker,
   isDependabotAuthor,
+  isTrustedMarkerAuthor,
   parseGeminiFailureSummary,
   parseGeminiReviewResult,
   parsePackageJsonBumps,
+  parsePackageJsonBumpsDetailed,
+  parsePrCommentsApiResponse,
   parseSemver,
   postSlackWebhook,
+  sanitizeHttpUrl,
   shouldSendSlackNotification,
   sortDependabotPrs,
   validateWorkflowShaPins,
   type BatchReport,
   type DependabotPr,
   type GeminiReviewResult,
+  type PrComment,
 } from "../scripts/dependabotTriage";
 
 const DEPS: Record<string, string> = {
@@ -106,7 +117,7 @@ describe("parseSemver", () => {
 });
 
 describe("validateWorkflowShaPins", () => {
-  it("accepts full 40-char commit SHAs, local actions, and docker refs", () => {
+  it("accepts full 40-char commit SHAs, safe local actions, and digest-pinned docker refs", () => {
     const diff = [
       "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml",
       "--- a/.github/workflows/ci.yml",
@@ -115,17 +126,20 @@ describe("validateWorkflowShaPins", () => {
       '+      - uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6" # v2.2.0',
       "+      - uses: github/codeql-action/upload-sarif@0123456789abcdef0123456789abcdef01234567",
       "+      - uses: ./local-action",
-      "+      - uses: docker://alpine:3.20",
+      "+      - uses: docker://alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "+      # uses: actions/checkout@v4",
     ].join("\n");
     expect(validateWorkflowShaPins(diff)).toEqual({ ok: true, violations: [] });
   });
 
-  it("rejects mutable tags, short SHAs, and branch refs", () => {
+  it("rejects mutable tags, short SHAs, branch refs, and mutable docker tags", () => {
     const diff = [
       "+      - uses: actions/checkout@v4",
       "+      - uses: oven-sh/setup-bun@0c5077e514198",
       "+      - uses: actions/setup-node@main",
+      "+      - uses: docker://alpine:3.20",
+      "+      - uses: docker://ghcr.io/org/image:latest",
+      "+      - uses: ./../outside",
     ].join("\n");
     const result = validateWorkflowShaPins(diff);
     expect(result.ok).toBe(false);
@@ -133,7 +147,31 @@ describe("validateWorkflowShaPins", () => {
       "actions/checkout@v4",
       "oven-sh/setup-bun@0c5077e514198",
       "actions/setup-node@main",
+      "docker://alpine:3.20",
+      "docker://ghcr.io/org/image:latest",
+      "./../outside",
     ]);
+  });
+
+  it("fails closed on non-standard YAML uses syntax, quoted comments, and empty diffs", () => {
+    expect(validateWorkflowShaPins("").ok).toBe(false);
+    expect(validateWorkflowShaPins("diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml").ok).toBe(
+      false,
+    );
+
+    const trickyDiff = [
+      '+      - "uses": actions/checkout@v4',
+      "+      - 'uses': actions/checkout@v4",
+      "+      - { uses: actions/checkout@v4 }",
+      "+      - uses : actions/checkout@v4",
+      "+      - uses: |",
+      "+      - uses: *anchor",
+      "+      - uses:",
+      '+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # fake"',
+    ].join("\n");
+    const tricky = validateWorkflowShaPins(trickyDiff);
+    expect(tricky.ok).toBe(false);
+    expect(tricky.violations).toHaveLength(8);
   });
 });
 
@@ -276,6 +314,74 @@ describe("parsePackageJsonBumps and classifyDependabotPr", () => {
     const cls = classifyDependabotPr(makePr(), ["package.json"], diff, DEPS, DEV_DEPS);
     expect(cls.category).toBe("runtime-major");
     expect(cls.needsAiReview).toBe(true);
+    expect(cls.packageAnomalies?.length).toBeGreaterThan(0);
+  });
+
+  it("rejects add-only, remove-only, unpaired, and unparsed entries mixed into package.json bumps", () => {
+    const addOnlyDiff = [
+      "diff --git a/package.json b/package.json",
+      '-    "hono": "^5.0.2",',
+      '+    "hono": "^5.0.3",',
+      '+    "evil-pkg": "1.0.0",',
+    ].join("\n");
+    expect(parsePackageJsonBumpsDetailed(addOnlyDiff, DEPS, DEV_DEPS).hardAnomalies).toEqual([
+      "added-only: evil-pkg (1.0.0)",
+    ]);
+    expect(
+      classifyDependabotPr(makePr(), ["package.json", "bun.lock"], addOnlyDiff, DEPS, DEV_DEPS)
+        .rejectReason,
+    ).toContain("added-only");
+
+    const removeOnlyDiff = [
+      "diff --git a/package.json b/package.json",
+      '-    "hono": "^5.0.2",',
+      '+    "hono": "^5.0.3",',
+      '-    "zod": "4.6.7",',
+    ].join("\n");
+    expect(
+      classifyDependabotPr(makePr(), ["package.json", "bun.lock"], removeOnlyDiff, DEPS, DEV_DEPS)
+        .rejectReason,
+    ).toContain("removed-only");
+
+    const unpairedDiff = [
+      "diff --git a/package.json b/package.json",
+      '-    "hono": "^5.0.2",',
+      '-    "hono": "^5.0.2",',
+      '+    "hono": "^5.0.3",',
+    ].join("\n");
+    expect(
+      classifyDependabotPr(makePr(), ["package.json", "bun.lock"], unpairedDiff, DEPS, DEV_DEPS)
+        .rejectReason,
+    ).toContain("unpaired");
+
+    const unparsedMixedDiff = [
+      "diff --git a/package.json b/package.json",
+      '-    "hono": "^5.0.2",',
+      '+    "hono": "^5.0.3",',
+      '+    "scripts": { "postinstall": "evil" },',
+    ].join("\n");
+    expect(
+      classifyDependabotPr(makePr(), ["package.json", "bun.lock"], unparsedMixedDiff, DEPS, DEV_DEPS)
+        .rejectReason,
+    ).toContain("解釈不能");
+
+    const unchangedMixedDiff = [
+      "diff --git a/package.json b/package.json",
+      '-    "hono": "^5.0.2",',
+      '+    "hono": "^5.0.3",',
+      '-    "zod": "4.6.7"',
+      '+    "zod": "4.6.7",',
+    ].join("\n");
+    const unchangedCls = classifyDependabotPr(
+      makePr(),
+      ["package.json", "bun.lock"],
+      unchangedMixedDiff,
+      DEPS,
+      DEV_DEPS,
+    );
+    expect(unchangedCls.category).toBe("runtime-major");
+    expect(unchangedCls.needsAiReview).toBe(true);
+    expect(unchangedCls.packageAnomalies).toEqual(["unchanged: zod (4.6.7)"]);
   });
 
   it("rejects unexpected files, non-Dependabot authors, non-main base, and draft PRs", () => {
@@ -299,7 +405,7 @@ describe("parsePackageJsonBumps and classifyDependabotPr", () => {
   });
 });
 
-describe("sortDependabotPrs and comment marker", () => {
+describe("sortDependabotPrs, comments parsing, marker trust, and merge args", () => {
   it("sorts safe updates before dev-major, runtime-major, and rejected PRs", () => {
     const items = [
       {
@@ -326,15 +432,148 @@ describe("sortDependabotPrs and comment marker", () => {
     expect(sortDependabotPrs(items).map((i) => i.pr.number)).toEqual([9, 11, 10, 12, 15]);
   });
 
-  it("detects existing processed markers for the exact head commit SHA", () => {
-    const sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-    const comment = formatPrReviewComment(sha, DEFAULT_GEMINI_MODEL, "held", makeReview({ safe_to_merge: false, risk_level: "high" }));
-    expect(comment).toContain(buildCommentMarker(sha));
-    expect(hasProcessedMarker([comment], sha)).toBe(true);
-    expect(hasProcessedMarker([comment], "1111111111111111111111111111111111111111")).toBe(false);
+  it("parses paginated comments API responses fail-closed", () => {
+    expect(parsePrCommentsApiResponse("not-json").ok).toBe(false);
+    expect(parsePrCommentsApiResponse("{}").ok).toBe(false);
+    expect(parsePrCommentsApiResponse('["bad-page"]').ok).toBe(false);
 
-    const holdComment = formatPrHoldComment(sha, "CI failed");
+    const parsed = parsePrCommentsApiResponse(
+      JSON.stringify([
+        [
+          {
+            body: "hi",
+            user: { login: "marufeuille" },
+            author_association: "OWNER",
+          },
+          {
+            body: "ghost",
+            user: null,
+            author_association: "NONE",
+          },
+        ],
+      ]),
+    );
+    expect(parsed).toEqual({
+      ok: true,
+      comments: [
+        { body: "hi", authorLogin: "marufeuille", authorAssociation: "OWNER" },
+        { body: "ghost", authorLogin: "", authorAssociation: "NONE" },
+      ],
+    });
+  });
+
+  it("detects existing processed markers only from trusted owner/bot authors on their own line", () => {
+    const sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    const commentBody = formatPrReviewComment(
+      sha,
+      DEFAULT_GEMINI_MODEL,
+      "held",
+      makeReview({ safe_to_merge: false, risk_level: "high" }),
+    );
+    expect(commentBody).toContain(buildCommentMarker(sha));
+
+    const ownerComment: PrComment = {
+      body: commentBody,
+      authorLogin: "marufeuille",
+      authorAssociation: "OWNER",
+    };
+    const memberComment: PrComment = {
+      body: commentBody,
+      authorLogin: "org-member",
+      authorAssociation: "MEMBER",
+    };
+    const actionsBotComment: PrComment = {
+      body: commentBody,
+      authorLogin: "github-actions[bot]",
+      authorAssociation: "NONE",
+    };
+    const customActorComment: PrComment = {
+      body: commentBody,
+      authorLogin: "gomameshi-auto",
+      authorAssociation: "NONE",
+    };
+    const untrustedComment: PrComment = {
+      body: commentBody,
+      authorLogin: "attacker",
+      authorAssociation: "NONE",
+    };
+    const contributorComment: PrComment = {
+      body: commentBody,
+      authorLogin: "contrib",
+      authorAssociation: "CONTRIBUTOR",
+    };
+    const collaboratorComment: PrComment = {
+      body: commentBody,
+      authorLogin: "triage-user",
+      authorAssociation: "COLLABORATOR",
+    };
+    const evilBotComment: PrComment = {
+      body: commentBody,
+      authorLogin: "evil[bot]",
+      authorAssociation: "NONE",
+    };
+    const deletedUserComment: PrComment = {
+      body: commentBody,
+      authorLogin: "",
+      authorAssociation: "OWNER",
+    };
+    const quotedOwnerComment: PrComment = {
+      body: `> ${buildCommentMarker(sha)}`,
+      authorLogin: "marufeuille",
+      authorAssociation: "OWNER",
+    };
+
+    expect(isTrustedMarkerAuthor(ownerComment)).toBe(true);
+    expect(isTrustedMarkerAuthor(memberComment)).toBe(true);
+    expect(isTrustedMarkerAuthor(actionsBotComment)).toBe(true);
+    expect(isTrustedMarkerAuthor(customActorComment, { currentActorLogin: "gomameshi-auto" })).toBe(
+      true,
+    );
+    expect(
+      isTrustedMarkerAuthor(
+        { body: commentBody, authorLogin: "marufeuille", authorAssociation: "NONE" },
+        { repoOwner: "marufeuille" },
+      ),
+    ).toBe(true);
+    expect(isTrustedMarkerAuthor(untrustedComment)).toBe(false);
+    expect(isTrustedMarkerAuthor(contributorComment)).toBe(false);
+    expect(isTrustedMarkerAuthor(collaboratorComment)).toBe(false);
+    expect(isTrustedMarkerAuthor(evilBotComment)).toBe(false);
+    expect(isTrustedMarkerAuthor(deletedUserComment)).toBe(false);
+
+    expect(hasProcessedMarker([ownerComment], sha)).toBe(true);
+    expect(hasProcessedMarker([ownerComment], "1111111111111111111111111111111111111111")).toBe(
+      false,
+    );
+    expect(
+      hasProcessedMarker(
+        [untrustedComment, contributorComment, collaboratorComment, evilBotComment, quotedOwnerComment],
+        sha,
+      ),
+    ).toBe(false);
+
+    const holdComment: PrComment = {
+      body: formatPrHoldComment(sha, "CI failed"),
+      authorLogin: "github-actions[bot]",
+      authorAssociation: "NONE",
+    };
     expect(hasProcessedMarker([holdComment], sha)).toBe(true);
+  });
+
+  it("always includes --match-head-commit in gh pr merge arguments and validates SHA format", () => {
+    const sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    expect(buildPrMergeArgs("marufeuille/gomameshi", 101, sha)).toEqual([
+      "pr",
+      "merge",
+      "101",
+      "-R",
+      "marufeuille/gomameshi",
+      "--squash",
+      "--match-head-commit",
+      sha,
+    ]);
+    expect(() => buildPrMergeArgs("marufeuille/gomameshi", 101, "shortsha")).toThrow();
+    expect(() => buildPrMergeArgs("marufeuille/gomameshi", 101, "")).toThrow();
   });
 });
 
@@ -562,3 +801,149 @@ describe("Slack notification helpers", () => {
     }
   });
 });
+
+describe("Truncation flags and output escaping", () => {
+  it("sets explicit truncation flags and fails closed even when Gemini reports safe_to_merge=true", () => {
+    const req = buildHeliumMajorReviewRequest({
+      pr: makePr({ body: "A".repeat(20_500) }),
+      classification: {
+        category: "runtime-major",
+        priority: 3,
+        needsAiReview: true,
+        packageBumps: [],
+        packageAnomalies: ["unchanged: zod (4.6.7)"],
+        rejectReason: null,
+      },
+      packageJsonDiff: makePkgDiff('    "hono": "^5.0.2",', '    "hono": "^6.0.0",'),
+      usageSnippets: "server/src/index.ts:1: import hono",
+      usageSnippetsTruncated: true,
+    });
+
+    expect(req.truncation.prBodyTruncated).toBe(true);
+    expect(req.truncation.omittedChars.prBody).toBe(500);
+    expect(req.truncation.usageSnippetsTruncated).toBe(true);
+    expect(req.truncation.packageJsonDiffTruncated).toBe(false);
+    expect(req.truncation.anyTruncated).toBe(true);
+
+    const userPrompt = (
+      (req.payload.contents as Array<{ parts: Array<{ text: string }> }>)[0]?.parts[0]?.text ?? ""
+    );
+    expect(userPrompt).toContain("pr_body_truncated: true (omitted 500 chars)");
+    expect(userPrompt).toContain("usage_snippets_truncated: true");
+    expect(userPrompt).toContain("unchanged: zod (4.6.7)");
+
+    const systemText = (
+      (req.payload.systemInstruction as { parts: Array<{ text: string }> }).parts[0]?.text ?? ""
+    );
+    expect(systemText).toContain("truncation flag is true");
+
+    const decision = decideMajorReviewOutcome(makeReview(), req.truncation, DEFAULT_GEMINI_MODEL);
+    expect(decision.decision).toBe("held");
+    expect(decision.reason).toContain("pr_body (500 chars omitted)");
+    expect(decision.reason).toContain("usage_snippets");
+
+    const cleanReq = buildHeliumMajorReviewRequest({
+      pr: makePr({ body: "short notes" }),
+      classification: {
+        category: "dev-major",
+        priority: 2,
+        needsAiReview: true,
+        packageBumps: [],
+        rejectReason: null,
+      },
+      packageJsonDiff: makePkgDiff('    "vitest": "^5.1.2",', '    "vitest": "^6.0.0",'),
+      usageSnippets: "test/a.test.ts:1: import vitest",
+    });
+    expect(cleanReq.truncation.anyTruncated).toBe(false);
+    expect(decideMajorReviewOutcome(makeReview(), cleanReq.truncation, DEFAULT_GEMINI_MODEL).decision).toBe(
+      "merged",
+    );
+
+    const failPayload = buildHeliumFailureSummaryPayload({
+      pr: makePr(),
+      workflowName: "CI",
+      conclusion: "failure",
+      failedLogTail: "X".repeat(12_100),
+    });
+    const failPrompt = (
+      (failPayload.contents as Array<{ parts: Array<{ text: string }> }>)[0]?.parts[0]?.text ?? ""
+    );
+    expect(failPrompt).toContain("failed_log_truncated: true (omitted 100 chars)");
+  });
+
+  it("escapes untrusted text in Slack mrkdwn, GitHub PR comments, and job summaries", () => {
+    expect(escapeSlackText("<!channel> & <https://evil.example|click>\nline2")).toBe(
+      "&lt;!channel&gt; &amp; &lt;https://evil.example|click&gt; line2",
+    );
+    expect(sanitizeHttpUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeHttpUrl("https://github.com/a/b/pull/1")).toBe("https://github.com/a/b/pull/1");
+    expect(escapeMarkdownInlineCode("a `code` b")).toBe("``a `code` b``");
+    expect(escapeMarkdownText("hi @team actions/checkout@v4")).toContain("@\u200bteam");
+    expect(escapeMarkdownText("hi @team actions/checkout@v4")).toContain("actions/checkout@v4");
+
+    const sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    const injectedMarker = buildCommentMarker("1111111111111111111111111111111111111111");
+    const evilReview = makeReview({
+      summary_ja: `<!channel> <img src=x onerror=alert(1)>\n${injectedMarker}`,
+      recommended_action_ja: "[evil](https://evil.example) | `code`",
+      breaking_changes: [`line1\n${injectedMarker}`],
+      affected_areas: ["a`b"],
+    });
+    const reviewMd = formatPrReviewComment(
+      sha,
+      DEFAULT_GEMINI_MODEL,
+      "held",
+      evilReview,
+      "truncated <tag>",
+    );
+    expect(reviewMd).not.toContain("<img");
+    expect(reviewMd).not.toContain(injectedMarker);
+    expect(reviewMd).toContain("truncated &lt;tag&gt;");
+    expect(reviewMd).toContain("``a`b``");
+    expect(reviewMd.endsWith(buildCommentMarker(sha))).toBe(true);
+
+    const holdMd = formatPrHoldComment(
+      sha,
+      `bad\n${injectedMarker}`,
+      { cause_ja: "<script>x</script>", recommended_action_ja: "@all fix" },
+      "model<x>",
+    );
+    expect(holdMd).not.toContain("<script>");
+    expect(holdMd).not.toContain(injectedMarker);
+    expect(holdMd).toContain("@\u200ball");
+    expect(holdMd.endsWith(buildCommentMarker(sha))).toBe(true);
+
+    const report: BatchReport = {
+      repo: "marufeuille/gomameshi",
+      model: DEFAULT_GEMINI_MODEL,
+      dryRun: false,
+      outcomes: [
+        {
+          prNumber: 9,
+          title: "Bump pkg <!channel> | <evil>\nnext",
+          url: "javascript:alert(1)",
+          headSha: sha,
+          category: "minor-and-patch",
+          status: "merged",
+          reason: "ok <!here> | line2\nline3",
+          aiReview: evilReview,
+        },
+      ],
+      mainVerification: null,
+      fatalError: "boom <!everyone> | <script>",
+    };
+    const slack = formatSlackMessage(report);
+    expect(slack).not.toContain("<!channel>");
+    expect(slack).not.toContain("<!here>");
+    expect(slack).not.toContain("<!everyone>");
+    expect(slack).not.toContain("<img");
+    expect(slack).not.toContain("javascript:");
+
+    const summary = formatJobSummaryMarkdown(report);
+    expect(summary).not.toContain("<evil>");
+    expect(summary).not.toContain("<script>");
+    expect(summary).not.toContain("javascript:");
+    expect(summary).toContain("\\|");
+  });
+});
+
