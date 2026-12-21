@@ -46,11 +46,13 @@ type Rule = {
   browser: boolean;
 };
 
-// The exact paths are the ones the router answers, and nothing else:
-// workers-oauth-provider compares `url.pathname` to the configured endpoint
-// with `===` (matchEndpoint in its dist bundle), and Hono is strict about
-// trailing slashes and case. So `/register/`, `/Register` and `/token/` reach
-// no handler at all, which is why these rules need no normalisation.
+// Match against normalized paths (percent-decoded, backslashes and repeated
+// slashes collapsed, dot segments resolved) so encoded or unnormalized
+// variants such as `/%62illing/checkout` cannot slip past these rules into
+// Hono's decoder. Trailing slashes and case stay strict because both
+// workers-oauth-provider (exact `===` in matchEndpoint) and Hono are strict
+// about them: `/register/`, `/Register`, `/token/` and `/authorize/` reach no
+// handler at all.
 const RULES: Rule[] = [
   // Google sign-in: /auth/google, /auth/google/callback, /auth/logout.
   // The callback is the expensive one (it fetches Google twice).
@@ -76,6 +78,8 @@ const RULES: Rule[] = [
   { limiter: "BILLING_LIMITER", name: "billing", matches: (p) => p === "/billing" || p.startsWith("/billing/"), browser: true },
 ];
 
+const invalidPath = () => Response.json({ error: "invalid_path" }, { status: 400 });
+
 const tooManyJson = () =>
   Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
 
@@ -88,6 +92,34 @@ const tooManyPage = () =>
   );
 
 /**
+ * Decode a pathname once and resolve backslashes, repeated slashes, and dot
+ * segments while preserving trailing slashes and case. Returns null when the
+ * path contains malformed percent-encoding.
+ */
+function normalizePathname(rawPathname: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return null;
+  }
+  const collapsed = decoded.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  const segments: string[] = [];
+  for (const segment of collapsed.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  if (segments.length === 0) return "/";
+  const lastSegment = collapsed.slice(collapsed.lastIndexOf("/") + 1);
+  const trailingSlash = lastSegment === "" || lastSegment === "." || lastSegment === "..";
+  return `/${segments.join("/")}${trailingSlash ? "/" : ""}`;
+}
+
+/**
  * The refusal when this request is over the limit, or null to let it through.
  *
  * Keyed by `CF-Connecting-IP`, which Cloudflare sets at the edge and
@@ -96,7 +128,10 @@ const tooManyPage = () =>
  * through rather than sharing one bucket with every other caller.
  */
 export async function rateLimitPublic(request: Request, env: Partial<PublicLimiters>): Promise<Response | null> {
-  const rule = RULES.find((r) => r.matches(new URL(request.url).pathname));
+  const pathname = normalizePathname(new URL(request.url).pathname);
+  if (pathname === null) return invalidPath();
+
+  const rule = RULES.find((r) => r.matches(pathname));
   if (!rule) return null;
 
   const limiter = env[rule.limiter];
