@@ -18,7 +18,7 @@ import { and, desc, eq, gte, isNull, lt } from "drizzle-orm";
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
-import { Actions, httpUrl } from "./actions";
+import { Actions, httpUrl, isRealDate } from "./actions";
 import { isCatalogFoodId } from "./catalog";
 import { INSTRUCTIONS } from "./instructions";
 import {
@@ -98,8 +98,11 @@ function shiftDate(date: string, days: number): string {
     .slice(0, 10);
 }
 
-/** Throws unless `date` is between 6 days ago and today (Asia/Tokyo). */
+/** Throws unless `date` is a real calendar date between 6 days ago and today (Asia/Tokyo). */
 export function assertRecentDate(date: string, now = new Date()): void {
+  if (!isRealDate(date)) {
+    throw new Error(`日付は実在する YYYY-MM-DD 形式で指定してください: ${date}`);
+  }
   const today = todayJst(now);
   const oldest = shiftDate(today, -RECENT_DAYS);
   if (date < oldest || date > today) {
@@ -113,6 +116,7 @@ const slot = z.enum(["breakfast", "lunch", "dinner", "snack"]);
 const dateStr = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine(isRealDate, "実在する日付（YYYY-MM-DD）を指定してください")
   .describe("YYYY-MM-DD（JST の日付）");
 
 const nutrientsParam = z
@@ -1202,14 +1206,16 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       inputSchema: Actions.updateMealLog.request,
       annotations: changing,
     },
-    (args) =>
-      write("update_meal_log", args, "meal_log", async () => {
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("update_meal_log", args, "meal_log", async () => {
         const row = await loadLiveLog(args.id);
         assertRecentDate(row.date);
         if (args.date) assertRecentDate(args.date);
         const result = await call("updateMealLog", args);
         return { result, targetId: args.id };
-      }),
+      });
+    },
   );
 
   server.registerTool(

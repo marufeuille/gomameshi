@@ -60,6 +60,10 @@ export const httpUrl = (max: number) =>
       message: "出典URLは http:// または https:// のURLだけ使えます",
     });
 
+// Lower bound for unitGrams (10 mg) so division by tiny positive values cannot
+// overflow nutrient calculations to Infinity or NaN.
+export const MIN_UNIT_GRAMS = 0.01;
+
 // ---------------------------------------------------------------------------
 // Micronutrients （微量栄養素） — the nullable nutrient fields that ride
 // alongside PFC + salt everywhere (food master, meal-log snapshots,
@@ -891,9 +895,22 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
   };
 }
 
+/** True when `date` is a real YYYY-MM-DD calendar date. */
+export function isRealDate(date: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const [y, m, d] = date.split("-").map(Number) as [number, number, number];
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
 const dateStr = z
   .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD");
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD")
+  .refine(isRealDate, "date must be a real calendar date");
 
 function dateToDays(s: string): number {
   const [y = 0, m = 1, d = 1] = s.split("-").map(Number);
@@ -1498,43 +1515,68 @@ async function appendSettingsChangeToHistory(db: Db): Promise<void> {
   });
 }
 
+/** Throws if any numeric nutrient value is NaN or Infinity. */
+function assertFiniteSnapshot<T extends Record<string, number | null>>(snapshot: T): T {
+  for (const [key, value] of Object.entries(snapshot)) {
+    if (value != null && !Number.isFinite(value)) {
+      throw new Error(`栄養値の計算結果が不正です（${key}）`);
+    }
+  }
+  return snapshot;
+}
+
 /** Scale factor from a food's basis to the logged quantity. */
 function scaleFactor(food: FoodRow, quantity: number, unit: string): number {
+  let k: number;
   if (food.basisType === "per100g") {
     let grams: number;
     if (unit === "g") {
       grams = quantity;
     } else if (food.unitGrams != null) {
+      if (!Number.isFinite(food.unitGrams) || food.unitGrams < MIN_UNIT_GRAMS) {
+        throw new Error(
+          `「${food.name}」の1単位のグラム数が不正なため、その単位では記録できません`,
+        );
+      }
       grams = quantity * food.unitGrams;
     } else {
       throw new Error(
         `「${food.name}」は${unit}あたりのグラム数が未設定のため、その単位では記録できません`,
       );
     }
-    return grams / 100;
-  }
-  // serving basis: quantity counts servings, unless given in grams.
-  if (unit === "g") {
+    k = grams / 100;
+  } else if (unit === "g") {
+    // serving basis: quantity counts servings, unless given in grams.
     if (food.unitGrams == null) {
       throw new Error(
         `「${food.name}」は1単位のグラム数が未設定のため、グラムでは記録できません`,
       );
     }
-    return quantity / food.unitGrams;
+    if (!Number.isFinite(food.unitGrams) || food.unitGrams < MIN_UNIT_GRAMS) {
+      throw new Error(
+        `「${food.name}」の1単位のグラム数が不正なため、グラムでは記録できません`,
+      );
+    }
+    k = quantity / food.unitGrams;
+  } else {
+    k = quantity;
   }
-  return quantity;
+  if (!Number.isFinite(k) || k < 0) {
+    throw new Error("量の換算結果が不正です");
+  }
+  return k;
 }
 
 function nutrientsFor(food: FoodRow, quantity: number, unit: string) {
   const k = scaleFactor(food, quantity, unit);
-  return {
+  return assertFiniteSnapshot({
     kcal: Math.round(food.kcal * k),
     proteinG: round1(food.proteinG * k),
     fatG: round1(food.fatG * k),
     carbsG: round1(food.carbsG * k),
     saltG: food.saltG == null ? null : round2(food.saltG * k),
     ...scaleMicros(microsOf(food), k),
-  };
+  });
 }
 
 async function loadDay(db: Db, date: string): Promise<LogRow[]> {
@@ -1649,7 +1691,13 @@ function nutrientsForGrams(food: FoodRow, grams: number) {
   if (food.basisType === "per100g") {
     return nutrientsFor(food, grams, "g");
   }
-  if (food.unitGrams == null) return null;
+  if (
+    food.unitGrams == null ||
+    !Number.isFinite(food.unitGrams) ||
+    food.unitGrams < MIN_UNIT_GRAMS
+  ) {
+    return null;
+  }
   return nutrientsFor(food, grams / food.unitGrams, food.defaultUnit);
 }
 
@@ -2009,7 +2057,7 @@ const foodInput = z.object({
     .describe("source が ai のとき必須: official（メーカー公式ページの公表値）／similar（公式ページが無く、類似品の公表値を代用）"),
   defaultAmount: z.number().positive().max(100000),
   defaultUnit: z.string().min(1).max(10),
-  unitGrams: z.number().positive().max(100000).nullable().optional(),
+  unitGrams: z.number().min(MIN_UNIT_GRAMS).max(100000).nullable().optional(),
 });
 
 export const Actions = {
@@ -2821,15 +2869,18 @@ export const Actions = {
       let next: Snapshot = current;
       if (args.quantity != null && args.quantity !== row.quantity) {
         const k = args.quantity / row.quantity;
+        if (!Number.isFinite(k) || k <= 0) {
+          throw new Error("量の換算結果が不正です");
+        }
         patch.quantity = args.quantity;
-        next = {
+        next = assertFiniteSnapshot({
           kcal: Math.round(row.kcal * k),
           proteinG: round1(row.proteinG * k),
           fatG: round1(row.fatG * k),
           carbsG: round1(row.carbsG * k),
           saltG: row.saltG == null ? null : round2(row.saltG * k),
           ...scaleMicros(microsOf(row), k),
-        };
+        });
         const d = basis?.decomposition;
         if (basis && d) {
           const scale = (pair: { own: number; decomposition: number }, r: (n: number) => number) => ({
