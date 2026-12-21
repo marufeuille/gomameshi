@@ -153,14 +153,71 @@ describe("rate limits on the public surface", () => {
 
   it("is not slipped by a path variant: those reach no handler either", async () => {
     // workers-oauth-provider matches its endpoints on an exact pathname and
-    // Hono is strict about the trailing slash and case, so a variant is a 404
-    // rather than an unlimited way in. The rules need no normalisation while
-    // that holds; this test is what notices if it stops holding.
+    // Hono is strict about the trailing slash and case, so a trailing-slash
+    // or case variant is a 404 rather than an unlimited way in.
     // /account/ and /billing/ are not in this list: their rules match the
     // whole subtree, so a variant of those is counted rather than missed.
-    for (const path of ["/register/", "/Register", "/token/", "/Token", "/authorize/", "/Authorize"]) {
+    for (const path of ["/register/", "/Register", "/token/", "/Token", "/authorize/", "/Authorize", "/%61uthorize/", "/%61uthorize/."]) {
       const f = fakes(false);
       const res = await call(path, { "cf-connecting-ip": IP }, f.withEnv, "POST");
+      expect(res.status, path).toBe(404);
+      for (const b of BINDINGS) expect(f.keys[b], `${path} ${b}`).toEqual([]);
+    }
+  });
+
+  const encodedAndUnnormalized: Array<{ path: string; method?: string; binding: Binding; name: string }> = [
+    { path: "/%62illing/checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/%62illing/portal", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/%61uth/google", binding: "AUTH_LIMITER", name: "auth" },
+    { path: "/%61uth/%67oogle/callback?state=x", binding: "AUTH_LIMITER", name: "auth" },
+    { path: "/%61uthorize", binding: "AUTHORIZE_LIMITER", name: "authorize" },
+    { path: "/%61uthorize", method: "POST", binding: "AUTHORIZE_LIMITER", name: "authorize" },
+    { path: "/%61ccount", binding: "ACCOUNT_LIMITER", name: "account" },
+    { path: "/%61ccount/export", binding: "ACCOUNT_LIMITER", name: "account" },
+    { path: "/%61ccount%2fexport", binding: "ACCOUNT_LIMITER", name: "account" },
+    { path: "/%72egister", method: "POST", binding: "REGISTER_LIMITER", name: "register" },
+    { path: "/%74oken", method: "POST", binding: "TOKEN_LIMITER", name: "token" },
+    { path: "/billing//checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "//billing/checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/billing/./checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/foo/../billing/checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/%2e/billing/checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/%61uth/%2e%2e/billing/checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/%62illing%5ccheckout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
+    { path: "/foo/..%2faccount", binding: "ACCOUNT_LIMITER", name: "account" },
+  ];
+
+  it.each(encodedAndUnnormalized)(
+    "normalizes $method $path before matching $binding",
+    async ({ path, method, binding, name }) => {
+      const f = fakes(false);
+      const res = await call(path, { "cf-connecting-ip": IP }, f.withEnv, method ?? "GET");
+
+      expect(res.status, path).toBe(429);
+      expect(f.keys[binding], path).toEqual([`${name}:${IP}`]);
+      expect(f.others(binding), path).toEqual(noKeys(binding));
+    },
+  );
+
+  it("rejects malformed percent-encoding in the pathname with 400", async () => {
+    for (const path of ["/%62illing/checkout%ZZ", "/%61uth/google%", "/%E0%A4%A", "/%61ccount/grants/%ZZ/revoke"]) {
+      const f = fakes(false);
+      const res = await call(path, { "cf-connecting-ip": IP }, f.withEnv);
+      expect(res.status, path).toBe(400);
+      expect(await res.json(), path).toEqual({ error: "invalid_path" });
+      for (const b of BINDINGS) expect(f.keys[b], `${path} ${b}`).toEqual([]);
+    }
+  });
+
+  it("does not route or count double-encoded paths", async () => {
+    for (const [method, path] of [
+      ["POST", "/%2562illing/checkout"],
+      ["GET", "/%2561uth/google"],
+      ["GET", "/%2561uthorize"],
+      ["GET", "/%2561ccount"],
+    ] as const) {
+      const f = fakes(false);
+      const res = await call(path, { "cf-connecting-ip": IP }, f.withEnv, method);
       expect(res.status, path).toBe(404);
       for (const b of BINDINGS) expect(f.keys[b], `${path} ${b}`).toEqual([]);
     }
