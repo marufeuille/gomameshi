@@ -61,6 +61,36 @@ describe("parseNoReleaseNoteReason", () => {
     });
   });
 
+  it("handles unclosed comments, nested comment delimiters, trailing comments, and unclosed/nested fences", () => {
+    expect(parseNoReleaseNoteReason("<!-- No-Release-Note: 未閉じコメント")).toEqual({
+      found: false,
+    });
+    expect(parseNoReleaseNoteReason("<!<!--x-->-- No-Release-Note: 偽装 -->")).toEqual({
+      found: false,
+    });
+    expect(parseNoReleaseNoteReason("No-<!--x-->Release-Note: 分割された偽装")).toEqual({
+      found: false,
+    });
+    expect(
+      parseNoReleaseNoteReason("No-Release-Note: 内部リファクタリングのみ <!-- note -->"),
+    ).toEqual({
+      found: true,
+      reason: "内部リファクタリングのみ",
+    });
+
+    const unclosedFence = ["```text", "No-Release-Note: 未閉じフェンス内の例"].join("\n");
+    expect(parseNoReleaseNoteReason(unclosedFence)).toEqual({ found: false });
+
+    const nestedFourBacktickFence = [
+      "````markdown",
+      "```",
+      "No-Release-Note: 4連フェンス内の例",
+      "```",
+      "````",
+    ].join("\n");
+    expect(parseNoReleaseNoteReason(nestedFourBacktickFence)).toEqual({ found: false });
+  });
+
   it("rejects empty, too-short, and placeholder reasons", () => {
     for (const body of [
       "No-Release-Note:",

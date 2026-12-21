@@ -64,9 +64,7 @@ export type NoReleaseNoteParseResult =
   | { readonly found: false; readonly invalidReason?: string };
 
 const NO_RELEASE_NOTE_LINE_RE =
-  /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?No-Release-Note(?:\*\*)?[ \t]*:[ \t]*(.*)$/gim;
-const FENCED_CODE_BLOCK_RE =
-  /^[ \t]*(```|~~~)[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm;
+  /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?No-Release-Note(?:\*\*)?[ \t]*:[ \t]*(.*)$/i;
 const ANGLE_PLACEHOLDER_RE = /^<.*>$/;
 const JP_REASON_PLACEHOLDER_RE = /<[^>]*理由[^>]*>/i;
 const GENERIC_PLACEHOLDER_RE =
@@ -86,18 +84,74 @@ function isValidNoReleaseNoteReason(trimmed: string): boolean {
   return true;
 }
 
+function stripHtmlComments(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf("<!--", i);
+    if (start === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, start);
+    const end = text.indexOf("-->", start + 4);
+    if (end === -1) {
+      break;
+    }
+    // Replace with a single space so split tokens cannot recombine.
+    out += " ";
+    i = end + 3;
+  }
+  return out;
+}
+
+function stripFencedCodeBlocks(text: string): string {
+  const out: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (const line of text.split("\n")) {
+    const trimmedStart = line.trimStart();
+    if (fenceChar !== null) {
+      const trimmed = trimmedStart.trimEnd();
+      let count = 0;
+      while (trimmed[count] === fenceChar) count++;
+      if (count >= fenceLen && count === trimmed.length) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const firstChar = trimmedStart[0];
+    if (firstChar === "`" || firstChar === "~") {
+      let count = 0;
+      while (trimmedStart[count] === firstChar) count++;
+      if (count >= 3) {
+        fenceChar = firstChar;
+        fenceLen = count;
+        continue;
+      }
+    }
+
+    out.push(line);
+  }
+
+  return out.join("\n");
+}
+
 export function parseNoReleaseNoteReason(
   prBody: string | null | undefined,
 ): NoReleaseNoteParseResult {
   if (!prBody) return { found: false };
 
   const normalized = prBody.replace(/\r\n?/g, "\n");
-  const withoutComments = normalized.replace(/<!--[\s\S]*?-->/g, "");
-  const withoutFences = withoutComments.replace(FENCED_CODE_BLOCK_RE, "");
+  const stripped = stripFencedCodeBlocks(stripHtmlComments(normalized));
 
   let invalidReason: string | undefined;
-  NO_RELEASE_NOTE_LINE_RE.lastIndex = 0;
-  for (let match = NO_RELEASE_NOTE_LINE_RE.exec(withoutFences); match !== null; match = NO_RELEASE_NOTE_LINE_RE.exec(withoutFences)) {
+  for (const line of stripped.split("\n")) {
+    const match = NO_RELEASE_NOTE_LINE_RE.exec(line);
+    if (!match) continue;
     const trimmed = (match[1] ?? "").trim();
     if (isValidNoReleaseNoteReason(trimmed)) {
       return { found: true, reason: trimmed };
