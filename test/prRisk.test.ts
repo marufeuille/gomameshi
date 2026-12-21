@@ -14,6 +14,8 @@ import {
   D1_MIGRATION_PATHS,
   DEPENDENCY_LOCK_PATHS,
   PUBLIC_PAGE_PATHS,
+  RELEASE_NOTES_PATH,
+  USER_FACING_RELEASE_NOTE_PATHS,
   USER_MIGRATION_PATH,
   WRANGLER_CONFIG_PATHS,
 } from "../scripts/sensitivePaths";
@@ -126,6 +128,8 @@ describe("assessPrRisk rule coverage", () => {
     ["repo-policy", "NOTICE"],
     ["repo-policy", "scripts/pr-risk.ts"],
     ["repo-policy", "scripts/prRisk.ts"],
+    ["repo-policy", "scripts/check-release-notes.ts"],
+    ["repo-policy", "scripts/releaseNotesCheck.ts"],
     ["repo-policy", "scripts/sensitivePaths.ts"],
   ])("matches rule %s for %s", (ruleId, filePath) => {
     const report = assessPrRisk([filePath]);
@@ -165,7 +169,7 @@ describe("assessPrRisk rule coverage", () => {
     const report = assessPrRisk([
       "test/mcp.test.ts",
       "server/src/billing.ts",
-      "server/src/foodMatch.ts",
+      "server/src/activity.ts",
       "./server/src/billing.ts",
       "AGENTS.md",
       "drizzle-control/0005.sql",
@@ -179,7 +183,7 @@ describe("assessPrRisk rule coverage", () => {
       "server/src/billing.ts",
     ]);
     expect(report.lowRiskFiles).toEqual([
-      "server/src/foodMatch.ts",
+      "server/src/activity.ts",
       "test/mcp.test.ts",
     ]);
     expect(report.reasons.map((r) => r.ruleId)).toEqual([
@@ -187,6 +191,53 @@ describe("assessPrRisk rule coverage", () => {
       "db-migrations",
       "repo-policy",
     ]);
+  });
+
+  it("flags USER_FACING_RELEASE_NOTE_PATHS as high risk when releaseNotes.ts is missing", () => {
+    for (const target of USER_FACING_RELEASE_NOTE_PATHS) {
+      const report = assessPrRisk([target]);
+      expect(report.risk, target).toBe("high");
+      expect(report.autoMergeAllowed, target).toBe(false);
+      expect(report.failClosed, target).toBe(false);
+      expect(report.reasons.map((r) => r.ruleId), target).toContain("missing-release-notes");
+      expect(report.highRiskFiles, target).toContain(target);
+      expect(
+        report.highRiskFiles.filter((f) => f === target),
+        `no duplicate for ${target}`,
+      ).toHaveLength(1);
+    }
+
+    const lowUserFacing = [
+      "server/src/instructions.ts",
+      "skills/meal-logging/SKILL.md",
+      "server/src/mcp.ts",
+      "server/src/actions.ts",
+      "server/src/foodMatch.ts",
+      "server/src/foodTableData.ts",
+      "server/src/catalog.ts",
+      "server/src/nutrients.ts",
+      "server/src/referenceIntakes.ts",
+    ];
+    for (const target of lowUserFacing) {
+      const withNotes = assessPrRisk([target, RELEASE_NOTES_PATH]);
+      expect(withNotes.risk, target).toBe("low");
+      expect(withNotes.autoMergeAllowed, target).toBe(true);
+      expect(withNotes.reasons, target).toEqual([]);
+    }
+
+    const articles = assessPrRisk(["server/src/articles.ts"]);
+    expect(articles.risk).toBe("high");
+    expect(articles.reasons.map((r) => r.ruleId)).toContain("public-pages-legal");
+    expect(articles.reasons.map((r) => r.ruleId)).not.toContain("missing-release-notes");
+
+    const nonUserFacingLow = assessPrRisk([
+      "test/mcp.test.ts",
+      "server/src/activity.ts",
+      "docs/ai-workflow-eval.md",
+    ]);
+    expect(nonUserFacingLow.risk).toBe("low");
+    expect(nonUserFacingLow.autoMergeAllowed).toBe(true);
+    expect(nonUserFacingLow.reasons).toEqual([]);
   });
 });
 
@@ -226,6 +277,7 @@ describe("path normalization and fail-closed handling", () => {
       "auth-security",
       "config-infra",
       "repo-policy",
+      "missing-release-notes",
     ]);
   });
 
@@ -383,7 +435,7 @@ describe("formatPrRiskMarkdown", () => {
     expect(highMd).toContain("`server/src/billing.ts`");
     expect(highMd).toContain("`test/mcp.test.ts`");
 
-    const lowMd = formatPrRiskMarkdown(assessPrRisk(["server/src/foodMatch.ts"]));
+    const lowMd = formatPrRiskMarkdown(assessPrRisk(["server/src/activity.ts"]));
     expect(lowMd).toContain("LOW（自動マージ可）");
     expect(lowMd).toContain("自動マージ可否**: 可");
     expect(lowMd).toContain("高リスクパスへの変更は検出されませんでした。");
