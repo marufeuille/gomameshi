@@ -31,4 +31,11 @@ describe("meal-logging rules", () => {
   it("prioritizes the composition table and decomposition before official/similar web lookup", () => {
     expect(INSTRUCTIONS).toMatch(/成分表.*分解.*公式.*類似品/);
   });
+
+  it("guides dish decomposition and discourages overriding corrections with another cooking method (GOMA-316)", () => {
+    expect(INSTRUCTIONS).toContain("別調理法で押し切らない");
+    expect(INSTRUCTIONS).toContain("一般料理は材料へ分解（dish）");
+    expect(INSTRUCTIONS).toContain("代用は最終手段");
+    expect(INSTRUCTIONS).not.toContain("weak か none の品目（近い食品での代用）");
+  });
 });

@@ -147,6 +147,11 @@ describe("the shared composition table", () => {
     expect(top("オリーブオイル")).toEqual({ name: "オリーブ油", strength: "exact" });
     expect(top("鶏胸肉")?.name).toBe("鶏むね肉（皮なし）");
     expect(top("サバ")).toEqual({ name: "さば（まさば・生）", strength: "exact" });
+    expect(top("あじ")).toEqual({ name: "まあじ 皮つき 生", strength: "close" });
+    expect(top("アジ")).toEqual({ name: "まあじ 皮つき 生", strength: "close" });
+    expect(top("いわし")).toEqual({ name: "まいわし 生", strength: "close" });
+    expect(top("イワシ")).toEqual({ name: "まいわし 生", strength: "close" });
+    expect(top("さば焼き")).toEqual({ name: "まさば 焼き", strength: "exact" });
     expect(top("オートミール")).toEqual({ name: "えんばく オートミール", strength: "exact" });
     expect(top("おーとみーる")).toEqual({ name: "えんばく オートミール", strength: "exact" });
     expect(top("えんばく オートミール")).toEqual({ name: "えんばく オートミール", strength: "exact" });

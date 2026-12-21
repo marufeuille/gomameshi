@@ -833,7 +833,15 @@ describe("OAuth + MCP", () => {
         match: string;
         candidates: Array<{ id: number; name: string; match: string; defaultUnit: string }>;
       }>;
+      hint?: string;
     };
+    const allFirm = await tool<Resolved>(token, "resolve_foods", {
+      names: ["ごはん", "タマネギ", "醤油", "いつものプロテイン"],
+      limit: 3,
+    });
+    expect(allFirm.isError).toBe(false);
+    expect(allFirm.data.hint).toBeUndefined();
+
     const res = await tool<Resolved>(token, "resolve_foods", {
       names: ["ごはん", "タマネギ", "醤油", "いつものプロテイン", "トマト", "クスクス"],
       limit: 3,
@@ -847,6 +855,8 @@ describe("OAuth + MCP", () => {
     expect(protein!.candidates[0]).toMatchObject({ id: mine.data.id, match: "exact", defaultUnit: "杯" });
     expect(tomato!.match).toBe("weak");
     expect(none).toMatchObject({ match: "none", candidates: [] });
+    expect(res.data.hint).toContain("dish");
+    expect(res.data.hint).toContain("create_food");
     expect(rice!.candidates.length).toBeLessThanOrEqual(3);
 
     const tooMany = await tool(token, "resolve_foods", {
