@@ -38,4 +38,9 @@ describe("meal-logging rules", () => {
     expect(INSTRUCTIONS).toContain("代用は最終手段");
     expect(INSTRUCTIONS).not.toContain("weak か none の品目（近い食品での代用）");
   });
+
+  it("allows immediate logging for readable labels with explicit quantity", () => {
+    expect(INSTRUCTIONS).toMatch(/すぐ記録: .*ラベル読取＋量明示/);
+    expect(INSTRUCTIONS).toContain("Web調査の新規登録");
+  });
 });

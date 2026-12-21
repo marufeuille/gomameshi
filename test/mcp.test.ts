@@ -481,6 +481,10 @@ describe("OAuth + MCP", () => {
       ]),
     );
     expect(names).not.toContain("import_food_table");
+    const createFood = (json.result.tools as Array<{ name: string; description?: string }>).find(
+      (t) => t.name === "create_food",
+    );
+    expect(createFood?.description).toContain("食べた量も分かっているときは確認を挟まずそのまま log_meal で記録");
   });
 
   it("records, edits, soft-deletes and audits a meal", async () => {
@@ -858,6 +862,8 @@ describe("OAuth + MCP", () => {
     expect(none).toMatchObject({ match: "none", candidates: [] });
     expect(res.data.hint).toContain("dish");
     expect(res.data.hint).toContain("create_food");
+    expect(res.data.hint).toContain("source=label");
+    expect(res.data.hint).toContain("source=ai");
     expect(rice!.candidates.length).toBeLessThanOrEqual(3);
 
     const tooMany = await tool(token, "resolve_foods", {
