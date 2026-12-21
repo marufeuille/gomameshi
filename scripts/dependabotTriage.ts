@@ -326,8 +326,8 @@ export function validateWorkflowShaPins(workflowDiff: string): {
   }
 
   const violations: string[] = [];
+  let validUsesCount = 0;
   const standardUsesRe = /^\s*(?:-\s*)?uses:(.*)$/;
-  const nonStandardUsesRe = /^\s*(?:-\s*)?['"]?uses['"]?\s*:/;
   const flowUsesRe = /[{,]\s*['"]?uses['"]?\s*:/;
 
   for (const line of addedLines) {
@@ -344,13 +344,17 @@ export function validateWorkflowShaPins(workflowDiff: string): {
       const value = match[1].trim();
       if (!isPinnedActionRef(value)) {
         violations.push(value || "(empty uses: value)");
+      } else {
+        validUsesCount++;
       }
       continue;
     }
 
-    if (nonStandardUsesRe.test(line)) {
-      violations.push(trimmed);
-    }
+    violations.push(trimmed);
+  }
+
+  if (validUsesCount === 0 && violations.length === 0) {
+    return { ok: false, violations: ["(workflow diff has no pinned uses: additions)"] };
   }
 
   return { ok: violations.length === 0, violations };
@@ -423,7 +427,7 @@ export function classifyDependabotPr(
         priority: 4,
         needsAiReview: false,
         packageBumps: [],
-        rejectReason: `uses: が 40 桁 commit SHA で固定されていません: ${pinCheck.violations.join(", ")}`,
+        rejectReason: `uses: が 40 桁 commit SHA で固定されていないか、uses: 以外のワークフロー変更が含まれています: ${pinCheck.violations.join(", ")}`,
       };
     }
     return {
@@ -443,7 +447,7 @@ export function classifyDependabotPr(
         priority: 4,
         needsAiReview: false,
         packageBumps: [],
-        rejectReason: `uses: が 40 桁 commit SHA で固定されていません: ${pinCheck.violations.join(", ")}`,
+        rejectReason: `uses: が 40 桁 commit SHA で固定されていないか、uses: 以外のワークフロー変更が含まれています: ${pinCheck.violations.join(", ")}`,
       };
     }
   }
@@ -468,7 +472,6 @@ export function classifyDependabotPr(
 
   if (
     touchesPackageJson &&
-    packageBumps.length > 0 &&
     packageParse.softAnomalies.some((anomaly) => anomaly.startsWith("unparsed:"))
   ) {
     return {
@@ -1119,7 +1122,7 @@ function categoryLabel(category: PrCategory): string {
 
 export function escapeSlackText(text: string): string {
   return text
-    .replace(/\r?\n/g, " ")
+    .replace(/\r\n|[\r\n]/g, " ")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
@@ -1151,7 +1154,7 @@ function formatSlackLink(url: string, label: string): string {
 
 export function escapeMarkdownText(text: string): string {
   return text
-    .replace(/\r?\n/g, " ")
+    .replace(/\r\n|[\r\n]/g, " ")
     .replaceAll("\\", "\\\\")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -1167,7 +1170,7 @@ export function escapeMarkdownText(text: string): string {
 }
 
 export function escapeMarkdownInlineCode(text: string): string {
-  const singleLine = text.replace(/\r?\n/g, " ");
+  const singleLine = text.replace(/\r\n|[\r\n]/g, " ");
   let maxRun = 0;
   for (const match of singleLine.matchAll(/`+/g)) {
     if (match[0].length > maxRun) maxRun = match[0].length;

@@ -359,11 +359,9 @@ function collectUsageSnippets(packageNames: string[]): { text: string; truncated
   let totalChars = 0;
   let truncated = false;
 
+  const suffix = "... (truncated)";
   for (const filePath of files) {
-    if (totalChars >= MAX_USAGE_SNIPPETS_CHARS) {
-      truncated = true;
-      break;
-    }
+    if (truncated) break;
     if (!/\.(?:ts|mts|js|mjs|jsonc?|yml|yaml)$/.test(filePath)) continue;
     // Skip very large generated type files.
     if (filePath.endsWith("worker-configuration.d.ts")) continue;
@@ -374,13 +372,14 @@ function collectUsageSnippets(packageNames: string[]): { text: string; truncated
       const line = lines[i] ?? "";
       if (packageNames.some((pkg) => line.includes(pkg))) {
         const entry = `${relPath}:${i + 1}: ${line.trim().slice(0, 240)}`;
-        snippets.push(entry);
-        totalChars += entry.length + 1;
-        if (totalChars >= MAX_USAGE_SNIPPETS_CHARS) {
-          snippets.push("... (truncated)");
+        const separatorLen = snippets.length > 0 ? 1 : 0;
+        if (totalChars + separatorLen + entry.length + 1 + suffix.length > MAX_USAGE_SNIPPETS_CHARS) {
+          snippets.push(suffix);
           truncated = true;
           break;
         }
+        snippets.push(entry);
+        totalChars += separatorLen + entry.length;
       }
     }
   }
@@ -605,9 +604,7 @@ async function main(): Promise<void> {
       const commentsRes = fetchPrComments(report.repo, pr.number);
       if (!commentsRes.ok) {
         const reason = `PR コメントの取得に失敗したため安全側で保留しました: ${commentsRes.error.slice(0, 240)}`;
-        if (!args.dryRun) {
-          postPrComment(report.repo, pr.number, formatPrHoldComment(pr.headRefOid, reason));
-        }
+        console.warn(`PR #${pr.number} held without marker: ${reason}`);
         report.outcomes.push({
           prNumber: pr.number,
           title: pr.title,
@@ -622,9 +619,7 @@ async function main(): Promise<void> {
       const statusAfter = fetchPrStatus(report.repo, pr.number);
       if (statusAfter.headRefOid !== pr.headRefOid) {
         const reason = `初期検証中に head commit が変更されたため保留しました（expected=${pr.headRefOid.slice(0, 7)}, actual=${statusAfter.headRefOid.slice(0, 7)}）。`;
-        if (!args.dryRun) {
-          postPrComment(report.repo, pr.number, formatPrHoldComment(statusAfter.headRefOid, reason));
-        }
+        console.warn(`PR #${pr.number} held without marker: ${reason}`);
         report.outcomes.push({
           prNumber: pr.number,
           title: pr.title,
@@ -751,7 +746,7 @@ async function main(): Promise<void> {
           devDependencies,
         );
         if (!reval.ok) {
-          postPrComment(report.repo, currentPr.number, formatPrHoldComment(reval.headSha, reval.reason));
+          console.warn(`PR #${currentPr.number} held without marker: ${reval.reason}`);
           report.outcomes.push({
             prNumber: currentPr.number,
             title: currentPr.title,
@@ -819,11 +814,7 @@ async function main(): Promise<void> {
         currentPr.headRefOid,
       );
       if (!updateRes.ok) {
-        postPrComment(
-          report.repo,
-          currentPr.number,
-          formatPrHoldComment(currentPr.headRefOid, updateRes.reason),
-        );
+        console.warn(`PR #${currentPr.number} held without marker: ${updateRes.reason}`);
         report.outcomes.push({
           prNumber: currentPr.number,
           title: currentPr.title,
@@ -848,7 +839,7 @@ async function main(): Promise<void> {
           devDependencies,
         );
         if (!reval.ok) {
-          postPrComment(report.repo, currentPr.number, formatPrHoldComment(reval.headSha, reval.reason));
+          console.warn(`PR #${currentPr.number} held without marker: ${reval.reason}`);
           report.outcomes.push({
             prNumber: currentPr.number,
             title: currentPr.title,
@@ -1033,11 +1024,7 @@ async function main(): Promise<void> {
         const preMergeStatus = fetchPrStatus(report.repo, currentPr.number);
         if (preMergeStatus.headRefOid !== headSha) {
           const reason = `マージ直前に head commit が変更されたため保留しました（expected=${headSha.slice(0, 7)}, actual=${preMergeStatus.headRefOid.slice(0, 7)}）。`;
-          postPrComment(
-            report.repo,
-            currentPr.number,
-            formatPrHoldComment(preMergeStatus.headRefOid, reason),
-          );
+          console.warn(`PR #${currentPr.number} held without marker: ${reason}`);
           report.outcomes.push({
             prNumber: currentPr.number,
             title: currentPr.title,
@@ -1090,11 +1077,7 @@ async function main(): Promise<void> {
       const preMergeStatus = fetchPrStatus(report.repo, currentPr.number);
       if (preMergeStatus.headRefOid !== headSha) {
         const reason = `マージ直前に head commit が変更されたため保留しました（expected=${headSha.slice(0, 7)}, actual=${preMergeStatus.headRefOid.slice(0, 7)}）。`;
-        postPrComment(
-          report.repo,
-          currentPr.number,
-          formatPrHoldComment(preMergeStatus.headRefOid, reason),
-        );
+        console.warn(`PR #${currentPr.number} held without marker: ${reason}`);
         report.outcomes.push({
           prNumber: currentPr.number,
           title: currentPr.title,
