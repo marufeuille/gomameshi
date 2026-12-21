@@ -214,6 +214,10 @@ const INGREDIENT_ALIASES: Array<[string, string]> = [
   ["乾燥わかめ素干し", "わかめ乾燥わかめ素干し"],
   ["乾燥わかめ", "わかめ乾燥わかめ素干し"],
   ["米みそ", "米みそ淡色辛みそ"],
+  // Common fish names for dish decomposition (katakana is folded beforehand).
+  ["あじ", "まあじ"],
+  ["さば", "まさば"],
+  ["いわし", "まいわし"],
 ];
 
 /**

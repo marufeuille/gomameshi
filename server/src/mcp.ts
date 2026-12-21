@@ -749,18 +749,26 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "品名をまとめてマスタに対応づける",
       description:
-        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。候補には記録に使う基準値と既定の単位が付く。saltG が空（null）のときは返さない（キーが無い＝不明であり 0 ではない）。",
+        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。weak または none を含むときは対応方針の hint を返す。候補には記録に使う基準値と既定の単位が付く。saltG が空（null）のときは返さない（キーが無い＝不明であり 0 ではない）。",
       inputSchema: Actions.resolveFoods.request,
       annotations: readOnly,
     },
     (args) =>
       read(async () => {
         const res = await call("resolveFoods", args);
+        const hasWeakOrNone = res.results.some(
+          (item) => item.match === "weak" || item.match === "none",
+        );
         return {
           results: res.results.map((item) => ({
             ...item,
             candidates: item.candidates.map((c) => pickNutrients(c, BASIC_NUTRIENT_SET)),
           })),
+          ...(hasWeakOrNone
+            ? {
+                hint: "match が weak / none の品目を別調理法など近い食品で安易に代用しない（特に本人が料理名・調理法を訂正したとき）。一般料理は成分表の材料へ分解し log_meal(type=dish) で計算する。市販品・外食チェーン・総菜は公式ページや公的DB（FRDB 等）、無ければ大手公式の類似品のみを参照し create_food(source=ai) で登録する。",
+              }
+            : {}),
         };
       }),
   );
@@ -1136,7 +1144,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         [
           "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
           "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。報告はこの値をそのまま使い、栄養素目標の残りを伝えるときは missing > 0 のときは値が無い品目があること（missing 件）と推定値を含むことを添え、1日だけで不足とは判断しない。",
-          "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物などの複合料理は、成分表に料理単位の食品があれば food の1品で、無ければ dish で構成要素ごとのグラムと根拠を渡す（だし・水は excluded）。本人が残したと言った分は除く。",
+          "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物や、竜田揚げ・照り焼き・炒め物など成分表にその調理法が無い一般料理は、料理単位の食品があれば food の1品で、無ければ別調理法で押し切らず dish で材料ごとのグラムと根拠を渡す（主材に加え衣・吸油分・下味調味料も含め、だし・水は excluded）。材料構成や分量比に迷う場合のみ、食品メーカー公式・公的機関・国立健康・栄養研究所 FRDB・NHK・管理栄養士監修などの標準レシピを参照して比率の根拠にし、栄養計算は成分表からサーバーで行う。本人が残したと言った分は除く。",
           "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
           "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素。source が ai のときは citation に kind（official=メーカー公表値 / similar=類似品）・name・url が入る）。basis.confidence が low のときは類似品由来の低確信度なので（lowConfidence がその栄養素）、返答で類似品であること・出典名と URL・確信度が低めであることを利用者に伝える。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
           "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値、またはメーカー公式／類似品の別と URL） | ほかの候補（本当にありえた別の食品だけ） |",
@@ -1202,7 +1210,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食事記録を修正",
       description:
-        "記録1件の日付・食事枠・量・外食フラグ・分解を直す。量を変えると、その記録の栄養値（と分解の量）を新旧の量の比で計算し直す（記録したときの基準を保つ）。decomposition を渡すと、食品の記録の分解を置き換え、食品に無い値を埋め直す（量は直したあとの食べた量に対して書く。直した分解は、次に同じ食品を記録するときに引き継がれる）。修正前も修正後も6日前〜今日の記録だけ。",
+        "記録1件の日付・食事枠・量・外食フラグ・分解を直す。食品そのものの変更や food ↔ dish の切替はできないため、delete_meal_log ＋ log_meal で差し替える。量を変えると、その記録の栄養値（と分解の量）を新旧の量の比で計算し直す（記録したときの基準を保つ）。decomposition を渡すと、食品の記録の分解を置き換え、食品に無い値を埋め直す（量は直したあとの食べた量に対して書く。直した分解は、次に同じ食品を記録するときに引き継がれる）。修正前も修正後も6日前〜今日の記録だけ。",
       inputSchema: Actions.updateMealLog.request,
       annotations: changing,
     },
@@ -1244,8 +1252,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI がウェブで調べた値。sourceName・sourceUrl・sourceKind 必須）／manual（手入力）。",
-          "あくまで成分表（resolve_foods / search_foods や log_meal の decomposition）が優先。成分表から導けない市販品（コンビニ商品・プロテインなど）では、栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。",
-          "ラベルが手に入らない（外食・廃棄済み・口頭申告など）ときは、次点としてウェブで探し source=ai で登録する。まずメーカー公式ページの公表値（sourceKind: official）を探し、無ければ類似品の公表値（sourceKind: similar、sourceName にその商品名やページ名、sourceUrl に URL）を代用する。1つの食品で公式値と類似品の値は混ぜない。類似品の値は確信度の低い推定値として記録され、返答ではメーカー公表値か類似品か・出典名と URL・類似品なら確信度が低めであることを利用者に伝える。あとからラベルや公式ページが見つかれば update_food で差し替える。",
+          "あくまで成分表（resolve_foods / search_foods や一般料理の log_meal の dish 分解、decomposition）が優先。分解しにくい市販品・外食チェーン・総菜（コンビニ商品・プロテインなど）では、栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録する（source は label。1個あたりの表示なら basisType は serving）。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。範囲で書かれた値（例: 食物繊維 0〜1.4g）は null にする。",
+          "ラベルが手に入らない（外食・廃棄済み・口頭申告など）ときは、次点としてウェブで探し source=ai で登録する。参照先はメーカー公式・外食チェーン公式・公的DB（文科省・国立健康・栄養研究所 FRDB 等）の公表値（sourceKind: official）、無ければ同カテゴリのメーカーや大手コンビニ・スーパー公式の類似品公表値（sourceKind: similar、sourceName にその商品名やページ名、sourceUrl に URL）に絞る。個人ブログ・まとめ記事・出典不明の推定カロリー記事は使わない。1つの食品で公式値と類似品の値は混ぜない。類似品の値は確信度の低い推定値として記録され、返答では公表値か類似品か・出典名と URL・類似品なら確信度が低めであることを利用者に伝える。あとからラベルや公式ページが見つかれば update_food で差し替える。",
           "登録する値は、ラベルか出典のある値だけ。根拠のない推測では埋めない。ラベルに無い微量栄養素は null のまま登録してよい。記録するときに log_meal の decomposition（成分表への分解）で補える。少し調べても妥当な値が無い項目も null でよい。",
         ].join("\n"),
       inputSchema: foodFields,
