@@ -16,6 +16,7 @@
     "cf-typegen": "wrangler types --strict-vars=false server/worker-configuration.d.ts",
     "release:check": "bun scripts/release-check.ts",
     "pr:risk": "bun scripts/pr-risk.ts",
+    "check:release-notes": "bun scripts/check-release-notes.ts",
     "eval:workflow": "bun scripts/eval-workflow.ts",
     "eval:auto": "bun scripts/eval-auto.ts",
     "deploy": "wrangler deploy"

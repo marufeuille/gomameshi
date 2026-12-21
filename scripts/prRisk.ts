@@ -11,6 +11,8 @@ import {
   D1_MIGRATION_PATHS,
   DEPENDENCY_LOCK_PATHS,
   PUBLIC_PAGE_PATHS,
+  RELEASE_NOTES_PATH,
+  USER_FACING_RELEASE_NOTE_PATHS,
   USER_MIGRATION_PATH,
   WRANGLER_CONFIG_PATHS,
   matchesTrigger,
@@ -190,6 +192,8 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
       "NOTICE",
       "scripts/pr-risk.ts",
       "scripts/prRisk.ts",
+      "scripts/check-release-notes.ts",
+      "scripts/releaseNotesCheck.ts",
       "scripts/sensitivePaths.ts",
     ],
   },
@@ -315,6 +319,26 @@ export function assessPrRisk(
       label: rule.label,
       reason: rule.reason,
       matchedFiles,
+    });
+  }
+
+  const userFacingFiles = changedFiles.filter((file) => {
+    const lowerPath = file.toLowerCase();
+    return USER_FACING_RELEASE_NOTE_PATHS.some((trigger) =>
+      matchesTrigger(lowerPath, trigger.toLowerCase()),
+    );
+  });
+  const hasReleaseNotesUpdate = changedFiles.some((file) =>
+    matchesTrigger(file.toLowerCase(), RELEASE_NOTES_PATH.toLowerCase()),
+  );
+  if (userFacingFiles.length > 0 && !hasReleaseNotesUpdate) {
+    for (const file of userFacingFiles) highRiskSet.add(file);
+    reasons.push({
+      ruleId: "missing-release-notes",
+      label: "利用者向け変更のリリースノート未更新",
+      reason:
+        "利用者から見える挙動に影響するファイルが変更されていますが server/src/releaseNotes.ts が未更新です。リリースノートを追記して bun run gen:changelog を実行するか、不要な理由を PR 本文へ明記（No-Release-Note: <理由>）したうえで人間レビューを受けてください",
+      matchedFiles: userFacingFiles,
     });
   }
 

@@ -317,6 +317,8 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     expect(ids).not.toContain("config.userdb-migrations");
     expect(ids).toContain("config.public-pages");
     expect(ids).toContain("config.release-notes-needed");
+    expect(items.find((i) => i.id === "config.release-notes-needed")?.required).toBe(true);
+    expect(ids).not.toContain("config.release-notes-needed-internal");
     expect(ids).toContain("config.billing");
     expect(ids).toContain("config.auth");
     expect(ids).toContain("config.wrangler-secrets");
@@ -393,6 +395,7 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     expect(ids).not.toContain("config.public-pages");
     expect(ids).not.toContain("config.release-notes");
     expect(ids).not.toContain("config.release-notes-needed");
+    expect(ids).not.toContain("config.release-notes-needed-internal");
     const merged = items.find((i) => i.id === "config.public-pages-and-notes");
     expect(merged?.detail).toContain("https://dev.example.app/updates");
     expect(merged?.detail).toContain("2026-12-19-3");
@@ -411,9 +414,26 @@ describe("matchesTrigger / buildPreDiffAndPackChecks", () => {
     const ids = items.map((i) => i.id);
     expect(ids).toContain("config.release-notes");
     expect(ids).not.toContain("config.release-notes-needed");
+    expect(ids).not.toContain("config.release-notes-needed-internal");
     expect(items.find((i) => i.id === "config.release-notes")?.detail).toContain(
       "https://dev.example.app/updates",
     );
+  });
+
+  it("emits optional config.release-notes-needed-internal only for non-user-facing server/src changes", () => {
+    const items = buildPreDiffAndPackChecks({
+      changedFiles: ["server/src/rateLimit.ts", "server/src/articles.ts"],
+      hasDiff: true,
+      includePacks: [],
+      includeAllPacks: false,
+      packResults: [],
+    });
+    const ids = items.map((i) => i.id);
+    expect(ids).not.toContain("config.release-notes-needed");
+    expect(ids).toContain("config.release-notes-needed-internal");
+    expect(
+      items.find((i) => i.id === "config.release-notes-needed-internal")?.required,
+    ).toBe(false);
   });
 
   it("replaces placeholder with loaded pack items and suppresses dev-mcp-smoke when all pass", () => {

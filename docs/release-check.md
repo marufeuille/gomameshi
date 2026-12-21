@@ -107,7 +107,8 @@ bun run release:check -- --phase post
 | `server/src/userMigrations.ts` | （`dev で AI クライアントから 1 回試す` に統合。自動評価パック通過時も既存アカウント確認を残す） | 必須 |
 | `server/src/publicPages.ts`, `articles.ts`, `legalNotice.ts`, `styles.ts`, `html.ts`, `heroImageData.ts` | 公開ページ表示確認（`releaseNotes.ts` と両方変更時は 1 行に統合） | 必須 |
 | `server/src/releaseNotes.ts`, `CHANGELOG.md` | リリースノート確認（`publicPages.ts` 等と両方変更時は 1 行に統合） | 必須 |
-| `server/src/`（`releaseNotes.ts` 未変更時） | リリースノート追記要否の確認 | 任意 |
+| `USER_FACING_RELEASE_NOTE_PATHS`（`server/src/instructions.ts`, `skills/meal-logging/SKILL.md`, `mcp.ts`, `actions.ts`, `foodMatch.ts`, `foodTableData.ts`, `catalog.ts`, `nutrients.ts`, `referenceIntakes.ts`, `publicPages.ts`, `accountRoutes.ts`, `billingRoutes.ts`, `mcpGate.ts`, `oauth.ts`、`releaseNotes.ts` 未変更時） | リリースノート追記の確認（利用者向け変更あり） | 必須 |
+| その他の `server/src/`（`releaseNotes.ts` および上記対象外のみ変更時） | リリースノート追記要否の確認（その他 `server/src/`） | 任意 |
 | `server/src/billing.ts`, `billingRoutes.ts`, `stripe.ts`, `mcpGate.ts` | 課金・Stripe 確認 | 必須 |
 | `server/src/oauth.ts`, `saasAuth.ts`, `google.ts`, `session.ts`, `turnstile.ts`, `accountRoutes.ts`, `access.ts` | 認証・アカウント確認 | 必須 |
 | `wrangler.jsonc`, `server/src/config.ts` | 設定・シークレット確認 | 必須 |

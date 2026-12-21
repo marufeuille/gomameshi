@@ -42,6 +42,38 @@ export const WRANGLER_CONFIG_PATHS = [
 
 export const DEPENDENCY_LOCK_PATHS = ["bun.lock"] as const;
 
+export const RELEASE_NOTES_PATH = "server/src/releaseNotes.ts" as const;
+
+export const RELEASE_NOTES_PATHS = [
+  RELEASE_NOTES_PATH,
+  "CHANGELOG.md",
+] as const;
+
+/**
+ * Paths whose changes typically affect user-visible behavior (AI meal-logging
+ * instructions, MCP tools/descriptions, food matching/catalog, nutrition
+ * calculations, reference intakes, and user-facing pages/flows).
+ *
+ * Excludes `server/src/articles.ts` because scheduled article-sync PRs update
+ * `/articles` listings automatically without adding a release note entry.
+ */
+export const USER_FACING_RELEASE_NOTE_PATHS = [
+  "server/src/instructions.ts",
+  "skills/meal-logging/SKILL.md",
+  "server/src/mcp.ts",
+  "server/src/actions.ts",
+  "server/src/foodMatch.ts",
+  "server/src/foodTableData.ts",
+  "server/src/catalog.ts",
+  "server/src/nutrients.ts",
+  "server/src/referenceIntakes.ts",
+  "server/src/publicPages.ts",
+  "server/src/accountRoutes.ts",
+  "server/src/billingRoutes.ts",
+  "server/src/mcpGate.ts",
+  "server/src/oauth.ts",
+] as const;
+
 export function matchesTrigger(filePath: string, trigger: string): boolean {
   if (trigger.endsWith("/")) {
     return filePath.startsWith(trigger);
