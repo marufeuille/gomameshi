@@ -282,6 +282,224 @@ describe("UserDb", () => {
     });
   });
 
+  it("keeps USER_MIGRATIONS tags unique with non-empty statements", () => {
+    const tags = USER_MIGRATIONS.map((m) => m.tag);
+    expect(new Set(tags).size).toBe(tags.length);
+    for (const m of USER_MIGRATIONS) {
+      expect(m.tag.trim().length).toBeGreaterThan(0);
+      expect(m.statements.length).toBeGreaterThan(0);
+      for (const stmt of m.statements) {
+        expect(stmt.trim().length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("migrates an existing 0001_initial account to latest without losing data", async () => {
+    const user = "migrate-from-0001";
+    const stamp = Date.now();
+    await runInDurableObject(stubOf(user), async (_i, state) => {
+      const sql = state.storage.sql;
+      // Drop everything created at startup so we can replay only 0001_initial.
+      const existing = sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name <> 'sqlite_sequence'",
+        )
+        .toArray();
+      for (const row of existing) {
+        sql.exec(`DROP TABLE "${row.name}"`);
+      }
+
+      expect(applyUserMigrations(state.storage, USER_MIGRATIONS.slice(0, 1))).toEqual([
+        "0001_initial",
+      ]);
+
+      sql.exec(
+        "INSERT INTO foods (id, name, basis_type, basis_label, kcal, protein_g, fat_g, carbs_g, source, default_amount, default_unit, created_at, updated_at) VALUES (1, '旧食品', 'per100g', '100gあたり', 120, 10, 2, 15, 'manual', 100, 'g', ?, ?)",
+        stamp,
+        stamp,
+      );
+      sql.exec(
+        "INSERT INTO meal_logs (date, slot, food_id, food_name, quantity, unit, kcal, protein_g, fat_g, carbs_g, salt_g, created_at) VALUES (?, 'breakfast', 1, '旧食品', 100, 'g', 120, 10, 2, 15, 0.5, ?)",
+        today,
+        stamp,
+      );
+      sql.exec("INSERT INTO settings (key, value) VALUES ('target_kcal', '2000')");
+      sql.exec(
+        "INSERT INTO target_history (effective_date, kcal, protein_g, fat_g, carbs_g, created_at, updated_at) VALUES (?, 2000, 120, 60, 245, ?, ?)",
+        today,
+        stamp,
+        stamp,
+      );
+      sql.exec(
+        "INSERT INTO recipes (title, source_type, source_url, ingredients_json, created_at, updated_at) VALUES ('旧レシピ', 'url', 'javascript:alert(1)', '[]', ?, ?)",
+        stamp,
+        stamp,
+      );
+      sql.exec(
+        "INSERT INTO consumption_groups (name, food_ids, created_at, updated_at) VALUES ('旧グループ', '[1]', ?, ?)",
+        stamp,
+        stamp,
+      );
+      sql.exec(
+        "INSERT INTO catalog_food_usage (food_id, use_count, last_used_at) VALUES (1001088, 3, ?)",
+        stamp,
+      );
+      sql.exec(
+        "INSERT INTO user_notes (key, category, content, created_at, updated_at) VALUES ('portion.old', 'portion', '100g', ?, ?)",
+        stamp,
+        stamp,
+      );
+
+      const applied = applyUserMigrations(state.storage, USER_MIGRATIONS);
+      expect(applied).toEqual(USER_MIGRATIONS.slice(1).map((m) => m.tag));
+    });
+
+    const profile = await toolIn<{ notes: Array<{ key: string }> }>(user, "get_profile", {});
+    expect(profile.isError).toBe(false);
+    expect(profile.data.notes.map((n) => n.key)).toContain("portion.old");
+
+    const targets = await toolIn<{
+      current: { targetKcal: number | null };
+      history: Array<{ kcal: number | null }>;
+    }>(user, "get_targets", {});
+    expect(targets.isError).toBe(false);
+    expect(targets.data.current.targetKcal).toBe(2000);
+    expect(targets.data.history[0]?.kcal).toBe(2000);
+
+    const logs = await toolIn<{ entries: Array<{ foodName: string }> }>(user, "list_meal_logs", {
+      startDate: today,
+      endDate: today,
+    });
+    expect(logs.isError).toBe(false);
+    expect(logs.data.entries.map((e) => e.foodName)).toEqual(["旧食品"]);
+
+    const summary = await toolIn<{ summaries: Array<{ kcal: number }> }>(
+      user,
+      "get_daily_summaries",
+      {
+        startDate: today,
+        endDate: today,
+      },
+    );
+    expect(summary.isError).toBe(false);
+    expect(summary.data.summaries[0]?.kcal).toBe(120);
+
+    const added = await toolIn(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: 1_012_004, quantity: 1, unit: "個" }],
+    });
+    expect(added.isError).toBe(false);
+
+    const created = await toolIn<{ id: number }>(user, "create_food", {
+      name: "移行後食品",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 50,
+      proteinG: 5,
+      fatG: 1,
+      carbsG: 5,
+      source: "manual",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+    expect(created.isError).toBe(false);
+
+    const snap = await stubOf(user).exportAll();
+    expect(snap.tables.foods).toHaveLength(2);
+    expect(snap.tables.meal_logs).toHaveLength(2);
+    expect(snap.tables.recipes).toHaveLength(1);
+    expect(snap.tables.recipes[0]?.source_url).toBeNull();
+    expect(snap.tables.consumption_groups).toHaveLength(1);
+    expect(snap.tables.catalog_food_usage).toHaveLength(2);
+    expect(snap.tables.user_notes).toHaveLength(1);
+  });
+
+  it("migrates an existing previous-version account to latest without losing data", async () => {
+    if (USER_MIGRATIONS.length < 2) return;
+    const user = "migrate-from-prev";
+    const stamp = Date.now();
+    await runInDurableObject(stubOf(user), async (_i, state) => {
+      const sql = state.storage.sql;
+      const existing = sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name <> 'sqlite_sequence'",
+        )
+        .toArray();
+      for (const row of existing) {
+        sql.exec(`DROP TABLE "${row.name}"`);
+      }
+
+      expect(applyUserMigrations(state.storage, USER_MIGRATIONS.slice(0, -1))).toEqual(
+        USER_MIGRATIONS.slice(0, -1).map((m) => m.tag),
+      );
+      sql.exec(
+        "INSERT INTO meal_logs (date, slot, food_id, food_name, quantity, unit, kcal, protein_g, fat_g, carbs_g, salt_g, created_at) VALUES (?, 'dinner', NULL, '直前版料理', 1, '食', 300, 15, 10, 35, 1.0, ?)",
+        today,
+        stamp,
+      );
+      sql.exec("INSERT INTO settings (key, value) VALUES ('target_kcal', '1900')");
+      sql.exec(
+        "INSERT INTO target_history (effective_date, kcal, protein_g, fat_g, carbs_g, created_at, updated_at) VALUES (?, 1900, 110, 55, 230, ?, ?)",
+        today,
+        stamp,
+        stamp,
+      );
+
+      expect(applyUserMigrations(state.storage, USER_MIGRATIONS)).toEqual([
+        USER_MIGRATIONS[USER_MIGRATIONS.length - 1]!.tag,
+      ]);
+    });
+
+    const profile = await toolIn(user, "get_profile", {});
+    expect(profile.isError).toBe(false);
+    const targets = await toolIn<{
+      current: { targetKcal: number | null };
+      history: Array<{ kcal: number | null }>;
+    }>(user, "get_targets", {});
+    expect(targets.isError).toBe(false);
+    expect(targets.data.current.targetKcal).toBe(1900);
+    expect(targets.data.history[0]?.kcal).toBe(1900);
+    const logs = await toolIn<{ entries: Array<{ foodName: string }> }>(user, "list_meal_logs", {
+      startDate: today,
+      endDate: today,
+    });
+    expect(logs.isError).toBe(false);
+    expect(logs.data.entries.map((e) => e.foodName)).toEqual(["直前版料理"]);
+    const summary = await toolIn<{ summaries: Array<{ kcal: number }> }>(
+      user,
+      "get_daily_summaries",
+      {
+        startDate: today,
+        endDate: today,
+      },
+    );
+    expect(summary.isError).toBe(false);
+    expect(summary.data.summaries[0]?.kcal).toBe(300);
+    const logged = await toolIn(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: 1_012_004, quantity: 1, unit: "個" }],
+    });
+    expect(logged.isError).toBe(false);
+    const created = await toolIn(user, "create_food", {
+      name: "最新移行後食品",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 80,
+      proteinG: 4,
+      fatG: 2,
+      carbsG: 12,
+      source: "manual",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+    expect(created.isError).toBe(false);
+    const snap = await stubOf(user).exportAll();
+    expect(snap.tables.meal_logs).toHaveLength(2);
+    expect(snap.tables.target_history).toHaveLength(1);
+  });
+
   it("clears source URLs that are not http(s) when migrating", async () => {
     await runInDurableObject(stubOf("source-url-sweep"), async (_i, state) => {
       const sql = state.storage.sql;

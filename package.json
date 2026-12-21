@@ -15,6 +15,7 @@
     "gen:food-table": "bun scripts/gen-food-table.ts",
     "cf-typegen": "wrangler types --strict-vars=false server/worker-configuration.d.ts",
     "release:check": "bun scripts/release-check.ts",
+    "check:pages": "bun scripts/check-pages-visual.ts",
     "pr:risk": "bun scripts/pr-risk.ts",
     "check:release-notes": "bun scripts/check-release-notes.ts",
     "eval:workflow": "bun scripts/eval-workflow.ts",
@@ -30,6 +31,7 @@
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.11.3",
+    "playwright-core": "^1.66.1",
     "typescript": "7.0.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.173.1"

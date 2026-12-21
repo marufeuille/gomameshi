@@ -133,6 +133,8 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
       "wrangler.saas-dev.jsonc",
       "server/worker-configuration.d.ts",
       "scripts/ensure-access.mjs",
+      "scripts/ensureAccessPolicy.mjs",
+      "scripts/ensureAccessPolicy.d.ts",
       "scripts/ensure-bot-exceptions.mjs",
     ],
     patterns: [
@@ -166,6 +168,8 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
     triggers: [
       "scripts/release-check.ts",
       "scripts/releaseCheck.ts",
+      "scripts/check-pages-visual.ts",
+      "scripts/pagesVisualCheck.ts",
       "scripts/release-preflight.ts",
       "scripts/releaseGithub.ts",
       "scripts/dependabot-automerge.ts",

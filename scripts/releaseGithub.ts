@@ -8,6 +8,7 @@ import {
   isSuccessfulDeploymentStatuses,
   selectLatestProductionDeploySha,
   type ActiveReleaseRun,
+  type CommitPullRequestInfo,
 } from "./releaseCheck";
 
 export interface CmdResult {
@@ -329,4 +330,37 @@ export async function cancelWorkflowRun(
   }
 
   return { alreadyCancelled: false, completed: false };
+}
+
+interface RawCommitPullRequest {
+  number?: unknown;
+  body?: unknown;
+  merged_at?: unknown;
+}
+
+export function fetchMergedPrsForCommit(
+  repo: string,
+  sha: string,
+): CommitPullRequestInfo[] {
+  assertSafeRepo(repo);
+  if (!isGitSha(sha)) {
+    throw new Error(`Invalid commit SHA: ${sha}`);
+  }
+  const parsed = ghApiJson<unknown>(
+    `repos/${repo}/commits/${encodeURIComponent(sha)}/pulls`,
+  );
+  if (!Array.isArray(parsed)) {
+    throw new Error(`pulls response for commit ${sha.slice(0, 7)} is not an array`);
+  }
+  const result: CommitPullRequestInfo[] = [];
+  for (const raw of parsed as RawCommitPullRequest[]) {
+    if (!raw || typeof raw !== "object") continue;
+    if (typeof raw.number !== "number" || !Number.isSafeInteger(raw.number)) continue;
+    const body = typeof raw.body === "string" ? raw.body : null;
+    const mergedAt = typeof raw.merged_at === "string" ? raw.merged_at : null;
+    if (mergedAt) {
+      result.push({ number: raw.number, body, mergedAt });
+    }
+  }
+  return result;
 }
