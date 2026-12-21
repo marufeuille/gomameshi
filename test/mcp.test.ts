@@ -2,6 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { beforeAll, describe, expect, it } from "vitest";
+import { isRealDate, MIN_UNIT_GRAMS } from "../server/src/actions";
 import {
   LEGAL_REVISION_NOTICE,
   profileLegalNotice,
@@ -170,6 +171,24 @@ describe("helpers", () => {
     expect(() => assertRecentDate("2026-12-07", now)).not.toThrow();
     expect(() => assertRecentDate("2026-12-06", now)).toThrow();
     expect(() => assertRecentDate("2026-12-14", now)).toThrow();
+  });
+
+  it("rejects non-existent calendar dates even when lexicographically in range", () => {
+    // 2026-03-02 JST: window is 2026-02-24..2026-03-02, so "2026-02-31" sorts inside it.
+    const now = new Date("2026-03-02T03:00:00Z");
+    expect(() => assertRecentDate("2026-02-31", now)).toThrow();
+    expect(() => assertRecentDate("2026-02-29", now)).toThrow();
+    expect(() => assertRecentDate("2026-02-28", now)).not.toThrow();
+
+    // 2024 is a leap year.
+    const leapNow = new Date("2024-03-01T03:00:00Z");
+    expect(() => assertRecentDate("2024-02-29", leapNow)).not.toThrow();
+
+    for (const bad of ["2026-02-29", "2026-02-31", "2026-04-31", "2026-13-01", "2026-00-10", "2026-01-00", "0026-02-01"]) {
+      expect(isRealDate(bad), bad).toBe(false);
+    }
+    expect(isRealDate("2024-02-29")).toBe(true);
+    expect(isRealDate("2026-12-21")).toBe(true);
   });
 
   it("only sends codes to allowlisted or loopback redirect URIs", () => {
@@ -1538,4 +1557,322 @@ describe("release notes in MCP serverInfo and get_profile", () => {
     expect("updates" in second).toBe(false);
   });
 });
+
+describe("MCP / Actions input validation regressions", () => {
+  async function callToolIsolated<T = any>(
+    userName: string,
+    name: string,
+    args: unknown,
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "cli",
+          audience: "https://gomameshi.app/mcp",
+          scope: ["read", "write"],
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const msg = (
+        res.headers.get("content-type")?.includes("text/event-stream")
+          ? body
+              .split("\n")
+              .filter((l) => l.startsWith("data:"))
+              .map((l) => JSON.parse(l.slice(5)))
+              .find((m) => "result" in m || "error" in m)
+          : JSON.parse(body)
+      ) as {
+        result?: { content: Array<{ text: string }>; isError?: boolean };
+        error?: { message: string };
+      };
+      if (msg.error) {
+        return { isError: true, text: msg.error.message, data: null };
+      }
+      const result = msg.result!;
+      const text = result.content[0]!.text;
+      return {
+        isError: result.isError === true,
+        text,
+        data: (result.isError ? null : JSON.parse(text)) as T,
+      };
+    });
+  }
+
+  async function doSql<T>(userName: string, query: string, ...binds: unknown[]): Promise<T[]> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) =>
+      state.storage.sql.exec(query, ...binds).toArray() as unknown as T[],
+    );
+  }
+
+  it("strips control characters in update_meal_log decomposition strings", async () => {
+    const user = `val-sanitize-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    const createdFood = await callToolIsolated<{ id: number }>(user, "create_food", {
+      name: "サニタイズ確認用おにぎり",
+      basisType: "serving",
+      basisLabel: "1個",
+      kcal: 180,
+      proteinG: 4,
+      fatG: 1,
+      carbsG: 38,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "個",
+      unitGrams: 110,
+    });
+    expect(createdFood.isError, createdFood.text).toBe(false);
+
+    const logged = await callToolIsolated<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: createdFood.data!.id, quantity: 1, unit: "個" }],
+    });
+    expect(logged.isError, logged.text).toBe(false);
+    const logId = logged.data!.entries[0]!.id;
+
+    const updated = await callToolIsolated<{
+      entry: {
+        basis: {
+          decomposition: {
+            rationale: string;
+            parts: Array<{ partName: string; rationale: string }>;
+          } | null;
+        } | null;
+      };
+    }>(user, "update_meal_log", {
+      id: logId,
+      decomposition: {
+        rationale: "テスト\u0000根拠\u0007確認\u001F",
+        parts: [
+          {
+            partName: "ご飯\u0000部分\u007F",
+            foodId: RICE_ID,
+            grams: 100,
+            rationale: "内訳\u0008メモ\u000B",
+            status: "counted",
+          },
+        ],
+      },
+    });
+    expect(updated.isError, updated.text).toBe(false);
+    expect(updated.data!.entry.basis?.decomposition?.rationale).toBe("テスト根拠確認");
+    expect(updated.data!.entry.basis?.decomposition?.parts[0]?.partName).toBe("ご飯部分");
+    expect(updated.data!.entry.basis?.decomposition?.parts[0]?.rationale).toBe("内訳メモ");
+
+    const controlRe = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+    const [stored] = await doSql<{ nutrient_basis: string | null }>(
+      user,
+      "SELECT nutrient_basis FROM meal_logs WHERE id = ?",
+      logId,
+    );
+    expect(stored?.nutrient_basis).toBeTruthy();
+    const parsedBasis = JSON.parse(stored!.nutrient_basis!) as {
+      v: number;
+      data: {
+        decomposition: { rationale: string; parts: Array<{ partName: string; rationale: string }> };
+      };
+    };
+    expect(parsedBasis.data.decomposition.rationale).not.toMatch(controlRe);
+    expect(parsedBasis.data.decomposition.parts[0]?.partName).not.toMatch(controlRe);
+    expect(parsedBasis.data.decomposition.parts[0]?.rationale).not.toMatch(controlRe);
+
+    const [audit] = await doSql<{ input_json: string }>(
+      user,
+      "SELECT input_json FROM audit_logs WHERE tool = 'update_meal_log' ORDER BY id DESC LIMIT 1",
+    );
+    expect(audit?.input_json).toBeTruthy();
+    const parsedInput = JSON.parse(audit!.input_json) as {
+      decomposition: { rationale: string; parts: Array<{ partName: string; rationale: string }> };
+    };
+    expect(parsedInput.decomposition.rationale).toBe("テスト根拠確認");
+    expect(parsedInput.decomposition.parts[0]?.partName).toBe("ご飯部分");
+    expect(parsedInput.decomposition.parts[0]?.rationale).toBe("内訳メモ");
+  });
+
+  it("rejects non-existent calendar dates across MCP tools", async () => {
+    const user = `val-date-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    const logRes = await callToolIsolated(user, "log_meal", {
+      date: "2026-02-31",
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    expect(logRes.isError).toBe(true);
+
+    const summaryRes = await callToolIsolated(user, "get_daily_summaries", {
+      startDate: "2026-02-31",
+      endDate: "2026-02-31",
+    });
+    expect(summaryRes.isError).toBe(true);
+
+    const paceRes = await callToolIsolated(user, "get_consumption_pace", {
+      since: "2026-02-29",
+    });
+    expect(paceRes.isError).toBe(true);
+
+    const logged = await callToolIsolated<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 50, unit: "g" }],
+    });
+    expect(logged.isError, logged.text).toBe(false);
+    const logId = logged.data!.entries[0]!.id;
+
+    const updateRes = await callToolIsolated(user, "update_meal_log", {
+      id: logId,
+      date: "2026-02-31",
+    });
+    expect(updateRes.isError).toBe(true);
+  });
+
+  it("rejects tiny unitGrams and never stores Infinity or NaN nutrition values", async () => {
+    const user = `val-unitgrams-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    // Schema boundary rejects values below MIN_UNIT_GRAMS.
+    for (const badUnitGrams of [1e-320, 0.001, MIN_UNIT_GRAMS / 2]) {
+      const rejected = await callToolIsolated(user, "create_food", {
+        name: "極小単位テスト食品",
+        basisType: "serving",
+        basisLabel: "1粒",
+        kcal: 10,
+        proteinG: 1,
+        fatG: 0,
+        carbsG: 1,
+        source: "manual",
+        defaultAmount: 1,
+        defaultUnit: "粒",
+        unitGrams: badUnitGrams,
+      });
+      expect(rejected.isError, String(badUnitGrams)).toBe(true);
+    }
+
+    // Legacy rows with subnormal unit_grams in SQLite must still fail cleanly.
+    const servingFood = await callToolIsolated<{ id: number }>(user, "create_food", {
+      name: "レガシー極小unitGrams食品",
+      basisType: "serving",
+      basisLabel: "1個",
+      kcal: 100,
+      proteinG: 5,
+      fatG: 2,
+      carbsG: 15,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "個",
+      unitGrams: 50,
+    });
+    expect(servingFood.isError, servingFood.text).toBe(false);
+    const servingFoodId = servingFood.data!.id;
+
+    await doSql(user, "UPDATE foods SET unit_grams = ? WHERE id = ?", 1e-320, servingFoodId);
+
+    const beforeCount = (
+      await doSql<{ c: number }>(
+        user,
+        "SELECT COUNT(*) AS c FROM meal_logs WHERE food_id = ?",
+        servingFoodId,
+      )
+    )[0]!.c;
+
+    const failedLog = await callToolIsolated(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: servingFoodId, quantity: 100, unit: "g" }],
+    });
+    expect(failedLog.isError).toBe(true);
+
+    const afterCount = (
+      await doSql<{ c: number }>(
+        user,
+        "SELECT COUNT(*) AS c FROM meal_logs WHERE food_id = ?",
+        servingFoodId,
+      )
+    )[0]!.c;
+    expect(afterCount).toBe(beforeCount);
+
+    // Blend calculation also refuses a legacy tiny unit_grams serving food.
+    const failedBlend = await callToolIsolated(user, "create_blend_food", {
+      name: "極小unitGrams配合テスト",
+      note: "regression test",
+      parts: [{ foodId: servingFoodId, grams: 100 }],
+    });
+    expect(failedBlend.isError).toBe(true);
+
+    // Legacy per100g food with tiny unit_grams fails cleanly for non-g units.
+    const per100Food = await callToolIsolated<{ id: number }>(user, "create_food", {
+      name: "レガシーper100g極小unitGrams食品",
+      basisType: "per100g",
+      basisLabel: "100g",
+      kcal: 100,
+      proteinG: 5,
+      fatG: 2,
+      carbsG: 15,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "個",
+      unitGrams: 50,
+    });
+    expect(per100Food.isError, per100Food.text).toBe(false);
+    const per100FoodId = per100Food.data!.id;
+    await doSql(user, "UPDATE foods SET unit_grams = ? WHERE id = ?", 1e-320, per100FoodId);
+
+    const failedPer100Log = await callToolIsolated(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: per100FoodId, quantity: 1, unit: "個" }],
+    });
+    expect(failedPer100Log.isError).toBe(true);
+
+    // update_meal_log refuses rescaling that overflows to Infinity / NaN.
+    const validLog = await callToolIsolated<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 100, unit: "g" }],
+    });
+    expect(validLog.isError, validLog.text).toBe(false);
+    const logId = validLog.data!.entries[0]!.id;
+    await doSql(user, "UPDATE meal_logs SET quantity = ? WHERE id = ?", 1e-320, logId);
+
+    const failedUpdate = await callToolIsolated(user, "update_meal_log", {
+      id: logId,
+      quantity: 100000,
+    });
+    expect(failedUpdate.isError).toBe(true);
+
+    const [row] = await doSql<{ kcal: number; protein_g: number }>(
+      user,
+      "SELECT kcal, protein_g FROM meal_logs WHERE id = ?",
+      logId,
+    );
+    expect(Number.isFinite(row!.kcal)).toBe(true);
+    expect(Number.isFinite(row!.protein_g)).toBe(true);
+  });
+});
+
 
