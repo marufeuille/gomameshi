@@ -404,6 +404,7 @@ export function registerAdminRoutes(app: Hono<HonoEnv>, getOptions: () => OAuthP
         gracePurges: result.gracePurges,
         pendingPurges: result.pendingPurges,
         expiredSessionsDeleted: result.expiredSessionsDeleted,
+        expiredSignInStatesDeleted: result.expiredSignInStatesDeleted,
       },
       result.now,
     );

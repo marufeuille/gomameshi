@@ -3,7 +3,7 @@
 // GET  /auth/google            the Turnstile challenge that guards sign-in
 // POST /auth/google            start sign-in once the challenge is solved
 //                              (PKCE + state + nonce, bound to this browser
-//                              by a sealed cookie)
+//                              by a sealed cookie and a single-use D1 row)
 // GET  /auth/google/callback   finish sign-in: register on first visit,
 //                              start a session, go back to return_to
 // POST /auth/logout            end the session
@@ -38,7 +38,7 @@ import {
   readSession,
   safeReturnTo,
 } from "./session";
-import { randomToken, readCookie, seal, sha256B64url, timingSafeEqual, unseal } from "./tokens";
+import { randomToken, readCookie, seal, sha256B64url, sha256Hex, timingSafeEqual, unseal } from "./tokens";
 import {
   TURNSTILE_CSP,
   TURNSTILE_FIELD,
@@ -245,6 +245,26 @@ export interface SaasRouteOptions {
   releaseNotes?: readonly ReleaseNote[];
 }
 
+/** Stores a single-use hash of the OAuth sign-in state in D1. */
+async function storeSignInState(db: D1Database, state: string, expiresAt: number, now: number): Promise<void> {
+  await db
+    .prepare("INSERT INTO signin_states (state_hash, expires_at, created_at) VALUES (?, ?, ?)")
+    .bind(await sha256Hex(state), expiresAt, now)
+    .run();
+}
+
+/**
+ * Atomically consumes a live sign-in state row in D1.
+ * Returns true only for the single request that deleted it.
+ */
+async function consumeSignInState(db: D1Database, state: string, now: number): Promise<boolean> {
+  const row = await db
+    .prepare("DELETE FROM signin_states WHERE state_hash = ? AND expires_at > ? RETURNING state_hash")
+    .bind(await sha256Hex(state), now)
+    .first<{ state_hash: string }>();
+  return row !== null;
+}
+
 export function registerSaasRoutes(app: Hono<HonoEnv>, opts?: SaasRouteOptions): void {
   const saasOnly = async (c: C, next: () => Promise<void>) => {
     if (appMode(c.env) !== "saas") return c.notFound();
@@ -254,15 +274,19 @@ export function registerSaasRoutes(app: Hono<HonoEnv>, opts?: SaasRouteOptions):
 
   /** Off to Google, with this browser's PKCE and nonce sealed into a cookie. */
   const toGoogle = async (cfg: SaasConfig, returnTo: string, ref: string | null, status = 302): Promise<Response> => {
+    const now = Date.now();
+    const expiresAt = now + STATE_TTL_SEC * 1000;
     const st: SignInState = {
       state: randomToken(32),
       nonce: randomToken(32),
       verifier: randomToken(32),
       returnTo,
       ...(ref ? { ref } : {}),
-      exp: Date.now() + STATE_TTL_SEC * 1000,
+      exp: expiresAt,
     };
     const sealed = await seal(cfg.sessionSecret, STATE_PURPOSE, st);
+    // Persist the single-use marker before issuing the cookie so failures fail closed.
+    await storeSignInState(cfg.db, st.state, expiresAt, now);
     return redirect(
       googleAuthUrl({
         clientId: cfg.googleClientId,
@@ -322,17 +346,28 @@ export function registerSaasRoutes(app: Hono<HonoEnv>, opts?: SaasRouteOptions):
   app.get("/auth/google/callback", async (c) => {
     const cfg = requireSaas(c);
     if (cfg instanceof Response) return cfg;
+    const now = Date.now();
     const clear = { "set-cookie": stateCookie("", 0) };
     const retry = `<p><a class="btn btn-soft" href="${escapeHtml(signInPath(DEFAULT_RETURN))}">もう一度サインインする</a></p>`;
 
     const sealed = readCookie(c.req.raw, STATE_COOKIE);
     const st = sealed ? await unseal<SignInState>(cfg.sessionSecret, STATE_PURPOSE, sealed) : null;
-    if (!st || typeof st.exp !== "number" || st.exp < Date.now()) {
+    if (!st || typeof st.exp !== "number" || !(st.exp > now) || typeof st.state !== "string" || !st.state) {
       return saasPage("ごまめし", `<div class="warn-box"><p class="warn">サインインの有効期限が切れました。</p></div>${retry}`, 400, clear);
     }
     const state = c.req.query("state");
     if (!state || !timingSafeEqual(state, st.state)) {
       return saasPage("ごまめし", `<div class="warn-box"><p class="warn">サインインを確認できませんでした。</p></div>${retry}`, 400, clear);
+    }
+    // Consume before checking error/code or exchanging with Google so a single
+    // Turnstile-passed cookie cannot be replayed across retries or accounts.
+    if (!(await consumeSignInState(cfg.db, st.state, now))) {
+      return saasPage(
+        "ごまめし",
+        `<div class="warn-box"><p class="warn">サインインの有効期限が切れたか、すでに使用されています。</p></div>${retry}`,
+        400,
+        clear,
+      );
     }
     if (c.req.query("error")) {
       return saasPage("ごまめし", `<div class="box"><p>サインインを中止しました。</p></div>${retry}`, 400, clear);

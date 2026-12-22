@@ -234,6 +234,12 @@ export async function pruneExpiredSessions(db: D1Database, now = Date.now()): Pr
   return r.meta.changes ?? 0;
 }
 
+/** Deletes expired Google sign-in states from the control D1. */
+export async function pruneExpiredSignInStates(db: D1Database, now = Date.now()): Promise<number> {
+  const r = await db.prepare("DELETE FROM signin_states WHERE expires_at <= ?").bind(now).run();
+  return r.meta.changes ?? 0;
+}
+
 export interface DailyMaintenanceDryRun {
   dryRun: true;
   now: number;
@@ -242,6 +248,7 @@ export interface DailyMaintenanceDryRun {
   graceExpired: { count: number; ids: string[] };
   pendingPurges: { count: number; ids: string[] };
   expiredSessions: number;
+  expiredSignInStates: number;
 }
 
 /** Read-only preview of what `runDailyMaintenance` would settle, purge, and prune. */
@@ -262,7 +269,16 @@ export async function previewDailyMaintenance(
   )`;
   const pendingWhere = "billing_status = 'deleted' AND data_purged_at IS NULL";
 
-  const [lapsedCount, lapsedRows, graceCount, graceRows, pendingCount, pendingRows, sessionCount] = await Promise.all([
+  const [
+    lapsedCount,
+    lapsedRows,
+    graceCount,
+    graceRows,
+    pendingCount,
+    pendingRows,
+    sessionCount,
+    signInStateCount,
+  ] = await Promise.all([
     db.prepare(`SELECT count(*) AS n FROM users WHERE ${lapsedWhere}`).bind(now).first<{ n: number }>(),
     db
       .prepare(`SELECT id FROM users WHERE ${lapsedWhere} ORDER BY created_at ASC, id ASC LIMIT ?2`)
@@ -281,6 +297,7 @@ export async function previewDailyMaintenance(
       .bind(limit)
       .all<{ id: string }>(),
     db.prepare("SELECT count(*) AS n FROM sessions WHERE expires_at <= ?").bind(now).first<{ n: number }>(),
+    db.prepare("SELECT count(*) AS n FROM signin_states WHERE expires_at <= ?").bind(now).first<{ n: number }>(),
   ]);
 
   return {
@@ -291,6 +308,7 @@ export async function previewDailyMaintenance(
     graceExpired: { count: graceCount?.n ?? 0, ids: graceRows.results.map((r) => r.id) },
     pendingPurges: { count: pendingCount?.n ?? 0, ids: pendingRows.results.map((r) => r.id) },
     expiredSessions: sessionCount?.n ?? 0,
+    expiredSignInStates: signInStateCount?.n ?? 0,
   };
 }
 
@@ -302,9 +320,10 @@ export interface DailyMaintenanceResult {
   gracePurges: PurgeBatchResult;
   pendingPurges: { done: number; failed: number; ids: string[] };
   expiredSessionsDeleted: number;
+  expiredSignInStatesDeleted: number;
 }
 
-/** Runs daily billing settlement, grace-period purges, interrupted purges, and session cleanup. */
+/** Runs daily billing settlement, grace-period purges, interrupted purges, and session/state cleanup. */
 export async function runDailyMaintenance(
   deps: PurgeDeps,
   opts: { limit?: number; now?: number } = {},
@@ -315,6 +334,7 @@ export async function runDailyMaintenance(
   const gracePurges = await purgeGraceExpiredAccounts(deps, { limit, now });
   const pendingPurges = await finishPendingPurges(deps, limit, now);
   const expiredSessionsDeleted = await pruneExpiredSessions(deps.db, now);
+  const expiredSignInStatesDeleted = await pruneExpiredSignInStates(deps.db, now);
   return {
     dryRun: false,
     now,
@@ -323,5 +343,6 @@ export async function runDailyMaintenance(
     gracePurges,
     pendingPurges,
     expiredSessionsDeleted,
+    expiredSignInStatesDeleted,
   };
 }

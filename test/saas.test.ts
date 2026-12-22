@@ -15,7 +15,7 @@ import { createAuthApp, createOAuthOptions } from "../server/src/oauth";
 import type { ReleaseNote } from "../server/src/releaseNotes";
 import * as schema from "../server/src/schema";
 import { safeReturnTo } from "../server/src/session";
-import { b64url, sha256B64url } from "../server/src/tokens";
+import { b64url, sha256B64url, sha256Hex } from "../server/src/tokens";
 import worker, { mcpAuthInfo } from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -323,6 +323,142 @@ describe("Google sign-in", () => {
     });
     expect(tampered.status).toBe(400);
     expect(await userBySub("google-sub-csrf")).toBeNull();
+    // Invalid state checks above must not consume the legitimate sign-in state.
+    const valid = await call(`/auth/google/callback?${new URLSearchParams({ code, state: g.state })}`, {
+      headers: { cookie: jar.header() },
+    });
+    expect(valid.status).toBe(302);
+    expect(await userBySub("google-sub-csrf")).not.toBeNull();
+  });
+
+  it("consumes the sign-in state hash once and rejects cookie/state replay across accounts", async () => {
+    const jar = new Jar();
+    const g = await startSignIn(jar);
+    const cookieHeader = jar.header();
+    const stateHash = await sha256Hex(g.state);
+
+    // Only the SHA-256 hash is stored in D1, never the raw state token.
+    const stored = await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?")
+      .bind(stateHash)
+      .first<{ state_hash: string }>();
+    expect(stored).toEqual({ state_hash: stateHash });
+    expect(
+      await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?").bind(g.state).first(),
+    ).toBeNull();
+
+    const code1 = `code-${crypto.randomUUID()}`;
+    const code2 = `code-${crypto.randomUUID()}`;
+    codes.set(code1, { sub: "google-sub-replay-1", nonce: g.nonce, challenge: g.challenge });
+    codes.set(code2, { sub: "google-sub-replay-2", nonce: g.nonce, challenge: g.challenge });
+
+    const first = await call(`/auth/google/callback?${new URLSearchParams({ code: code1, state: g.state })}`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(first.status).toBe(302);
+    expect(cookiesOf(first).get("__Host-google-signin")).toBe("");
+    expect(await userBySub("google-sub-replay-1")).not.toBeNull();
+    expect(
+      await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?").bind(stateHash).first(),
+    ).toBeNull();
+
+    // Replay the exact same sealed cookie and state with a second Google account's code.
+    const replay = await call(`/auth/google/callback?${new URLSearchParams({ code: code2, state: g.state })}`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(replay.status).toBe(400);
+    expect(await replay.text()).toContain("すでに使用されています");
+    expect(cookiesOf(replay).has("__Host-session")).toBe(false);
+    expect(await userBySub("google-sub-replay-2")).toBeNull();
+    // Rejected before contacting Google's token endpoint.
+    expect(codes.has(code2)).toBe(true);
+    codes.delete(code2);
+  });
+
+  it("consumes the sign-in state on error, missing code, and failed ID token verification", async () => {
+    const cases: Array<{ label: string; firstQuery: (state: string) => Record<string, string>; setup?: (g: { nonce: string; challenge: string }, code: string) => void }> = [
+      { label: "error", firstQuery: (state) => ({ state, error: "access_denied" }) },
+      { label: "missing code", firstQuery: (state) => ({ state }) },
+      {
+        label: "nonce mismatch",
+        firstQuery: (state) => ({ state, code: `code-bad-${state}` }),
+        setup: (g, code) => codes.set(code, { sub: "google-sub-bad-nonce", nonce: g.nonce, challenge: g.challenge, nonceOverride: "wrong" }),
+      },
+    ];
+    for (const tc of cases) {
+      const jar = new Jar();
+      const g = await startSignIn(jar);
+      const cookieHeader = jar.header();
+      const q = tc.firstQuery(g.state);
+      if (tc.setup && q.code) tc.setup(g, q.code);
+
+      const first = await call(`/auth/google/callback?${new URLSearchParams(q)}`, {
+        headers: { cookie: cookieHeader },
+      });
+      expect(first.status, tc.label).toBe(400);
+
+      const validCode = `code-${crypto.randomUUID()}`;
+      codes.set(validCode, { sub: `google-sub-after-${tc.label.replace(/\s+/g, "-")}`, nonce: g.nonce, challenge: g.challenge });
+      const replay = await call(`/auth/google/callback?${new URLSearchParams({ code: validCode, state: g.state })}`, {
+        headers: { cookie: cookieHeader },
+      });
+      expect(replay.status, `${tc.label} replay`).toBe(400);
+      expect(codes.has(validCode), `${tc.label} should not hit token endpoint`).toBe(true);
+      codes.delete(validCode);
+    }
+    expect(await userBySub("google-sub-bad-nonce")).toBeNull();
+  });
+
+  it("allows only one concurrent callback when the same cookie and state race", async () => {
+    const jar = new Jar();
+    const g = await startSignIn(jar);
+    const cookieHeader = jar.header();
+    const codeA = `code-${crypto.randomUUID()}`;
+    const codeB = `code-${crypto.randomUUID()}`;
+    codes.set(codeA, { sub: "google-sub-race-a", nonce: g.nonce, challenge: g.challenge });
+    codes.set(codeB, { sub: "google-sub-race-b", nonce: g.nonce, challenge: g.challenge });
+
+    const [resA, resB] = await Promise.all([
+      call(`/auth/google/callback?${new URLSearchParams({ code: codeA, state: g.state })}`, {
+        headers: { cookie: cookieHeader },
+      }),
+      call(`/auth/google/callback?${new URLSearchParams({ code: codeB, state: g.state })}`, {
+        headers: { cookie: cookieHeader },
+      }),
+    ]);
+    expect([resA.status, resB.status].sort()).toEqual([302, 400]);
+    const created = [await userBySub("google-sub-race-a"), await userBySub("google-sub-race-b")].filter(Boolean);
+    expect(created).toHaveLength(1);
+    codes.delete(codeA);
+    codes.delete(codeB);
+  });
+
+  it("rejects callbacks whose D1 state row is expired or missing", async () => {
+    const expiredJar = new Jar();
+    const expired = await startSignIn(expiredJar);
+    const expiredHash = await sha256Hex(expired.state);
+    await env.DB.prepare("UPDATE signin_states SET expires_at = ? WHERE state_hash = ?")
+      .bind(Date.now() - 1000, expiredHash)
+      .run();
+    const expiredCode = `code-${crypto.randomUUID()}`;
+    codes.set(expiredCode, { sub: "google-sub-db-expired", nonce: expired.nonce, challenge: expired.challenge });
+    const expiredRes = await call(`/auth/google/callback?${new URLSearchParams({ code: expiredCode, state: expired.state })}`, {
+      headers: { cookie: expiredJar.header() },
+    });
+    expect(expiredRes.status).toBe(400);
+    expect(await userBySub("google-sub-db-expired")).toBeNull();
+    codes.delete(expiredCode);
+
+    const missingJar = new Jar();
+    const missing = await startSignIn(missingJar);
+    await env.DB.prepare("DELETE FROM signin_states WHERE state_hash = ?").bind(await sha256Hex(missing.state)).run();
+    const missingCode = `code-${crypto.randomUUID()}`;
+    codes.set(missingCode, { sub: "google-sub-db-missing", nonce: missing.nonce, challenge: missing.challenge });
+    const missingRes = await call(`/auth/google/callback?${new URLSearchParams({ code: missingCode, state: missing.state })}`, {
+      headers: { cookie: missingJar.header() },
+    });
+    expect(missingRes.status).toBe(400);
+    expect(await userBySub("google-sub-db-missing")).toBeNull();
+    codes.delete(missingCode);
   });
 
   it("refuses an ID token issued for another sign-in (nonce)", async () => {
