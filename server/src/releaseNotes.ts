@@ -51,22 +51,6 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
-    id: "2026-12-23",
-    title: "トップページとアカウント画面の導入案内をわかりやすくしました",
-    scope: "saas",
-    announce: false,
-    items: [
-      {
-        kind: "improved",
-        text: "トップページに、普段のチャットで直接 AI に聞く場合との違い、3 ステップの始め方、Claude・ChatGPT・Claude Code などクライアント別の利用目安、下部の無料トライアル案内を追加しました。",
-      },
-      {
-        kind: "improved",
-        text: "アカウント画面で利用可能な状態（トライアル中・ご契約中・招待中）のときは「AI とつなぐ」の案内を契約フォームより先に表示するようにし、接続手順の補足、URL のクリック全選択、最初に話しかけるプロンプト例を追加しました。",
-      },
-    ],
-  },
-  {
     id: "2026-12-21",
     title: "成分表に無い調理法や料理名の訂正時に、材料へ分解して記録しやすくしました",
     scope: "all",
