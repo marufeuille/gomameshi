@@ -106,7 +106,7 @@ export async function backupUserDb(
 
 export const CONTROL_BACKUP_FORMAT = "gomameshi-control-db";
 
-/** Persistent control tables; ephemeral browser sessions are excluded by design. */
+/** Persistent control tables; ephemeral browser sessions and sign-in states are excluded by design. */
 export const CONTROL_BACKUP_TABLES = [
   "users",
   "trial_fingerprints",
@@ -196,6 +196,7 @@ const CONTROL_DELETE_ORDER = [
   "stripe_events",
   "blocked_subjects",
   "trial_fingerprints",
+  "signin_states",
   "sessions",
   "users",
 ] as const;

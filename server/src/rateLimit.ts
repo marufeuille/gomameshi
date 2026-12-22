@@ -86,13 +86,29 @@ const invalidPath = () => Response.json({ error: "invalid_path" }, { status: 400
 const tooManyJson = () =>
   Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
 
-const tooManyPage = () =>
-  page(
+const tooManyPage = (extraHeaders?: HeadersInit) => {
+  const headers = new Headers(extraHeaders);
+  headers.set("retry-after", "60");
+  return page(
     "ごまめし",
     '<div class="warn-box"><p class="warn">アクセスが集中しています。1 分ほど待ってからもう一度お試しください。</p></div>',
     429,
-    { "retry-after": "60" },
+    headers,
   );
+};
+
+export type AccountLimiterKind = "authorize" | "account" | "billing";
+
+// Separate key prefixes keep account-scoped buckets disjoint from the
+// IP-keyed buckets used by rateLimitPublic on the same RateLimit bindings.
+const ACCOUNT_LIMITERS: Record<
+  AccountLimiterKind,
+  { limiter: keyof PublicLimiters; keyPrefix: string; logName: string }
+> = {
+  authorize: { limiter: "AUTHORIZE_LIMITER", keyPrefix: "authorize-account", logName: "authorize-account" },
+  account: { limiter: "ACCOUNT_LIMITER", keyPrefix: "account-user", logName: "account-user" },
+  billing: { limiter: "BILLING_LIMITER", keyPrefix: "billing-account", logName: "billing-account" },
+};
 
 /**
  * Decode a pathname once and resolve backslashes, repeated slashes, and dot
@@ -147,4 +163,28 @@ export async function rateLimitPublic(request: Request, env: Partial<PublicLimit
   // limit fired and which one, never who hit it.
   console.warn(JSON.stringify({ msg: "rate limited", limiter: rule.name }));
   return rule.browser ? tooManyPage() : tooManyJson();
+}
+
+/**
+ * Account-scoped rate limit for authenticated browser routes (saas mode).
+ *
+ * Complements `rateLimitPublic` so rotating `CF-Connecting-IP` with the same
+ * session cannot bypass limits protecting Stripe, OAUTH_KV, and CIMD fetches.
+ * Returns null when the binding is absent (e.g. `wrangler.saas-dev.jsonc`) or
+ * the request is within the account's budget.
+ */
+export async function rateLimitAccount(
+  env: Partial<PublicLimiters>,
+  kind: AccountLimiterKind,
+  accountId: string,
+  extraHeaders?: HeadersInit,
+): Promise<Response | null> {
+  const spec = ACCOUNT_LIMITERS[kind];
+  const limiter = env[spec.limiter];
+  if (!limiter) return null;
+
+  const { success } = await limiter.limit({ key: `${spec.keyPrefix}:${accountId}` });
+  if (success) return null;
+  console.warn(JSON.stringify({ msg: "rate limited", limiter: spec.logName, user: accountId }));
+  return tooManyPage(extraHeaders);
 }

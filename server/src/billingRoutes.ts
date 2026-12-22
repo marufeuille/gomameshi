@@ -16,6 +16,8 @@ import {
 import { appMode, billingConfig, saasConfig, type BillingConfig } from "./config";
 import { redirect } from "./html";
 import { saasPage } from "./publicPages";
+import { rateLimitAccount } from "./rateLimit";
+import { MAX_FORM_BODY_BYTES, readBoundedFormData } from "./requestBody";
 import { requireSaas, signInPath, type HonoEnv } from "./saasAuth";
 import { checkCsrfToken, isSameOriginRequest, readSession, type Session } from "./session";
 import { StripeError, stripeClient, verifyStripeSignature, type StripeEvent } from "./stripe";
@@ -28,6 +30,9 @@ const MAX_WEBHOOK_BYTES = 1_000_000;
 const notReady = () =>
   saasPage("ごまめし", '<div class="box"><p>お支払いの受付を準備中です。しばらくしてからお試しください。</p></div>', 503);
 const badRequest = () => saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
+const badFormRequest = () => saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 400);
+const tooLarge = () =>
+  saasPage("ごまめし", '<div class="warn-box"><p class="warn">リクエストのサイズが大きすぎます。</p></div>', 413);
 const stripeDown = () =>
   saasPage(
     "ごまめし",
@@ -54,9 +59,10 @@ export async function formSession(
   if (!isSameOriginRequest(c.req.raw, origin)) return badRequest();
   const current = await readSession(db, c.req.raw);
   if (!current) return redirect(signInPath("/account"), undefined, 303);
-  const form = await c.req.raw.formData();
-  if (!(await checkCsrfToken(secret, current.session, form.get("csrf")))) return badRequest();
-  return { session: current.session, form };
+  const got = await readBoundedFormData(c.req.raw, MAX_FORM_BODY_BYTES);
+  if (!got.ok) return got.reason === "too_large" ? tooLarge() : badFormRequest();
+  if (!(await checkCsrfToken(secret, current.session, got.form.get("csrf")))) return badRequest();
+  return { session: current.session, form: got.form };
 }
 
 export function registerBillingRoutes(app: Hono<HonoEnv>): void {
@@ -74,6 +80,8 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     if (billing instanceof Response) return billing;
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
+    const limited = await rateLimitAccount(c.env, "billing", got.session.account.id);
+    if (limited) return limited;
     if (got.form.get("agree") !== "1") {
       return saasPage(
         "ごまめし",
@@ -114,6 +122,8 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     if (billing instanceof Response) return billing;
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
+    const limited = await rateLimitAccount(c.env, "billing", got.session.account.id);
+    if (limited) return limited;
     const customerId = got.session.account.stripeCustomerId;
     if (!customerId || !got.session.account.stripeSubscriptionId) return redirect("/account", undefined, 303);
     try {

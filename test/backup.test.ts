@@ -121,7 +121,13 @@ describe("control D1 backup and restore", () => {
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf*' ORDER BY name",
     ).all<{ name: string }>();
     const actual = rows.results.map((r) => r.name);
-    const allowed = new Set<string>([...CONTROL_BACKUP_TABLES, "sessions", "d1_migrations", "sqlite_sequence"]);
+    const allowed = new Set<string>([
+      ...CONTROL_BACKUP_TABLES,
+      "sessions",
+      "signin_states",
+      "d1_migrations",
+      "sqlite_sequence",
+    ]);
     for (const table of actual) {
       expect(allowed.has(table), `unexpected control table missing from CONTROL_BACKUP_TABLES: ${table}`).toBe(true);
     }
@@ -131,6 +137,9 @@ describe("control D1 backup and restore", () => {
     const signed = await signInWithGoogle(env.DB, "p".repeat(48), "backup-sub-1");
     if (signed.kind !== "signed_in") throw new Error("expected sign-in");
     await createSession(env.DB, signed.account.id);
+    await env.DB.prepare("INSERT INTO signin_states (state_hash, expires_at, created_at) VALUES (?, ?, ?)")
+      .bind("state_hash_1", 999_999_999_999, 100)
+      .run();
     await env.DB.prepare("INSERT INTO blocked_subjects (sub_hash, blocked_at) VALUES (?, ?)").bind("blk_1", 100).run();
     await env.DB.prepare("INSERT INTO stripe_events (event_id, type, processed_at) VALUES (?, ?, ?)")
       .bind("evt_1", "checkout.session.completed", 200)
@@ -145,6 +154,7 @@ describe("control D1 backup and restore", () => {
     const result = await backupControlDb(env.DB, env.BACKUPS, now);
     expect(result.key).toBe("control/2026-12-12.json");
     expect(result.tables).not.toHaveProperty("sessions");
+    expect(result.tables).not.toHaveProperty("signin_states");
     expect(result.tables).not.toHaveProperty("d1_migrations");
     expect(result.tables.users).toBeGreaterThanOrEqual(1);
     expect(result.tables.invite_codes).toBeGreaterThanOrEqual(1);

@@ -329,10 +329,17 @@ function fetchPushCiForHead(repo: string, headSha: string): WorkflowRunStatus | 
   };
 }
 
+function formatGhError(res: { stderr: string; stdout: string }): string {
+  const raw = (res.stderr.trim() || res.stdout.trim() || "unknown error")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+  return raw.length <= 200 ? raw : `${raw.slice(0, 199)}…`;
+}
+
 function fetchSecurityAudit(
   repo: string,
   headSha: string,
-): { run: WorkflowRunStatus | null; matchedHead: boolean } {
+): { run: WorkflowRunStatus | null; matchedHead: boolean; fetchError: string | null } {
   const headRes = runCmd(
     [
       "gh",
@@ -341,25 +348,44 @@ function fetchSecurityAudit(
     ],
     ghEnv(),
   );
-  if (headRes.ok) {
-    try {
-      const parsed = JSON.parse(headRes.stdout) as { workflow_runs?: RawWorkflowRun[] };
-      const latest = (parsed.workflow_runs ?? []).sort((a, b) => b.id - a.id)[0];
-      if (latest) {
-        return {
-          run: {
-            headSha: latest.head_sha,
-            status: latest.status,
-            conclusion: latest.conclusion,
-            jobs: [],
-            htmlUrl: latest.html_url,
-          },
-          matchedHead: true,
-        };
-      }
-    } catch {
-      // Fall through to latest run query.
+  if (!headRes.ok) {
+    return {
+      run: null,
+      matchedHead: false,
+      fetchError: `対象コミット照会失敗: ${formatGhError(headRes)}`,
+    };
+  }
+  try {
+    const parsed = JSON.parse(headRes.stdout) as { workflow_runs?: unknown } | null;
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.workflow_runs)) {
+      return {
+        run: null,
+        matchedHead: false,
+        fetchError: "対象コミット照会レスポンスに workflow_runs 配列がありません",
+      };
     }
+    const latest = (parsed.workflow_runs as RawWorkflowRun[])
+      .filter((run) => typeof run?.head_sha === "string" && run.head_sha === headSha)
+      .sort((a, b) => b.id - a.id)[0];
+    if (latest) {
+      return {
+        run: {
+          headSha: latest.head_sha,
+          status: latest.status,
+          conclusion: latest.conclusion,
+          jobs: [],
+          htmlUrl: latest.html_url,
+        },
+        matchedHead: true,
+        fetchError: null,
+      };
+    }
+  } catch (e) {
+    return {
+      run: null,
+      matchedHead: false,
+      fetchError: `対象コミット照会レスポンスの JSON 解析失敗: ${e instanceof Error ? e.message : String(e)}`,
+    };
   }
 
   const latestRes = runCmd(
@@ -370,11 +396,26 @@ function fetchSecurityAudit(
     ],
     ghEnv(),
   );
-  if (!latestRes.ok) return { run: null, matchedHead: false };
+  if (!latestRes.ok) {
+    return {
+      run: null,
+      matchedHead: false,
+      fetchError: `対象コミットの実行履歴がなく、最新 main 実行照会にも失敗: ${formatGhError(latestRes)}`,
+    };
+  }
   try {
-    const parsed = JSON.parse(latestRes.stdout) as { workflow_runs?: RawWorkflowRun[] };
-    const latest = (parsed.workflow_runs ?? []).sort((a, b) => b.id - a.id)[0];
-    if (!latest) return { run: null, matchedHead: false };
+    const parsed = JSON.parse(latestRes.stdout) as { workflow_runs?: unknown } | null;
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.workflow_runs)) {
+      return {
+        run: null,
+        matchedHead: false,
+        fetchError: "最新 main 実行照会レスポンスに workflow_runs 配列がありません",
+      };
+    }
+    const latest = [...(parsed.workflow_runs as RawWorkflowRun[])].sort(
+      (a, b) => b.id - a.id,
+    )[0];
+    if (!latest) return { run: null, matchedHead: false, fetchError: null };
     return {
       run: {
         headSha: latest.head_sha,
@@ -384,9 +425,14 @@ function fetchSecurityAudit(
         htmlUrl: latest.html_url,
       },
       matchedHead: latest.head_sha === headSha,
+      fetchError: null,
     };
-  } catch {
-    return { run: null, matchedHead: false };
+  } catch (e) {
+    return {
+      run: null,
+      matchedHead: false,
+      fetchError: `最新 main 実行照会レスポンスの JSON 解析失敗: ${e instanceof Error ? e.message : String(e)}`,
+    };
   }
 }
 
@@ -704,7 +750,7 @@ async function main(): Promise<void> {
       ciPassed = ciItem.status === "pass";
       items.push(ciItem);
       const audit = fetchSecurityAudit(repo, headSha);
-      items.push(evaluateSecurityAudit(audit.run, audit.matchedHead));
+      items.push(evaluateSecurityAudit(audit.run, audit.matchedHead, audit.fetchError));
     } else if (args.skipCi) {
       items.push({
         id: "ci.skipped",

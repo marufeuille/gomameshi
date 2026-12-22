@@ -15,7 +15,7 @@ import { createAuthApp, createOAuthOptions } from "../server/src/oauth";
 import type { ReleaseNote } from "../server/src/releaseNotes";
 import * as schema from "../server/src/schema";
 import { safeReturnTo } from "../server/src/session";
-import { b64url, sha256B64url } from "../server/src/tokens";
+import { b64url, seal, sha256B64url, sha256Hex } from "../server/src/tokens";
 import worker, { mcpAuthInfo } from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -323,6 +323,142 @@ describe("Google sign-in", () => {
     });
     expect(tampered.status).toBe(400);
     expect(await userBySub("google-sub-csrf")).toBeNull();
+    // Invalid state checks above must not consume the legitimate sign-in state.
+    const valid = await call(`/auth/google/callback?${new URLSearchParams({ code, state: g.state })}`, {
+      headers: { cookie: jar.header() },
+    });
+    expect(valid.status).toBe(302);
+    expect(await userBySub("google-sub-csrf")).not.toBeNull();
+  });
+
+  it("consumes the sign-in state hash once and rejects cookie/state replay across accounts", async () => {
+    const jar = new Jar();
+    const g = await startSignIn(jar);
+    const cookieHeader = jar.header();
+    const stateHash = await sha256Hex(g.state);
+
+    // Only the SHA-256 hash is stored in D1, never the raw state token.
+    const stored = await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?")
+      .bind(stateHash)
+      .first<{ state_hash: string }>();
+    expect(stored).toEqual({ state_hash: stateHash });
+    expect(
+      await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?").bind(g.state).first(),
+    ).toBeNull();
+
+    const code1 = `code-${crypto.randomUUID()}`;
+    const code2 = `code-${crypto.randomUUID()}`;
+    codes.set(code1, { sub: "google-sub-replay-1", nonce: g.nonce, challenge: g.challenge });
+    codes.set(code2, { sub: "google-sub-replay-2", nonce: g.nonce, challenge: g.challenge });
+
+    const first = await call(`/auth/google/callback?${new URLSearchParams({ code: code1, state: g.state })}`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(first.status).toBe(302);
+    expect(cookiesOf(first).get("__Host-google-signin")).toBe("");
+    expect(await userBySub("google-sub-replay-1")).not.toBeNull();
+    expect(
+      await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?").bind(stateHash).first(),
+    ).toBeNull();
+
+    // Replay the exact same sealed cookie and state with a second Google account's code.
+    const replay = await call(`/auth/google/callback?${new URLSearchParams({ code: code2, state: g.state })}`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(replay.status).toBe(400);
+    expect(await replay.text()).toContain("すでに使用されています");
+    expect(cookiesOf(replay).has("__Host-session")).toBe(false);
+    expect(await userBySub("google-sub-replay-2")).toBeNull();
+    // Rejected before contacting Google's token endpoint.
+    expect(codes.has(code2)).toBe(true);
+    codes.delete(code2);
+  });
+
+  it("consumes the sign-in state on error, missing code, and failed ID token verification", async () => {
+    const cases: Array<{ label: string; firstQuery: (state: string) => Record<string, string>; setup?: (g: { nonce: string; challenge: string }, code: string) => void }> = [
+      { label: "error", firstQuery: (state) => ({ state, error: "access_denied" }) },
+      { label: "missing code", firstQuery: (state) => ({ state }) },
+      {
+        label: "nonce mismatch",
+        firstQuery: (state) => ({ state, code: `code-bad-${state}` }),
+        setup: (g, code) => codes.set(code, { sub: "google-sub-bad-nonce", nonce: g.nonce, challenge: g.challenge, nonceOverride: "wrong" }),
+      },
+    ];
+    for (const tc of cases) {
+      const jar = new Jar();
+      const g = await startSignIn(jar);
+      const cookieHeader = jar.header();
+      const q = tc.firstQuery(g.state);
+      if (tc.setup && q.code) tc.setup(g, q.code);
+
+      const first = await call(`/auth/google/callback?${new URLSearchParams(q)}`, {
+        headers: { cookie: cookieHeader },
+      });
+      expect(first.status, tc.label).toBe(400);
+
+      const validCode = `code-${crypto.randomUUID()}`;
+      codes.set(validCode, { sub: `google-sub-after-${tc.label.replace(/\s+/g, "-")}`, nonce: g.nonce, challenge: g.challenge });
+      const replay = await call(`/auth/google/callback?${new URLSearchParams({ code: validCode, state: g.state })}`, {
+        headers: { cookie: cookieHeader },
+      });
+      expect(replay.status, `${tc.label} replay`).toBe(400);
+      expect(codes.has(validCode), `${tc.label} should not hit token endpoint`).toBe(true);
+      codes.delete(validCode);
+    }
+    expect(await userBySub("google-sub-bad-nonce")).toBeNull();
+  });
+
+  it("allows only one concurrent callback when the same cookie and state race", async () => {
+    const jar = new Jar();
+    const g = await startSignIn(jar);
+    const cookieHeader = jar.header();
+    const codeA = `code-${crypto.randomUUID()}`;
+    const codeB = `code-${crypto.randomUUID()}`;
+    codes.set(codeA, { sub: "google-sub-race-a", nonce: g.nonce, challenge: g.challenge });
+    codes.set(codeB, { sub: "google-sub-race-b", nonce: g.nonce, challenge: g.challenge });
+
+    const [resA, resB] = await Promise.all([
+      call(`/auth/google/callback?${new URLSearchParams({ code: codeA, state: g.state })}`, {
+        headers: { cookie: cookieHeader },
+      }),
+      call(`/auth/google/callback?${new URLSearchParams({ code: codeB, state: g.state })}`, {
+        headers: { cookie: cookieHeader },
+      }),
+    ]);
+    expect([resA.status, resB.status].sort()).toEqual([302, 400]);
+    const created = [await userBySub("google-sub-race-a"), await userBySub("google-sub-race-b")].filter(Boolean);
+    expect(created).toHaveLength(1);
+    codes.delete(codeA);
+    codes.delete(codeB);
+  });
+
+  it("rejects callbacks whose D1 state row is expired or missing", async () => {
+    const expiredJar = new Jar();
+    const expired = await startSignIn(expiredJar);
+    const expiredHash = await sha256Hex(expired.state);
+    await env.DB.prepare("UPDATE signin_states SET expires_at = ? WHERE state_hash = ?")
+      .bind(Date.now() - 1000, expiredHash)
+      .run();
+    const expiredCode = `code-${crypto.randomUUID()}`;
+    codes.set(expiredCode, { sub: "google-sub-db-expired", nonce: expired.nonce, challenge: expired.challenge });
+    const expiredRes = await call(`/auth/google/callback?${new URLSearchParams({ code: expiredCode, state: expired.state })}`, {
+      headers: { cookie: expiredJar.header() },
+    });
+    expect(expiredRes.status).toBe(400);
+    expect(await userBySub("google-sub-db-expired")).toBeNull();
+    codes.delete(expiredCode);
+
+    const missingJar = new Jar();
+    const missing = await startSignIn(missingJar);
+    await env.DB.prepare("DELETE FROM signin_states WHERE state_hash = ?").bind(await sha256Hex(missing.state)).run();
+    const missingCode = `code-${crypto.randomUUID()}`;
+    codes.set(missingCode, { sub: "google-sub-db-missing", nonce: missing.nonce, challenge: missing.challenge });
+    const missingRes = await call(`/auth/google/callback?${new URLSearchParams({ code: missingCode, state: missing.state })}`, {
+      headers: { cookie: missingJar.header() },
+    });
+    expect(missingRes.status).toBe(400);
+    expect(await userBySub("google-sub-db-missing")).toBeNull();
+    codes.delete(missingCode);
   });
 
   it("refuses an ID token issued for another sign-in (nonce)", async () => {
@@ -356,11 +492,30 @@ describe("Google sign-in", () => {
   it("only returns to paths on this site after sign-in", async () => {
     expect(safeReturnTo("/authorize?client_id=x&state=y", ORIGIN)).toBe("/authorize?client_id=x&state=y");
     expect(safeReturnTo("/account", ORIGIN)).toBe("/account");
-    for (const bad of ["https://evil.example/", "//evil.example/x", "/\\evil.example", "javascript:alert(1)", "account", "/a\nb"]) {
-      expect(safeReturnTo(bad, ORIGIN)).toBeNull();
+    for (const bad of [
+      "https://evil.example/",
+      "//evil.example/x",
+      "///evil.example",
+      "/\\evil.example",
+      "/a/..\\evil.example",
+      "/a/..//evil.com",
+      "/.//evil.com",
+      "/foo/..//evil.com/path",
+      "/%2e%2e//evil.com",
+      "/%2e//evil.com",
+      "/a/%2E%2E//evil.com",
+      "/a/b/../../..//evil.com?x=1",
+      "/a/..//evil.com#frag",
+      "javascript:alert(1)",
+      "account",
+      "/a\nb",
+    ]) {
+      expect(safeReturnTo(bad, ORIGIN), bad).toBeNull();
     }
     const res = await signIn(new Jar(), "google-sub-redirect", "//evil.example/steal");
     expect(res.headers.get("location")).toBe("/account");
+    const normRes = await signIn(new Jar(), "google-sub-redirect-norm", "/a/..//evil.com");
+    expect(normRes.headers.get("location")).toBe("/account");
   });
 });
 
@@ -754,6 +909,171 @@ describe("OAuth + MCP in saas mode", () => {
       body: form,
     });
     expect(cross.status).toBe(403);
+  });
+
+  it("refuses stale consent approve and deny after switching accounts in the same browser", async () => {
+    const clientId = await registerClient();
+    const ip = "198.51.100.31";
+    const start = async (jar: Jar) => {
+      const { q } = await authorizeQuery(clientId);
+      const consent = jar.take(
+        await call(`/authorize?${q}`, { headers: { cookie: jar.header(), "cf-connecting-ip": ip } }),
+      );
+      expect(consent.status).toBe(200);
+      const handle = /name="handle" value="([^"]+)"/.exec(await consent.text())![1]!;
+      const handleHash = await sha256Hex(handle);
+      const bindingCookieName = `__Host-oauth-consent-user-${handleHash.slice(0, 16)}`;
+      expect(jar.cookies.has(bindingCookieName)).toBe(true);
+      return { handle, bindingCookieName };
+    };
+    const postConsent = (jar: Jar, handle: string, decision: "approve" | "deny") => {
+      const form = new URLSearchParams({ handle, decision });
+      if (decision === "approve") form.append("scope", "read");
+      return call("/authorize", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie: jar.header(),
+          origin: ORIGIN,
+          "sec-fetch-site": "same-origin",
+          "cf-connecting-ip": ip,
+        },
+        body: form,
+      });
+    };
+
+    // Approve after switching from account A to account B
+    const approveJar = new Jar();
+    await signIn(approveJar, "google-sub-bind-a1");
+    const approveStart = await start(approveJar);
+    const approveJarB = new Jar();
+    await signIn(approveJarB, "google-sub-bind-b1");
+    approveJar.cookies.set("__Host-session", approveJarB.cookies.get("__Host-session")!);
+    const switchedApprove = await postConsent(approveJar, approveStart.handle, "approve");
+    expect(switchedApprove.status).toBe(400);
+    expect(switchedApprove.headers.get("location")).toBeNull();
+    expect(switchedApprove.headers.get("cache-control")).toBe("no-store");
+    expect(
+      switchedApprove.headers
+        .getSetCookie()
+        .some((c) => c.startsWith(`${approveStart.bindingCookieName}=`) && /max-age=0\b/i.test(c)),
+    ).toBe(true);
+
+    // Deny after switching from account A to account B
+    const denyJar = new Jar();
+    await signIn(denyJar, "google-sub-bind-a2");
+    const denyStart = await start(denyJar);
+    const denyJarB = new Jar();
+    await signIn(denyJarB, "google-sub-bind-b2");
+    denyJar.cookies.set("__Host-session", denyJarB.cookies.get("__Host-session")!);
+    const switchedDeny = await postConsent(denyJar, denyStart.handle, "deny");
+    expect(switchedDeny.status).toBe(400);
+    expect(switchedDeny.headers.get("location")).toBeNull();
+    expect(switchedDeny.headers.get("cache-control")).toBe("no-store");
+    expect(
+      switchedDeny.headers
+        .getSetCookie()
+        .some((c) => c.startsWith(`${denyStart.bindingCookieName}=`) && /max-age=0\b/i.test(c)),
+    ).toBe(true);
+  });
+
+  it("refuses consent POST when the binding cookie is missing, tampered, swapped, or expired, or handle is invalid", async () => {
+    const clientId = await registerClient();
+    const ip = "198.51.100.32";
+    const postConsent = (cookie: string, handle: string) => {
+      const form = new URLSearchParams({ handle, decision: "approve" });
+      form.append("scope", "read");
+      return call("/authorize", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+          origin: ORIGIN,
+          "sec-fetch-site": "same-origin",
+          "cf-connecting-ip": ip,
+        },
+        body: form,
+      });
+    };
+    const start = async (sub: string) => {
+      const jar = new Jar();
+      await signIn(jar, sub);
+      const { q } = await authorizeQuery(clientId);
+      const consent = jar.take(
+        await call(`/authorize?${q}`, { headers: { cookie: jar.header(), "cf-connecting-ip": ip } }),
+      );
+      expect(consent.status).toBe(200);
+      const handle = /name="handle" value="([^"]+)"/.exec(await consent.text())![1]!;
+      const handleHash = await sha256Hex(handle);
+      const bindingCookieName = `__Host-oauth-consent-user-${handleHash.slice(0, 16)}`;
+      return { jar, handle, handleHash, bindingCookieName };
+    };
+
+    // Missing binding cookie
+    const missing = await start("google-sub-bind-missing");
+    missing.jar.cookies.delete(missing.bindingCookieName);
+    const missingRes = await postConsent(missing.jar.header(), missing.handle);
+    expect(missingRes.status).toBe(400);
+    expect(missingRes.headers.get("location")).toBeNull();
+    expect(missingRes.headers.getSetCookie()).toHaveLength(0);
+
+    // Tampered binding cookie
+    const tampered = await start("google-sub-bind-tampered");
+    tampered.jar.cookies.set(tampered.bindingCookieName, "tampered-value");
+    const tamperedRes = await postConsent(tampered.jar.header(), tampered.handle);
+    expect(tamperedRes.status).toBe(400);
+    expect(tamperedRes.headers.get("location")).toBeNull();
+
+    // Swapped binding cookie from another handle (even for same account)
+    const first = await start("google-sub-bind-swap");
+    const { q: q2 } = await authorizeQuery(clientId);
+    const secondConsent = first.jar.take(
+      await call(`/authorize?${q2}`, { headers: { cookie: first.jar.header(), "cf-connecting-ip": ip } }),
+    );
+    const handle2 = /name="handle" value="([^"]+)"/.exec(await secondConsent.text())![1]!;
+    const bindingName2 = `__Host-oauth-consent-user-${(await sha256Hex(handle2)).slice(0, 16)}`;
+    const swapJar = new Jar();
+    for (const [k, v] of first.jar.cookies) swapJar.cookies.set(k, v);
+    swapJar.cookies.set(first.bindingCookieName, first.jar.cookies.get(bindingName2)!);
+    const swappedRes = await postConsent(swapJar.header(), first.handle);
+    expect(swappedRes.status).toBe(400);
+    expect(swappedRes.headers.get("location")).toBeNull();
+
+    // Expired binding cookie (even with valid sealed payload for the same account and handle)
+    const expired = await start("google-sub-bind-expired");
+    const userRow = await env.DB.prepare("SELECT id FROM users WHERE sub_hash = ?")
+      .bind(await subjectHash(PEPPER, "google-sub-bind-expired"))
+      .first<{ id: string }>();
+    expect(userRow?.id).toBeTruthy();
+    const expiredCookie = await seal(SESSION_SECRET, "oauth-consent-user", {
+      userId: userRow!.id,
+      handleHash: expired.handleHash,
+      exp: Date.now() - 1000,
+    });
+    expired.jar.cookies.set(expired.bindingCookieName, expiredCookie);
+    const expiredRes = await postConsent(expired.jar.header(), expired.handle);
+    expect(expiredRes.status).toBe(400);
+    expect(expiredRes.headers.get("location")).toBeNull();
+
+    // Empty and oversized handle
+    expect((await postConsent(first.jar.header(), "")).status).toBe(400);
+    expect((await postConsent(first.jar.header(), "x".repeat(257))).status).toBe(400);
+
+    // Concurrent tabs for the same account both succeed and clear their own binding cookies
+    const ok1 = await postConsent(first.jar.header(), first.handle);
+    expect(ok1.status).toBe(302);
+    expect(
+      ok1.headers
+        .getSetCookie()
+        .some((c) => c.startsWith(`${first.bindingCookieName}=`) && /max-age=0\b/i.test(c)),
+    ).toBe(true);
+    const ok2 = await postConsent(first.jar.header(), handle2);
+    expect(ok2.status).toBe(302);
+    expect(
+      ok2.headers
+        .getSetCookie()
+        .some((c) => c.startsWith(`${bindingName2}=`) && /max-age=0\b/i.test(c)),
+    ).toBe(true);
   });
 });
 

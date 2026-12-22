@@ -23,7 +23,8 @@ import { jstDay, recordActivity } from "./activity";
 import { backupControlDb, backupUserDb } from "./backup";
 import { deniedMessage, mcpAccess, settleAccount } from "./billing";
 import { appMode, billingConfig, saasConfig, type AppEnv } from "./config";
-import { hasToolCall, refuseToolCalls } from "./mcpGate";
+import { hasToolCallFromBytes, refuseToolCallsFromBytes } from "./mcpGate";
+import { MAX_MCP_BODY_BYTES, readBoundedBytes, rebuildRequest } from "./requestBody";
 import { runDailyMaintenance } from "./purge";
 import { sendAlert } from "./alert";
 import { rateLimitPublic } from "./rateLimit";
@@ -80,6 +81,7 @@ async function billingGate(
   request: Request,
   saas: { db: D1Database; origin: string; account: Account },
   env: AppEnv,
+  mcpBytes?: Uint8Array,
 ): Promise<BillingGateResult> {
   const now = Date.now();
   const account = await settleAccount(saas.db, saas.account, now);
@@ -88,9 +90,17 @@ async function billingGate(
   const accountUrl = `${saas.origin}/account`;
   const billing = billingConfig(env);
   const yen = billing.ok ? billing.config.monthlyYen : null;
+  const response =
+    request.method !== "POST"
+      ? null
+      : refuseToolCallsFromBytes(
+          mcpBytes ?? new Uint8Array(0),
+          deniedMessage(access.reason, account, accountUrl, yen),
+          accountUrl,
+        );
   return {
     allowed: false,
-    response: await refuseToolCalls(request, deniedMessage(access.reason, account, accountUrl, yen), accountUrl),
+    response,
   };
 }
 
@@ -124,22 +134,35 @@ const mcpApi = {
       console.warn(JSON.stringify({ msg: "rate limited", limiter: "mcp", user: userId, client: auth.clientId ?? "" }));
       return Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
     }
+    let forwardRequest = request;
+    let mcpBytes: Uint8Array | undefined;
+    if (request.method === "POST") {
+      const body = await readBoundedBytes(request, MAX_MCP_BODY_BYTES);
+      if (!body.ok) {
+        return body.reason === "too_large"
+          ? Response.json({ error: "too_large" }, { status: 413 })
+          : Response.json({ error: "invalid_content_length" }, { status: 400 });
+      }
+      mcpBytes = body.bytes;
+      forwardRequest = rebuildRequest(request, body.bytes);
+    }
     if (user.saas) {
-      const gate = await billingGate(request, user.saas, env as AppEnv);
+      const gate = await billingGate(forwardRequest, user.saas, env as AppEnv, mcpBytes);
       if (!gate.allowed) {
         if (gate.response) return gate.response;
       } else {
         const today = jstDay(gate.now);
         if (
           (gate.account.lastActiveOn === null || gate.account.lastActiveOn < today) &&
-          (await hasToolCall(request))
+          mcpBytes !== undefined &&
+          hasToolCallFromBytes(mcpBytes)
         ) {
           ctx.waitUntil(recordActivity(user.saas.db, gate.account, gate.now));
         }
       }
     }
     const stub = env.USER_DB.get(env.USER_DB.idFromName(userId));
-    return stub.handleMcp(request, mcpAuthInfo(auth, user));
+    return stub.handleMcp(forwardRequest, mcpAuthInfo(auth, user));
   },
 };
 
