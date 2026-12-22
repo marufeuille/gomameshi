@@ -502,12 +502,12 @@ describe("account-scoped rate limits", () => {
       headers: { cookie: user.cookie, "cf-connecting-ip": "198.51.100.20" },
     });
     expect(consent.status).toBe(200);
-    const consentCookie = consent.headers.get("set-cookie")?.split(";")[0];
+    const consentCookies = consent.headers.getSetCookie().map((sc) => sc.split(";")[0]!);
     const consentHtml = await consent.text();
     const handle = /name="handle" value="([^"]+)"/.exec(consentHtml)![1]!;
     const approved = await formPost(
       "/authorize",
-      { cookie: consentCookie ? `${user.cookie}; ${consentCookie}` : user.cookie },
+      { cookie: [user.cookie, ...consentCookies].join("; ") },
       "198.51.100.20",
       { handle, decision: "approve", scope: "read" },
       f.withEnv,

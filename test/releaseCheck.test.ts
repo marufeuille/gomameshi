@@ -590,13 +590,55 @@ describe("GitHub Actions evaluation helpers", () => {
   });
 
   it("evaluates Security audit statuses", () => {
-    expect(evaluateSecurityAudit(null, false).status).toBe("skip");
+    const missing = evaluateSecurityAudit(null, false);
+    expect(missing.status).toBe("manual");
+    expect(missing.required).toBe(true);
+    expect(missing.detail).toContain("未実行");
+
+    const fetchErr = evaluateSecurityAudit(null, false, "HTTP 500");
+    expect(fetchErr.status).toBe("fail");
+    expect(fetchErr.required).toBe(true);
+    expect(fetchErr.detail).toContain("HTTP 500");
+
     expect(
       evaluateSecurityAudit({ status: "completed", conclusion: "success" }, true).status,
     ).toBe("pass");
+
+    const staleSuccess = evaluateSecurityAudit(
+      {
+        headSha: "abcdef1234567890",
+        status: "completed",
+        conclusion: "success",
+      },
+      false,
+    );
+    expect(staleSuccess.status).toBe("manual");
+    expect(staleSuccess.required).toBe(true);
+    expect(staleSuccess.detail).toContain("abcdef1");
+    expect(staleSuccess.detail).toContain("未検証");
+
     expect(
       evaluateSecurityAudit({ status: "completed", conclusion: "failure" }, true).status,
     ).toBe("fail");
+    const staleFailure = evaluateSecurityAudit(
+      {
+        headSha: "deadbeef12345678",
+        status: "completed",
+        conclusion: "failure",
+      },
+      false,
+    );
+    expect(staleFailure.status).toBe("fail");
+    expect(staleFailure.detail).toContain("deadbee");
+
+    const skipped = evaluateSecurityAudit(
+      { status: "completed", conclusion: "skipped" },
+      true,
+    );
+    expect(skipped.status).toBe("manual");
+    expect(skipped.required).toBe(true);
+    expect(skipped.detail).toContain("skipped");
+
     expect(
       evaluateSecurityAudit({ status: "in_progress", conclusion: null }, false).status,
     ).toBe("manual");
@@ -688,6 +730,90 @@ describe("runHttpSmokeChecks", () => {
       fetcher,
     });
     expect(items.find((i) => i.id === "http.dev-access-guard")?.status).toBe("fail");
+  });
+
+  it("distinguishes Cloudflare Access 403 from generic/challenge 403 and rejects invalid redirects", async () => {
+    const runWithRootResponse = async (makeRoot: () => Response) => {
+      const fetcher = vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+        if (url.pathname === "/mcp") {
+          return new Response("", {
+            status: 401,
+            headers: { "www-authenticate": 'Bearer resource_metadata="x"' },
+          });
+        }
+        if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+          return jsonResponse({ resource: "https://dev.example.app/mcp" });
+        }
+        if (url.pathname === "/.well-known/oauth-authorization-server") {
+          return jsonResponse({
+            issuer: "a",
+            authorization_endpoint: "b",
+            token_endpoint: "c",
+          });
+        }
+        return makeRoot();
+      }) as unknown as typeof fetch;
+      const items = await runHttpSmokeChecks({
+        environment: "dev",
+        mode: "saas",
+        origin: "https://dev.example.app",
+        resourceUrl: "https://dev.example.app/mcp",
+        expectedReleaseId: null,
+        fetcher,
+      });
+      return items.find((i) => i.id === "http.dev-access-guard");
+    };
+
+    const generic403 = await runWithRootResponse(() => new Response("blocked", { status: 403 }));
+    expect(generic403?.status).toBe("fail");
+    expect(generic403?.detail).toContain("403");
+
+    const challenge403 = await runWithRootResponse(
+      () =>
+        new Response("challenge", {
+          status: 403,
+          headers: {
+            "cf-mitigated": "challenge",
+            "cf-access-domain": "secret-team.cloudflareaccess.com",
+          },
+        }),
+    );
+    expect(challenge403?.status).toBe("fail");
+    expect(challenge403?.detail).toContain("cf-mitigated");
+    expect(challenge403?.detail).not.toContain("secret-team");
+
+    const access403 = await runWithRootResponse(
+      () =>
+        new Response("forbidden", {
+          status: 403,
+          headers: { "cf-access-domain": "secret-team.cloudflareaccess.com" },
+        }),
+    );
+    expect(access403?.status).toBe("pass");
+    expect(access403?.detail).not.toContain("secret-team");
+
+    const httpRedirect = await runWithRootResponse(
+      () =>
+        new Response("", {
+          status: 302,
+          headers: {
+            location: "http://team.cloudflareaccess.com/cdn-cgi/access/login/dev.example.app",
+          },
+        }),
+    );
+    expect(httpRedirect?.status).toBe("fail");
+
+    const wrongHostRedirect = await runWithRootResponse(
+      () =>
+        new Response("", {
+          status: 302,
+          headers: {
+            location: "https://evil.example/cdn-cgi/access/login/dev.example.app",
+          },
+        }),
+    );
+    expect(wrongHostRedirect?.status).toBe("fail");
   });
 
   it("requires noindex on dev pages when Access Service Token is provided", async () => {
@@ -1048,6 +1174,80 @@ describe("summarizeReport / formatMarkdownReport / formatSlackMessage", () => {
 
     const slack = formatSlackMessage(emergency);
     expect(slack).toContain(":rotating_light: *非常口（リリースチェック省略）*: 障害復旧のため &lt;緊急&gt; &amp; 優先反映 2行目");
+  });
+
+  it("escapes control chars, code fences, inline code, links, and breaking HTML tags in Markdown reports", () => {
+    const report = makeReport({
+      origin: "https://dev.example.app\n## injected",
+      latestReleaseId: "2026-12-19`x",
+      runUrl: "javascript:alert(1)",
+      commits: [
+        {
+          sha: "1111111111111111111111111111111111111111",
+          shortSha: "111`111",
+          subject: "feat: [link](https://evil.example) </details><!--x-->\u0000\n# fake",
+        },
+      ],
+      items: [
+        {
+          id: "f1",
+          title: "bad **bold**\u0007\n```",
+          category: "ci",
+          status: "fail",
+          required: true,
+          detail: "line1\r\n````\n# breakout\n</details><script>alert(1)</script> [click](https://evil.example)",
+          url: "https://example.com/a)b|c[d](https://evil.example",
+          urlLabel: "label] (evil) | pipe",
+        },
+        {
+          id: "f2",
+          title: "unsafe url",
+          category: "http",
+          status: "fail",
+          required: true,
+          url: "javascript:alert(1)",
+          urlLabel: "xss",
+        },
+        {
+          id: "m1",
+          title: "manual [x](https://evil.example)",
+          category: "config",
+          status: "manual",
+          required: true,
+          okCriteria: "ok\n- [ ] fake",
+          detail: "detail`code`",
+        },
+      ],
+      loadedPacks: [
+        {
+          packId: "pack`id",
+          title: "title [x](https://evil.example)",
+          target: "t```g",
+          summary: "sum\n```\nend",
+          itemCount: 1,
+        },
+      ],
+    });
+
+    const md = formatMarkdownReport(report);
+    expect(md).not.toContain("\u0000");
+    expect(md).not.toContain("\u0007");
+    expect(md).not.toContain("javascript:alert(1)");
+    expect(md).not.toContain("\n## injected");
+    expect(md).not.toContain("\n# fake");
+    expect(md).not.toContain("\n# breakout");
+    expect(md).not.toContain("\n- [ ] fake");
+    expect(md).toContain("bad \\*\\*bold\\*\\* \\`\\`\\`");
+    expect(md).toContain("&lt;/details>&lt;script>alert(1)&lt;/script>");
+    expect(md).toContain("&lt;!--x-->");
+    expect(md).toContain("\\[click\\](https://evil.example)");
+    expect(md).toContain("[label\\] (evil) \\| pipe](https://example.com/a%29b%7Cc%5Bd%5D%28https://evil.example)");
+    expect(md).toContain("``2026-12-19`x``");
+    expect(md).toContain("``111`111``");
+    expect(md).toContain("``pack`id``");
+    expect(md).toContain("````t```g````");
+    expect(md).toContain("\n`````markdown\n");
+    expect(md).toContain("\n`````\n\n</details>");
   });
 });
 

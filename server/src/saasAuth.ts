@@ -29,6 +29,7 @@ import { exchangeCode, googleAuthUrl, GoogleSignInError, verifyIdToken } from ".
 import { escapeHtml, jstDateTime, page, redirect } from "./html";
 import { saasPage } from "./publicPages";
 import { latestReleaseId, type ReleaseNote } from "./releaseNotes";
+import { MAX_FORM_BODY_BYTES, readBoundedFormData } from "./requestBody";
 import {
   checkCsrfToken,
   clearSessionCookie,
@@ -295,7 +296,13 @@ export function registerSaasRoutes(app: Hono<HonoEnv>, opts?: SaasRouteOptions):
     if (!isSameOriginRequest(c.req.raw, cfg.origin)) {
       return saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
     }
-    const form = await c.req.raw.formData();
+    const gotForm = await readBoundedFormData(c.req.raw, MAX_FORM_BODY_BYTES);
+    if (!gotForm.ok) {
+      return gotForm.reason === "too_large"
+        ? saasPage("ごまめし", '<div class="warn-box"><p class="warn">リクエストのサイズが大きすぎます。</p></div>', 413)
+        : saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 400);
+    }
+    const { form } = gotForm;
     const sent = form.get("return_to");
     const returnTo = safeReturnTo(typeof sent === "string" ? sent : null, cfg.origin) ?? DEFAULT_RETURN;
     const ref = carriedChannel(form.get("ref"));
@@ -402,8 +409,13 @@ export function registerSaasRoutes(app: Hono<HonoEnv>, opts?: SaasRouteOptions):
     }
     const current = await readSession(cfg.db, c.req.raw);
     if (current) {
-      const form = await c.req.raw.formData();
-      if (!(await checkCsrfToken(cfg.sessionSecret, current.session, form.get("csrf")))) {
+      const gotForm = await readBoundedFormData(c.req.raw, MAX_FORM_BODY_BYTES);
+      if (!gotForm.ok) {
+        return gotForm.reason === "too_large"
+          ? saasPage("ごまめし", '<div class="warn-box"><p class="warn">リクエストのサイズが大きすぎます。</p></div>', 413)
+          : saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 400);
+      }
+      if (!(await checkCsrfToken(cfg.sessionSecret, current.session, gotForm.form.get("csrf")))) {
         return saasPage("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 403);
       }
       await destroySession(cfg.db, c.req.raw);
