@@ -992,32 +992,65 @@ export function evaluateCiAndDevDeploy(
 }
 
 export function evaluateSecurityAudit(
-  run: Pick<WorkflowRunStatus, "status" | "conclusion" | "htmlUrl"> | null,
+  run: Pick<WorkflowRunStatus, "headSha" | "status" | "conclusion" | "htmlUrl"> | null,
   matchedHead: boolean,
+  fetchError?: string | null,
 ): ReleaseCheckItem {
   const title = "Security audit（bun audit）の状態";
+  const linkProps = run?.htmlUrl
+    ? { url: run.htmlUrl, urlLabel: "Actions ログ" }
+    : {};
+  const err = fetchError?.trim();
+  if (err) {
+    return {
+      id: "ci.security-audit",
+      title,
+      category: "ci",
+      status: "fail",
+      required: true,
+      detail: `Security audit の実行履歴取得に失敗しました（${err}）`,
+      ...linkProps,
+    };
+  }
   if (!run) {
     return {
       id: "ci.security-audit",
       title,
       category: "ci",
-      status: "skip",
-      required: false,
-      detail: "Security audit の実行履歴が見つかりません",
+      status: "manual",
+      required: true,
+      okCriteria: "対象コミットで Security audit（bun audit）が成功していることを確認する",
+      detail: "Security audit の実行履歴が見つかりません（対象コミット未実行）",
     };
   }
-  const scopeLabel = matchedHead ? "対象コミット" : "最新実行";
-  const linkProps = run.htmlUrl
-    ? { url: run.htmlUrl, urlLabel: "Actions ログ" }
-    : {};
+  const shortHead = run.headSha?.trim() ? run.headSha.trim().slice(0, 7) : "";
+  const scopeLabel = matchedHead
+    ? "対象コミット"
+    : shortHead
+      ? `最新実行（別コミット ${shortHead}）`
+      : "最新実行（別コミット）";
   if (run.conclusion === "success") {
+    if (!matchedHead) {
+      return {
+        id: "ci.security-audit",
+        title,
+        category: "ci",
+        status: "manual",
+        required: true,
+        okCriteria: "対象コミットで Security audit（bun audit）が成功していることを確認する",
+        detail: shortHead
+          ? `対象コミット未実行（最新実行 ${shortHead} は success ですが対象コミットは未検証）`
+          : "対象コミット未実行（最新実行は success ですが対象コミットは未検証）",
+        ...linkProps,
+      };
+    }
     return {
       id: "ci.security-audit",
       title,
       category: "ci",
       status: "pass",
       required: true,
-      detail: `${scopeLabel}: success`,
+      detail: "対象コミット: success",
       ...linkProps,
     };
   }
@@ -1038,7 +1071,7 @@ export function evaluateSecurityAudit(
     category: "ci",
     status: "manual",
     required: true,
-    detail: `${scopeLabel}: ${run.status}`,
+    detail: `${scopeLabel}: ${run.conclusion ?? run.status}`,
     ...linkProps,
   };
 }
@@ -1073,12 +1106,22 @@ function isCloudflareAccessRedirect(res: Response): boolean {
   try {
     const url = new URL(location);
     return (
+      url.protocol === "https:" &&
       url.hostname.endsWith(".cloudflareaccess.com") &&
       url.pathname.startsWith("/cdn-cgi/access/login")
     );
   } catch {
     return false;
   }
+}
+
+function hasCloudflareAccessHeader(res: Response): boolean {
+  for (const [name, value] of res.headers.entries()) {
+    if (name.toLowerCase().startsWith("cf-access-") && value.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hasNoindex(res: Response): boolean {
@@ -1315,8 +1358,30 @@ export async function runHttpSmokeChecks(
         "dev の Cloudflare Access 保護確認",
         async () => {
           const res = await request(`${opts.origin}/`);
-          const protectedByAccess =
-            isCloudflareAccessRedirect(res) || res.status === 403;
+          if (isCloudflareChallenge(res)) {
+            return {
+              item: {
+                id: "http.dev-access-guard",
+                title: "dev の Cloudflare Access 保護確認",
+                category: "http",
+                status: "fail",
+                required: true,
+                detail:
+                  "Cloudflare チャレンジ（403 cf-mitigated）のため Access 保護を確認できませんでした。WAF/ボット対策の設定を確認してください",
+              },
+              retryable: false,
+            };
+          }
+          const isAccessRedirect = isCloudflareAccessRedirect(res);
+          const isAccessForbidden = res.status === 403 && hasCloudflareAccessHeader(res);
+          const protectedByAccess = isAccessRedirect || isAccessForbidden;
+          const detail = isAccessRedirect
+            ? `Cloudflare Access 認証へリダイレクト（status=${res.status}）`
+            : isAccessForbidden
+              ? "Cloudflare Access により拒否（status=403, cf-access ヘッダ確認）"
+              : res.status === 403
+                ? "Access 固有のリダイレクトまたは cf-access ヘッダを確認できませんでした（status=403）。WAF/ボット対策やオリジン側の拒否の可能性があります"
+                : `dev が未認証でアクセス可能です（status=${res.status}）。Access 設定を確認してください`;
           return {
             item: {
               id: "http.dev-access-guard",
@@ -1324,11 +1389,7 @@ export async function runHttpSmokeChecks(
               category: "http",
               status: protectedByAccess ? "pass" : "fail",
               required: true,
-              detail: protectedByAccess
-                ? isCloudflareAccessRedirect(res)
-                  ? `Cloudflare Access 認証へリダイレクト（status=${res.status}）`
-                  : "Access により拒否（status=403）"
-                : `dev が未認証でアクセス可能です（status=${res.status}）。Access 設定を確認してください`,
+              detail,
             },
             retryable: !protectedByAccess,
           };
@@ -1774,11 +1835,93 @@ export function summarizeReport(report: ReleaseCheckReport): ReportSummary {
   };
 }
 
-function escapeMdCell(text: string): string {
+const CONTROL_CHARS_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+const LINE_BREAK_OR_TAB_RE = /[\r\n\t\u2028\u2029]+/g;
+const BREAKING_HTML_TAG_RE = /<(\/?(?:details|summary|script|style|iframe|object|embed)\b|!--)/gi;
+
+function sanitizeMdLine(text: string): string {
   return text
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(LINE_BREAK_OR_TAB_RE, " ");
+}
+
+function escapeMdInline(text: string): string {
+  return sanitizeMdLine(text)
     .replace(/\\/g, "\\\\")
-    .replace(/\r?\n/g, " ")
-    .replace(/\|/g, "\\|");
+    .replace(/`/g, "\\`")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]")
+    .replace(/\*/g, "\\*")
+    .replace(BREAKING_HTML_TAG_RE, "&lt;$1");
+}
+
+function escapeMdCell(text: string): string {
+  return escapeMdInline(text).replace(/\|/g, "\\|");
+}
+
+function escapeMdLinkLabel(text: string): string {
+  return escapeMdInline(text).replace(/\|/g, "\\|");
+}
+
+function longestBacktickRun(text: string): number {
+  let max = 0;
+  let current = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "`") {
+      current++;
+      if (current > max) max = current;
+    } else {
+      current = 0;
+    }
+  }
+  return max;
+}
+
+function formatInlineCode(text: string): string {
+  const clean = sanitizeMdLine(text);
+  const maxRun = longestBacktickRun(clean);
+  const delimiter = "`".repeat(maxRun + 1);
+  const needsPadding =
+    clean.startsWith("`") ||
+    clean.endsWith("`") ||
+    (clean.length > 0 && clean.startsWith(" ") && clean.endsWith(" ") && clean.trim().length > 0);
+  return needsPadding ? `${delimiter} ${clean} ${delimiter}` : `${delimiter}${clean}${delimiter}`;
+}
+
+function markdownCodeFence(content: string): string {
+  return "`".repeat(Math.max(3, longestBacktickRun(content) + 1));
+}
+
+function safeMarkdownUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const isLocalHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+  if (parsed.protocol !== "https:" && !isLocalHttp) return null;
+  return parsed.href
+    .replace(/\\/g, "%5C")
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29")
+    .replace(/\[/g, "%5B")
+    .replace(/\]/g, "%5D")
+    .replace(/\|/g, "%7C")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E")
+    .replace(/`/g, "%60");
+}
+
+function formatMarkdownLink(label: string, rawUrl: string): string | null {
+  const safeUrl = safeMarkdownUrl(rawUrl);
+  if (!safeUrl) return null;
+  return `[${escapeMdLinkLabel(label)}](${safeUrl})`;
 }
 
 function autoStatusLabel(status: CheckStatus): string {
@@ -1800,12 +1943,13 @@ function itemLinks(
 ): string {
   const parts: string[] = [];
   if (item.url) {
-    parts.push(`[${item.urlLabel ?? "リンク"}](${item.url})`);
+    const link = formatMarkdownLink(item.urlLabel ?? "リンク", item.url);
+    if (link) parts.push(link);
   }
   if (item.doc) {
-    parts.push(
-      `[手順](${resolveDocUrl(item.doc, report.repo, report.headSha, report.serverUrl)})`,
-    );
+    const docUrl = resolveDocUrl(item.doc, report.repo, report.headSha, report.serverUrl);
+    const link = formatMarkdownLink("手順", docUrl);
+    if (link) parts.push(link);
   }
   return parts.join(" ");
 }
@@ -1843,11 +1987,12 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
   const verdict = computeVerdict(report);
   const { compareUrl, releaseWorkflowUrl } = buildRepoLinks(report);
   const releaseLink = releaseWorkflowUrl
-    ? `[Release ワークフロー](${releaseWorkflowUrl})`
+    ? (formatMarkdownLink("Release ワークフロー", releaseWorkflowUrl) ?? "Actions → Release")
     : "Actions → Release";
   const runLink = report.runUrl
-    ? `[この実行](${report.runUrl})`
+    ? (formatMarkdownLink("この実行", report.runUrl) ?? "この実行")
     : "この実行";
+  const safeRunUrl = report.runUrl ? safeMarkdownUrl(report.runUrl) : null;
   const phaseLabel =
     report.phase === "pre" ? "本番リリース前チェック" : "本番デプロイ後スモーク";
 
@@ -1888,12 +2033,13 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
     }
   }
 
-  const headText = report.headSha ? `\`${report.headSha.slice(0, 7)}\`` : "不明";
+  const headText = report.headSha ? formatInlineCode(report.headSha.slice(0, 7)) : "不明";
+  const compareLink = compareUrl ? formatMarkdownLink("差分を見る", compareUrl) : null;
   const diffSuffix = report.baseSha
-    ? ` ← 前回本番 \`${report.baseSha.slice(0, 7)}\`（${report.commits.length} コミット${compareUrl ? `・[差分を見る](${compareUrl})` : ""}）`
+    ? ` ← 前回本番 ${formatInlineCode(report.baseSha.slice(0, 7))}（${report.commits.length} コミット${compareLink ? `・${compareLink}` : ""}）`
     : "";
   const releaseText = report.latestReleaseId
-    ? `\`${report.latestReleaseId}\``
+    ? formatInlineCode(report.latestReleaseId)
     : "なし";
 
   const lines: string[] = [
@@ -1901,12 +2047,12 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
     "",
     `- **次の一手**: ${nextAction}`,
     `- **対象**: ${headText}${diffSuffix}`,
-    `- **環境**: \`${report.environment}\` (${report.origin}) / 最新リリースノート: ${releaseText} / ${formatJstTimestamp(report.generatedAt)}`,
+    `- **環境**: ${formatInlineCode(report.environment)} (${escapeMdInline(report.origin)}) / 最新リリースノート: ${releaseText} / ${escapeMdInline(formatJstTimestamp(report.generatedAt))}`,
   ];
   const emergencyReason = report.emergencyReason?.trim();
   if (report.phase === "post" && emergencyReason) {
     lines.push(
-      `- **非常口（リリースチェック省略）**: ${truncateText(emergencyReason, 200)}`,
+      `- **非常口（リリースチェック省略）**: ${escapeMdInline(truncateText(emergencyReason, 200))}`,
     );
   }
 
@@ -1921,10 +2067,10 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
   if (failItems.length > 0) {
     lines.push("", `## NG（修正が必要・${failItems.length} 件）`, "");
     failItems.forEach((item, idx) => {
-      const detail = item.detail ? ` — ${item.detail}` : "";
+      const detail = item.detail ? ` — ${escapeMdInline(item.detail)}` : "";
       const links = itemLinks(item, report);
       const suffix = links ? ` ${links}` : "";
-      lines.push(`${idx + 1}. **${item.title}**${detail}${suffix}`);
+      lines.push(`${idx + 1}. **${escapeMdInline(item.title)}**${detail}${suffix}`);
     });
   }
 
@@ -1937,33 +2083,37 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
       "",
     );
     for (const item of requiredManualItems) {
-      const body = item.okCriteria
+      const okCriteria = item.okCriteria ? escapeMdInline(item.okCriteria) : "";
+      const detail = item.detail ? escapeMdInline(item.detail) : "";
+      const body = okCriteria
         ? item.detail && item.detail !== item.okCriteria
-          ? ` — ${item.okCriteria}（${item.detail}）`
-          : ` — ${item.okCriteria}`
-        : item.detail
-          ? ` — ${item.detail}`
+          ? ` — ${okCriteria}（${detail}）`
+          : ` — ${okCriteria}`
+        : detail
+          ? ` — ${detail}`
           : "";
       const links = itemLinks(item, report);
       const suffix = links ? ` ${links}` : "";
-      lines.push(`- [ ] **${item.title}**${body}${suffix}`);
+      lines.push(`- [ ] **${escapeMdInline(item.title)}**${body}${suffix}`);
     }
   }
 
   if (optionalManualItems.length > 0) {
     lines.push("", `## 参考（任意・${optionalManualItems.length} 件）`, "");
     for (const item of optionalManualItems) {
-      const detail = item.detail ? ` — ${item.detail}` : "";
+      const detail = item.detail ? ` — ${escapeMdInline(item.detail)}` : "";
       const links = itemLinks(item, report);
       const suffix = links ? ` ${links}` : "";
-      lines.push(`- **${item.title}**${detail}${suffix}`);
+      lines.push(`- **${escapeMdInline(item.title)}**${detail}${suffix}`);
     }
   }
 
   if (report.commits.length > 0) {
     lines.push("", `## 変更内容（${report.commits.length} コミット）`, "");
     for (const commit of report.commits.slice(0, MAX_SUMMARY_COMMITS)) {
-      lines.push(`- \`${commit.shortSha}\` ${commit.subject}`);
+      lines.push(
+        `- ${formatInlineCode(commit.shortSha)} ${escapeMdInline(commit.subject)}`,
+      );
     }
     const rest = report.commits.length - MAX_SUMMARY_COMMITS;
     if (rest > 0) {
@@ -2004,35 +2154,39 @@ export function formatMarkdownReport(report: ReleaseCheckReport): string {
   if (report.loadedPacks.length > 0) {
     lines.push("", "## 取り込んだ評価パック", "");
     for (const pack of report.loadedPacks) {
-      const target = pack.target ? ` / target: \`${pack.target}\`` : "";
-      const summary = pack.summary ? ` / ${pack.summary}` : "";
+      const target = pack.target ? ` / target: ${formatInlineCode(pack.target)}` : "";
+      const summary = pack.summary ? ` / ${escapeMdInline(pack.summary)}` : "";
       lines.push(
-        `- \`${pack.packId}\` (${pack.title}) — ${pack.itemCount} 項目${target}${summary}`,
+        `- ${formatInlineCode(pack.packId)} (${escapeMdInline(pack.title)}) — ${pack.itemCount} 項目${target}${summary}`,
       );
     }
   }
 
   if (failItems.length > 0) {
-    const headShort = report.headSha ? report.headSha.slice(0, 7) : "unknown";
-    const baseShort = report.baseSha ? report.baseSha.slice(0, 7) : "未取得";
+    const headShort = sanitizeMdLine(report.headSha ? report.headSha.slice(0, 7) : "unknown");
+    const baseShort = sanitizeMdLine(report.baseSha ? report.baseSha.slice(0, 7) : "未取得");
+    const templateLines = [
+      `## [リリースチェック NG] ${phaseLabel} (${headShort})`,
+      "",
+      `- 環境: ${formatInlineCode(report.environment)} (${sanitizeMdLine(report.origin)})`,
+      `- 対象コミット: ${formatInlineCode(headShort)} / 前回本番: ${formatInlineCode(baseShort)}`,
+      ...(safeRunUrl ? [`- 実行ログ: ${safeRunUrl}`] : []),
+      "",
+      "### NG 項目",
+      ...failItems.map((item) => {
+        const detail = item.detail ? ` — ${sanitizeMdLine(item.detail)}` : "";
+        return `- [ ] ${sanitizeMdLine(item.title)}${detail}`;
+      }),
+    ];
+    const fence = markdownCodeFence(templateLines.join("\n"));
     lines.push(
       "",
       "<details>",
       "<summary>Linear チケット起票用テンプレート（コピーして使用）</summary>",
       "",
-      "```markdown",
-      `## [リリースチェック NG] ${phaseLabel} (${headShort})`,
-      "",
-      `- 環境: \`${report.environment}\` (${report.origin})`,
-      `- 対象コミット: \`${headShort}\` / 前回本番: \`${baseShort}\``,
-      ...(report.runUrl ? [`- 実行ログ: ${report.runUrl}`] : []),
-      "",
-      "### NG 項目",
-      ...failItems.map((item) => {
-        const detail = item.detail ? ` — ${item.detail}` : "";
-        return `- [ ] ${item.title}${detail}`;
-      }),
-      "```",
+      `${fence}markdown`,
+      ...templateLines,
+      fence,
       "",
       "</details>",
     );
