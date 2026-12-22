@@ -18,13 +18,17 @@ import {
   matchesTrigger,
 } from "./sensitivePaths";
 
-export const PR_RISK_SCHEMA_VERSION = 1 as const;
+export const PR_RISK_SCHEMA_VERSION = 2 as const;
 
-export type PrRiskLevel = "low" | "high";
+export type PrRiskLevel = "low" | "review" | "high";
+export type PrRiskRuleSeverity = "review" | "high";
 export type PrRiskFormat = "markdown" | "json";
+
+export const POST_MERGE_REVIEW_LABEL = "needs-post-review" as const;
 
 export interface PrRiskRule {
   readonly id: string;
+  readonly severity: PrRiskRuleSeverity;
   readonly label: string;
   readonly reason: string;
   readonly triggers: readonly string[];
@@ -33,6 +37,7 @@ export interface PrRiskRule {
 
 export interface PrRiskReason {
   readonly ruleId: string;
+  readonly severity: PrRiskRuleSeverity;
   readonly label: string;
   readonly reason: string;
   readonly matchedFiles: readonly string[];
@@ -50,10 +55,12 @@ export interface PrRiskReport extends PrRiskMeta {
   readonly schemaVersion: typeof PR_RISK_SCHEMA_VERSION;
   readonly risk: PrRiskLevel;
   readonly autoMergeAllowed: boolean;
+  readonly postMergeReview: boolean;
   readonly failClosed: boolean;
   readonly changedFileCount: number;
   readonly changedFiles: readonly string[];
   readonly highRiskFiles: readonly string[];
+  readonly reviewRiskFiles: readonly string[];
   readonly lowRiskFiles: readonly string[];
   readonly reasons: readonly PrRiskReason[];
 }
@@ -73,15 +80,18 @@ export interface PrRiskCliArgs {
 export const PR_RISK_RULES: readonly PrRiskRule[] = [
   {
     id: "billing",
+    severity: "review",
     label: "課金・Stripe・招待コード",
-    reason: "課金状態・Stripe 連携・招待コードに影響する変更のため人間レビュー必須",
+    reason:
+      "課金状態・Stripe 連携・招待コードに影響する変更のため、CI 通過後に自動マージ可（needs-post-review ラベル付きで事後レビュー推奨）",
     triggers: [...BILLING_PATHS, "server/src/invite.ts"],
   },
   {
     id: "auth-security",
+    severity: "review",
     label: "認証・アカウント・認可・Worker エントリ",
     reason:
-      "認証・認可・アカウント削除・管理 API・バックアップ・アラートに影響する変更のため人間レビュー必須",
+      "認証・認可・アカウント削除・管理 API・バックアップ・アラートに影響する変更のため、CI 通過後に自動マージ可（needs-post-review ラベル付きで事後レビュー推奨）",
     triggers: [
       ...AUTH_PATHS,
       "server/src/accounts.ts",
@@ -97,6 +107,7 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
   },
   {
     id: "db-migrations",
+    severity: "high",
     label: "DB スキーマ・マイグレーション・テナント境界",
     reason:
       "ロールバック困難な DB スキーマ・マイグレーションまたはテナント分離に影響するため人間レビュー必須",
@@ -110,14 +121,23 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
     ],
   },
   {
-    id: "public-pages-legal",
-    label: "公開ページ・法務文言・HTML 出力",
+    id: "legal-notice",
+    severity: "high",
+    label: "法務文言・改定告知",
+    reason: "法務表記・改定告知に影響する変更のため人間レビュー必須",
+    triggers: ["server/src/legalNotice.ts"],
+  },
+  {
+    id: "public-pages",
+    severity: "review",
+    label: "公開ページ・HTML 出力",
     reason:
-      "公開ページや法務表記・共有 HTML / CSS 出力に影響する変更のため人間レビュー必須",
-    triggers: [...PUBLIC_PAGE_PATHS],
+      "公開ページや共有 HTML / CSS 出力に影響する変更のため、CI 通過後に自動マージ可（needs-post-review ラベル付きで事後レビュー推奨）",
+    triggers: PUBLIC_PAGE_PATHS.filter((p) => p !== "server/src/legalNotice.ts"),
   },
   {
     id: "workflows-ci",
+    severity: "high",
     label: "GitHub Actions・自動化設定",
     reason:
       "CI / デプロイ / 自動化ワークフローの変更は権限や公開経路に影響するため人間レビュー必須",
@@ -125,6 +145,7 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
   },
   {
     id: "config-infra",
+    severity: "high",
     label: "設定・シークレット・Cloudflare 構成",
     reason:
       "ランタイム設定・環境変数・エッジ保護設定に影響する変更のため人間レビュー必須",
@@ -145,6 +166,7 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
   },
   {
     id: "dependencies-toolchain",
+    severity: "high",
     label: "依存パッケージ・型チェック／テスト基盤",
     reason:
       "依存関係やビルド・型チェック・テスト基盤の変更は全体品質に影響するため人間レビュー必須",
@@ -162,9 +184,10 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
   },
   {
     id: "ops-automation-scripts",
-    label: "リリース・運用・自動マージスクリプト",
+    severity: "review",
+    label: "リリース・運用スクリプト",
     reason:
-      "リリース判定・自動マージ・管理用スクリプトの変更は運用ガードに影響するため人間レビュー必須",
+      "リリース判定・管理用・記事同期スクリプトの変更のため、CI 通過後に自動マージ可（needs-post-review ラベル付きで事後レビュー推奨）",
     triggers: [
       "scripts/release-check.ts",
       "scripts/releaseCheck.ts",
@@ -172,8 +195,6 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
       "scripts/pagesVisualCheck.ts",
       "scripts/release-preflight.ts",
       "scripts/releaseGithub.ts",
-      "scripts/dependabot-automerge.ts",
-      "scripts/dependabotTriage.ts",
       "scripts/sync-articles.ts",
       "scripts/articleSync.ts",
       "scripts/admin.ts",
@@ -185,9 +206,10 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
   },
   {
     id: "repo-policy",
-    label: "開発ルール・セキュリティ方針・リスク判定定義",
+    severity: "high",
+    label: "開発ルール・セキュリティ方針・リスク判定／自動マージ定義",
     reason:
-      "開発ルール・脅威モデル・リスク判定スクリプト自体の変更は人間レビュー必須",
+      "開発ルール・脅威モデル・リスク判定・自動マージ機構自体の変更は人間レビュー必須",
     triggers: [
       "AGENTS.md",
       "SECURITY.md",
@@ -199,6 +221,8 @@ export const PR_RISK_RULES: readonly PrRiskRule[] = [
       "scripts/check-release-notes.ts",
       "scripts/releaseNotesCheck.ts",
       "scripts/sensitivePaths.ts",
+      "scripts/dependabot-automerge.ts",
+      "scripts/dependabotTriage.ts",
     ],
   },
 ];
@@ -270,15 +294,18 @@ export function assessPrRisk(
       schemaVersion: PR_RISK_SCHEMA_VERSION,
       risk: "high",
       autoMergeAllowed: false,
+      postMergeReview: false,
       failClosed: true,
       ...meta,
       changedFileCount: 0,
       changedFiles: [],
       highRiskFiles: [],
+      reviewRiskFiles: [],
       lowRiskFiles: [],
       reasons: [
         {
           ruleId: "empty-diff",
+          severity: "high",
           label: "変更ファイルなし（fail-closed）",
           reason: "変更ファイルが 0 件のため安全側に倒し自動マージ不可と判定しました",
           matchedFiles: [],
@@ -306,6 +333,7 @@ export function assessPrRisk(
     failClosed = true;
     reasons.push({
       ruleId: "invalid-path",
+      severity: "high",
       label: "不正なパス（fail-closed）",
       reason:
         "正規化できないパスが含まれているため安全側に倒し自動マージ不可と判定しました",
@@ -314,12 +342,15 @@ export function assessPrRisk(
   }
 
   const highRiskSet = new Set<string>();
+  const reviewRiskSet = new Set<string>();
   for (const rule of PR_RISK_RULES) {
     const matchedFiles = changedFiles.filter((file) => matchesRiskRule(file, rule));
     if (matchedFiles.length === 0) continue;
-    for (const file of matchedFiles) highRiskSet.add(file);
+    const targetSet = rule.severity === "high" ? highRiskSet : reviewRiskSet;
+    for (const file of matchedFiles) targetSet.add(file);
     reasons.push({
       ruleId: rule.id,
+      severity: rule.severity,
       label: rule.label,
       reason: rule.reason,
       matchedFiles,
@@ -336,29 +367,38 @@ export function assessPrRisk(
     matchesTrigger(file.toLowerCase(), RELEASE_NOTES_PATH.toLowerCase()),
   );
   if (userFacingFiles.length > 0 && !hasReleaseNotesUpdate) {
-    for (const file of userFacingFiles) highRiskSet.add(file);
+    for (const file of userFacingFiles) reviewRiskSet.add(file);
     reasons.push({
       ruleId: "missing-release-notes",
+      severity: "review",
       label: "利用者向け変更のリリースノート未更新",
-      reason:
-        "利用者から見える挙動に影響するファイルが変更されていますが server/src/releaseNotes.ts が未更新です。リリースノートを追記して bun run gen:changelog を実行するか、不要な理由を PR 本文へ明記（No-Release-Note: <理由>）したうえで人間レビューを受けてください",
+      reason: `利用者から見える挙動に影響するファイルが変更されていますが ${RELEASE_NOTES_PATH} が未更新です。リリースノートを追記して bun run gen:changelog を実行するか、不要な理由を PR 本文へ明記（No-Release-Note: <理由>）して check:release-notes を通過させたうえで事後レビュー対象（${POST_MERGE_REVIEW_LABEL}）として扱ってください`,
       matchedFiles: userFacingFiles,
     });
   }
 
   const highRiskFiles = changedFiles.filter((file) => highRiskSet.has(file));
-  const lowRiskFiles = changedFiles.filter((file) => !highRiskSet.has(file));
-  const isHigh = failClosed || reasons.length > 0;
+  const reviewRiskFiles = changedFiles.filter(
+    (file) => !highRiskSet.has(file) && reviewRiskSet.has(file),
+  );
+  const lowRiskFiles = changedFiles.filter(
+    (file) => !highRiskSet.has(file) && !reviewRiskSet.has(file),
+  );
+  const hasHigh = failClosed || reasons.some((r) => r.severity === "high");
+  const hasReview = !hasHigh && reasons.some((r) => r.severity === "review");
+  const risk: PrRiskLevel = hasHigh ? "high" : hasReview ? "review" : "low";
 
   return {
     schemaVersion: PR_RISK_SCHEMA_VERSION,
-    risk: isHigh ? "high" : "low",
-    autoMergeAllowed: !isHigh,
+    risk,
+    autoMergeAllowed: !hasHigh,
+    postMergeReview: hasReview,
     failClosed,
     ...meta,
     changedFileCount: changedFiles.length,
     changedFiles,
     highRiskFiles,
+    reviewRiskFiles,
     lowRiskFiles,
     reasons,
   };
@@ -487,7 +527,14 @@ export function formatPrRiskMarkdown(report: PrRiskReport): string {
   const verdict =
     report.risk === "low"
       ? "LOW（自動マージ可）"
-      : "HIGH（PR 止め・人間レビュー必須）";
+      : report.risk === "review"
+        ? "REVIEW（自動マージ可・事後レビュー推奨）"
+        : "HIGH（PR 止め・人間レビュー必須）";
+  const autoMergeLabel = !report.autoMergeAllowed
+    ? "不可"
+    : report.postMergeReview
+      ? `可（\`${POST_MERGE_REVIEW_LABEL}\` ラベルを付けて事後レビュー対象にする）`
+      : "可";
   const lines: string[] = [
     `## PR リスク判定: ${verdict}`,
     "",
@@ -497,7 +544,7 @@ export function formatPrRiskMarkdown(report: PrRiskReport): string {
     lines.push(`- **対象**: ${refRange}`);
   }
   lines.push(`- **変更ファイル数**: ${report.changedFileCount} 件`);
-  lines.push(`- **自動マージ可否**: ${report.autoMergeAllowed ? "可" : "不可"}`);
+  lines.push(`- **自動マージ可否**: ${autoMergeLabel}`);
   if (report.failClosed) {
     lines.push("- **fail-closed**: はい（異常または差分 0 件のため安全側に倒しました）");
   }
@@ -505,13 +552,15 @@ export function formatPrRiskMarkdown(report: PrRiskReport): string {
   if (report.reasons.length > 0) {
     lines.push("", "### 該当理由");
     for (const reason of report.reasons) {
-      lines.push(`- **${reason.label}** (\`${reason.ruleId}\`): ${reason.reason}`);
+      lines.push(
+        `- **[${reason.severity}] ${reason.label}** (\`${reason.ruleId}\`): ${reason.reason}`,
+      );
       for (const file of reason.matchedFiles) {
         lines.push(`  - \`${file}\``);
       }
     }
   } else {
-    lines.push("", "高リスクパスへの変更は検出されませんでした。");
+    lines.push("", "高リスク・事後レビュー対象のパスへの変更は検出されませんでした。");
   }
 
   if (report.lowRiskFiles.length > 0) {

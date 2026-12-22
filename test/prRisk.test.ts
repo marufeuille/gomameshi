@@ -25,122 +25,153 @@ function materializeTrigger(trigger: string): string {
 }
 
 describe("alignment with scripts/sensitivePaths.ts", () => {
-  it("classifies every shared sensitive path as high risk", () => {
-    const sharedGroups = [
-      ...BILLING_PATHS,
-      ...AUTH_PATHS,
+  it("classifies high-severity shared sensitive paths as high risk", () => {
+    const highGroups = [
       ...D1_MIGRATION_PATHS,
       USER_MIGRATION_PATH,
-      ...PUBLIC_PAGE_PATHS,
       ...WRANGLER_CONFIG_PATHS,
       ...DEPENDENCY_LOCK_PATHS,
+      "server/src/legalNotice.ts",
     ];
 
-    for (const trigger of sharedGroups) {
+    for (const trigger of highGroups) {
       const target = materializeTrigger(trigger);
       const report = assessPrRisk([target]);
       expect(report.schemaVersion).toBe(PR_RISK_SCHEMA_VERSION);
       expect(report.risk, `expected high for ${target}`).toBe("high");
       expect(report.autoMergeAllowed, `expected blocked for ${target}`).toBe(false);
+      expect(report.postMergeReview, `expected no post-merge review for ${target}`).toBe(false);
       expect(report.failClosed).toBe(false);
       expect(report.highRiskFiles).toEqual([target]);
+      expect(report.reviewRiskFiles).toEqual([]);
+      expect(report.lowRiskFiles).toEqual([]);
+      expect(report.reasons.some((r) => r.severity === "high")).toBe(true);
+    }
+  });
+
+  it("classifies review-severity shared sensitive paths as review (auto-mergeable with post-merge review)", () => {
+    const reviewGroups = [
+      ...BILLING_PATHS,
+      ...AUTH_PATHS,
+      ...PUBLIC_PAGE_PATHS.filter((p) => p !== "server/src/legalNotice.ts"),
+    ];
+
+    for (const trigger of reviewGroups) {
+      const target = materializeTrigger(trigger);
+      const report = assessPrRisk([target]);
+      expect(report.schemaVersion).toBe(PR_RISK_SCHEMA_VERSION);
+      expect(report.risk, `expected review for ${target}`).toBe("review");
+      expect(report.autoMergeAllowed, `expected auto-mergeable for ${target}`).toBe(true);
+      expect(report.postMergeReview, `expected post-merge review for ${target}`).toBe(true);
+      expect(report.failClosed).toBe(false);
+      expect(report.highRiskFiles).toEqual([]);
+      expect(report.reviewRiskFiles).toEqual([target]);
       expect(report.lowRiskFiles).toEqual([]);
       expect(report.reasons.length).toBeGreaterThan(0);
+      expect(report.reasons.every((r) => r.severity === "review")).toBe(true);
     }
   });
 });
 
 describe("assessPrRisk rule coverage", () => {
   it.each([
-    ["billing", "server/src/billing.ts"],
-    ["billing", "server/src/billingRoutes.ts"],
-    ["billing", "server/src/stripe.ts"],
-    ["billing", "server/src/mcpGate.ts"],
-    ["billing", "server/src/invite.ts"],
-    ["auth-security", "server/src/oauth.ts"],
-    ["auth-security", "server/src/saasAuth.ts"],
-    ["auth-security", "server/src/google.ts"],
-    ["auth-security", "server/src/session.ts"],
-    ["auth-security", "server/src/turnstile.ts"],
-    ["auth-security", "server/src/accountRoutes.ts"],
-    ["auth-security", "server/src/access.ts"],
-    ["auth-security", "server/src/accounts.ts"],
-    ["auth-security", "server/src/tokens.ts"],
-    ["auth-security", "server/src/rateLimit.ts"],
-    ["auth-security", "server/src/purge.ts"],
-    ["auth-security", "server/src/admin.ts"],
-    ["auth-security", "server/src/adminRoutes.ts"],
-    ["auth-security", "server/src/worker.ts"],
-    ["auth-security", "server/src/backup.ts"],
-    ["auth-security", "server/src/alert.ts"],
-    ["db-migrations", "drizzle-control/0005_new.sql"],
-    ["db-migrations", "drizzle/0019_new.sql"],
-    ["db-migrations", "server/src/userMigrations.ts"],
-    ["db-migrations", "server/src/schema.ts"],
-    ["db-migrations", "server/src/userDb.ts"],
-    ["db-migrations", "server/src/userData.ts"],
-    ["public-pages-legal", "server/src/publicPages.ts"],
-    ["public-pages-legal", "server/src/articles.ts"],
-    ["public-pages-legal", "server/src/legalNotice.ts"],
-    ["public-pages-legal", "server/src/styles.ts"],
-    ["public-pages-legal", "server/src/html.ts"],
-    ["public-pages-legal", "server/src/heroImageData.ts"],
-    ["workflows-ci", ".github/workflows/ci.yml"],
-    ["workflows-ci", ".github/dependabot.yml"],
-    ["config-infra", "wrangler.jsonc"],
-    ["config-infra", "wrangler.saas-dev.jsonc"],
-    ["config-infra", "wrangler.preview.toml"],
-    ["config-infra", "server/src/config.ts"],
-    ["config-infra", "server/worker-configuration.d.ts"],
-    ["config-infra", "scripts/ensure-access.mjs"],
-    ["config-infra", "scripts/ensure-bot-exceptions.mjs"],
-    ["config-infra", ".env"],
-    ["config-infra", ".env.production"],
-    ["config-infra", "sub/.env.local"],
-    ["config-infra", ".dev.vars"],
-    ["config-infra", ".dev.vars.saas"],
-    ["dependencies-toolchain", "package.json"],
-    ["dependencies-toolchain", "bun.lock"],
-    ["dependencies-toolchain", "bunfig.toml"],
-    ["dependencies-toolchain", ".npmrc"],
-    ["dependencies-toolchain", "vitest.config.ts"],
-    ["dependencies-toolchain", "tsconfig.base.json"],
-    ["dependencies-toolchain", "server/tsconfig.json"],
-    ["dependencies-toolchain", "test/tsconfig.json"],
-    ["dependencies-toolchain", "test/apply-migrations.ts"],
-    ["ops-automation-scripts", "scripts/release-check.ts"],
-    ["ops-automation-scripts", "scripts/releaseCheck.ts"],
-    ["ops-automation-scripts", "scripts/release-preflight.ts"],
-    ["ops-automation-scripts", "scripts/releaseGithub.ts"],
-    ["ops-automation-scripts", "scripts/dependabot-automerge.ts"],
-    ["ops-automation-scripts", "scripts/dependabotTriage.ts"],
-    ["ops-automation-scripts", "scripts/sync-articles.ts"],
-    ["ops-automation-scripts", "scripts/articleSync.ts"],
-    ["ops-automation-scripts", "scripts/admin.ts"],
-    ["ops-automation-scripts", "scripts/adminReport.ts"],
-    ["ops-automation-scripts", "scripts/issue-invite-code.ts"],
-    ["ops-automation-scripts", "scripts/migrate-d1-to-do.ts"],
-    ["ops-automation-scripts", "scripts/restore-control-sql.ts"],
-    ["repo-policy", "AGENTS.md"],
-    ["repo-policy", "SECURITY.md"],
-    ["repo-policy", "THREAT-MODEL.md"],
-    ["repo-policy", "LICENSE"],
-    ["repo-policy", "NOTICE"],
-    ["repo-policy", "scripts/pr-risk.ts"],
-    ["repo-policy", "scripts/prRisk.ts"],
-    ["repo-policy", "scripts/check-release-notes.ts"],
-    ["repo-policy", "scripts/releaseNotesCheck.ts"],
-    ["repo-policy", "scripts/sensitivePaths.ts"],
-  ])("matches rule %s for %s", (ruleId, filePath) => {
+    ["review", "billing", "server/src/billing.ts"],
+    ["review", "billing", "server/src/billingRoutes.ts"],
+    ["review", "billing", "server/src/stripe.ts"],
+    ["review", "billing", "server/src/mcpGate.ts"],
+    ["review", "billing", "server/src/invite.ts"],
+    ["review", "auth-security", "server/src/oauth.ts"],
+    ["review", "auth-security", "server/src/saasAuth.ts"],
+    ["review", "auth-security", "server/src/google.ts"],
+    ["review", "auth-security", "server/src/session.ts"],
+    ["review", "auth-security", "server/src/turnstile.ts"],
+    ["review", "auth-security", "server/src/accountRoutes.ts"],
+    ["review", "auth-security", "server/src/access.ts"],
+    ["review", "auth-security", "server/src/accounts.ts"],
+    ["review", "auth-security", "server/src/tokens.ts"],
+    ["review", "auth-security", "server/src/rateLimit.ts"],
+    ["review", "auth-security", "server/src/purge.ts"],
+    ["review", "auth-security", "server/src/admin.ts"],
+    ["review", "auth-security", "server/src/adminRoutes.ts"],
+    ["review", "auth-security", "server/src/worker.ts"],
+    ["review", "auth-security", "server/src/backup.ts"],
+    ["review", "auth-security", "server/src/alert.ts"],
+    ["high", "db-migrations", "drizzle-control/0005_new.sql"],
+    ["high", "db-migrations", "drizzle/0019_new.sql"],
+    ["high", "db-migrations", "server/src/userMigrations.ts"],
+    ["high", "db-migrations", "server/src/schema.ts"],
+    ["high", "db-migrations", "server/src/userDb.ts"],
+    ["high", "db-migrations", "server/src/userData.ts"],
+    ["high", "legal-notice", "server/src/legalNotice.ts"],
+    ["review", "public-pages", "server/src/publicPages.ts"],
+    ["review", "public-pages", "server/src/articles.ts"],
+    ["review", "public-pages", "server/src/styles.ts"],
+    ["review", "public-pages", "server/src/html.ts"],
+    ["review", "public-pages", "server/src/heroImageData.ts"],
+    ["high", "workflows-ci", ".github/workflows/ci.yml"],
+    ["high", "workflows-ci", ".github/dependabot.yml"],
+    ["high", "config-infra", "wrangler.jsonc"],
+    ["high", "config-infra", "wrangler.saas-dev.jsonc"],
+    ["high", "config-infra", "wrangler.preview.toml"],
+    ["high", "config-infra", "server/src/config.ts"],
+    ["high", "config-infra", "server/worker-configuration.d.ts"],
+    ["high", "config-infra", "scripts/ensure-access.mjs"],
+    ["high", "config-infra", "scripts/ensure-bot-exceptions.mjs"],
+    ["high", "config-infra", ".env"],
+    ["high", "config-infra", ".env.production"],
+    ["high", "config-infra", "sub/.env.local"],
+    ["high", "config-infra", ".dev.vars"],
+    ["high", "config-infra", ".dev.vars.saas"],
+    ["high", "dependencies-toolchain", "package.json"],
+    ["high", "dependencies-toolchain", "bun.lock"],
+    ["high", "dependencies-toolchain", "bunfig.toml"],
+    ["high", "dependencies-toolchain", ".npmrc"],
+    ["high", "dependencies-toolchain", "vitest.config.ts"],
+    ["high", "dependencies-toolchain", "tsconfig.base.json"],
+    ["high", "dependencies-toolchain", "server/tsconfig.json"],
+    ["high", "dependencies-toolchain", "test/tsconfig.json"],
+    ["high", "dependencies-toolchain", "test/apply-migrations.ts"],
+    ["review", "ops-automation-scripts", "scripts/release-check.ts"],
+    ["review", "ops-automation-scripts", "scripts/releaseCheck.ts"],
+    ["review", "ops-automation-scripts", "scripts/release-preflight.ts"],
+    ["review", "ops-automation-scripts", "scripts/releaseGithub.ts"],
+    ["review", "ops-automation-scripts", "scripts/sync-articles.ts"],
+    ["review", "ops-automation-scripts", "scripts/articleSync.ts"],
+    ["review", "ops-automation-scripts", "scripts/admin.ts"],
+    ["review", "ops-automation-scripts", "scripts/adminReport.ts"],
+    ["review", "ops-automation-scripts", "scripts/issue-invite-code.ts"],
+    ["review", "ops-automation-scripts", "scripts/migrate-d1-to-do.ts"],
+    ["review", "ops-automation-scripts", "scripts/restore-control-sql.ts"],
+    ["high", "repo-policy", "AGENTS.md"],
+    ["high", "repo-policy", "SECURITY.md"],
+    ["high", "repo-policy", "THREAT-MODEL.md"],
+    ["high", "repo-policy", "LICENSE"],
+    ["high", "repo-policy", "NOTICE"],
+    ["high", "repo-policy", "scripts/pr-risk.ts"],
+    ["high", "repo-policy", "scripts/prRisk.ts"],
+    ["high", "repo-policy", "scripts/check-release-notes.ts"],
+    ["high", "repo-policy", "scripts/releaseNotesCheck.ts"],
+    ["high", "repo-policy", "scripts/sensitivePaths.ts"],
+    ["high", "repo-policy", "scripts/dependabot-automerge.ts"],
+    ["high", "repo-policy", "scripts/dependabotTriage.ts"],
+  ] as const)("matches %s rule %s for %s", (severity, ruleId, filePath) => {
     const report = assessPrRisk([filePath]);
-    expect(report.risk).toBe("high");
-    expect(report.autoMergeAllowed).toBe(false);
+    expect(report.risk).toBe(severity);
+    expect(report.autoMergeAllowed).toBe(severity !== "high");
+    expect(report.postMergeReview).toBe(severity === "review");
     expect(report.failClosed).toBe(false);
-    expect(report.reasons.map((r) => r.ruleId)).toContain(ruleId);
-    expect(report.highRiskFiles).toEqual([filePath]);
+    const matchedReason = report.reasons.find((r) => r.ruleId === ruleId);
+    expect(matchedReason?.severity).toBe(severity);
+    if (severity === "high") {
+      expect(report.highRiskFiles).toEqual([filePath]);
+      expect(report.reviewRiskFiles).toEqual([]);
+    } else {
+      expect(report.highRiskFiles).toEqual([]);
+      expect(report.reviewRiskFiles).toEqual([filePath]);
+    }
   });
 
-  it("classifies low-risk files as low with autoMergeAllowed=true", () => {
+  it("classifies low-risk files as low with autoMergeAllowed=true and postMergeReview=false", () => {
     const lowFiles = [
       "server/src/actions.ts",
       "server/src/mcp.ts",
@@ -158,14 +189,16 @@ describe("assessPrRisk rule coverage", () => {
     const report = assessPrRisk(lowFiles);
     expect(report.risk).toBe("low");
     expect(report.autoMergeAllowed).toBe(true);
+    expect(report.postMergeReview).toBe(false);
     expect(report.failClosed).toBe(false);
     expect(report.changedFileCount).toBe(lowFiles.length);
     expect(report.highRiskFiles).toEqual([]);
+    expect(report.reviewRiskFiles).toEqual([]);
     expect(report.lowRiskFiles).toEqual([...lowFiles].sort());
     expect(report.reasons).toEqual([]);
   });
 
-  it("separates highRiskFiles and lowRiskFiles deterministically and deduplicates", () => {
+  it("separates highRiskFiles, reviewRiskFiles, and lowRiskFiles deterministically without overlap", () => {
     const report = assessPrRisk([
       "test/mcp.test.ts",
       "server/src/billing.ts",
@@ -176,33 +209,46 @@ describe("assessPrRisk rule coverage", () => {
     ]);
     expect(report.risk).toBe("high");
     expect(report.autoMergeAllowed).toBe(false);
+    expect(report.postMergeReview).toBe(false);
     expect(report.changedFileCount).toBe(5);
     expect(report.highRiskFiles).toEqual([
       "AGENTS.md",
       "drizzle-control/0005.sql",
-      "server/src/billing.ts",
     ]);
+    expect(report.reviewRiskFiles).toEqual(["server/src/billing.ts"]);
     expect(report.lowRiskFiles).toEqual([
       "server/src/activity.ts",
       "test/mcp.test.ts",
     ]);
-    expect(report.reasons.map((r) => r.ruleId)).toEqual([
-      "billing",
-      "db-migrations",
-      "repo-policy",
+    expect(report.reasons.map((r) => [r.ruleId, r.severity])).toEqual([
+      ["billing", "review"],
+      ["db-migrations", "high"],
+      ["repo-policy", "high"],
     ]);
   });
 
-  it("flags USER_FACING_RELEASE_NOTE_PATHS as high risk when releaseNotes.ts is missing", () => {
+  it("does not duplicate files present in both high and review rules", () => {
+    const report = assessPrRisk(["server/src/legalNotice.ts", "server/src/mcp.ts"]);
+    expect(report.risk).toBe("high");
+    expect(report.autoMergeAllowed).toBe(false);
+    expect(report.postMergeReview).toBe(false);
+    expect(report.highRiskFiles).toEqual(["server/src/legalNotice.ts"]);
+    expect(report.reviewRiskFiles).toEqual(["server/src/mcp.ts"]);
+    expect(report.lowRiskFiles).toEqual([]);
+  });
+
+  it("flags USER_FACING_RELEASE_NOTE_PATHS as review when releaseNotes.ts is missing", () => {
     for (const target of USER_FACING_RELEASE_NOTE_PATHS) {
       const report = assessPrRisk([target]);
-      expect(report.risk, target).toBe("high");
-      expect(report.autoMergeAllowed, target).toBe(false);
+      expect(report.risk, target).toBe("review");
+      expect(report.autoMergeAllowed, target).toBe(true);
+      expect(report.postMergeReview, target).toBe(true);
       expect(report.failClosed, target).toBe(false);
-      expect(report.reasons.map((r) => r.ruleId), target).toContain("missing-release-notes");
-      expect(report.highRiskFiles, target).toContain(target);
+      const missingReason = report.reasons.find((r) => r.ruleId === "missing-release-notes");
+      expect(missingReason?.severity, target).toBe("review");
+      expect(report.reviewRiskFiles, target).toContain(target);
       expect(
-        report.highRiskFiles.filter((f) => f === target),
+        report.reviewRiskFiles.filter((f) => f === target),
         `no duplicate for ${target}`,
       ).toHaveLength(1);
     }
@@ -222,12 +268,13 @@ describe("assessPrRisk rule coverage", () => {
       const withNotes = assessPrRisk([target, RELEASE_NOTES_PATH]);
       expect(withNotes.risk, target).toBe("low");
       expect(withNotes.autoMergeAllowed, target).toBe(true);
+      expect(withNotes.postMergeReview, target).toBe(false);
       expect(withNotes.reasons, target).toEqual([]);
     }
 
     const articles = assessPrRisk(["server/src/articles.ts"]);
-    expect(articles.risk).toBe("high");
-    expect(articles.reasons.map((r) => r.ruleId)).toContain("public-pages-legal");
+    expect(articles.risk).toBe("review");
+    expect(articles.reasons.map((r) => r.ruleId)).toContain("public-pages");
     expect(articles.reasons.map((r) => r.ruleId)).not.toContain("missing-release-notes");
 
     const nonUserFacingLow = assessPrRisk([
@@ -237,6 +284,7 @@ describe("assessPrRisk rule coverage", () => {
     ]);
     expect(nonUserFacingLow.risk).toBe("low");
     expect(nonUserFacingLow.autoMergeAllowed).toBe(true);
+    expect(nonUserFacingLow.postMergeReview).toBe(false);
     expect(nonUserFacingLow.reasons).toEqual([]);
   });
 });
@@ -264,20 +312,21 @@ describe("path normalization and fail-closed handling", () => {
       "WRANGLER.JSONC",
     ]);
     expect(report.risk).toBe("high");
+    expect(report.autoMergeAllowed).toBe(false);
+    expect(report.postMergeReview).toBe(false);
     expect(report.failClosed).toBe(false);
-    expect(report.highRiskFiles).toEqual([
-      "WRANGLER.JSONC",
-      "agents.md",
+    expect(report.highRiskFiles).toEqual(["WRANGLER.JSONC", "agents.md"]);
+    expect(report.reviewRiskFiles).toEqual([
       "server/src/billing.ts",
       "server/src/oauth.ts",
       "server/src/stripe.ts",
     ]);
-    expect(report.reasons.map((r) => r.ruleId)).toEqual([
-      "billing",
-      "auth-security",
-      "config-infra",
-      "repo-policy",
-      "missing-release-notes",
+    expect(report.reasons.map((r) => [r.ruleId, r.severity])).toEqual([
+      ["billing", "review"],
+      ["auth-security", "review"],
+      ["config-infra", "high"],
+      ["repo-policy", "high"],
+      ["missing-release-notes", "review"],
     ]);
   });
 
@@ -419,9 +468,9 @@ describe("parsePrRiskArgs", () => {
 });
 
 describe("formatPrRiskMarkdown", () => {
-  it("formats high-risk and low-risk reports clearly in Japanese", () => {
+  it("formats high-risk, review, and low-risk reports clearly in Japanese", () => {
     const highMd = formatPrRiskMarkdown(
-      assessPrRisk(["server/src/billing.ts", "test/mcp.test.ts"], {
+      assessPrRisk(["drizzle-control/0005.sql", "test/mcp.test.ts"], {
         base: "origin/main",
         head: "HEAD",
         baseSha: "1111111abcdef",
@@ -431,13 +480,24 @@ describe("formatPrRiskMarkdown", () => {
     );
     expect(highMd).toContain("HIGH（PR 止め・人間レビュー必須）");
     expect(highMd).toContain("自動マージ可否**: 不可");
-    expect(highMd).toContain("`billing`");
-    expect(highMd).toContain("`server/src/billing.ts`");
+    expect(highMd).toContain("[high]");
+    expect(highMd).toContain("`db-migrations`");
+    expect(highMd).toContain("`drizzle-control/0005.sql`");
     expect(highMd).toContain("`test/mcp.test.ts`");
+
+    const reviewMd = formatPrRiskMarkdown(
+      assessPrRisk(["server/src/billing.ts", "test/mcp.test.ts"]),
+    );
+    expect(reviewMd).toContain("REVIEW（自動マージ可・事後レビュー推奨）");
+    expect(reviewMd).toContain("`needs-post-review`");
+    expect(reviewMd).toContain("[review]");
+    expect(reviewMd).toContain("`billing`");
+    expect(reviewMd).toContain("`server/src/billing.ts`");
+    expect(reviewMd).toContain("`test/mcp.test.ts`");
 
     const lowMd = formatPrRiskMarkdown(assessPrRisk(["server/src/activity.ts"]));
     expect(lowMd).toContain("LOW（自動マージ可）");
     expect(lowMd).toContain("自動マージ可否**: 可");
-    expect(lowMd).toContain("高リスクパスへの変更は検出されませんでした。");
+    expect(lowMd).toContain("高リスク・事後レビュー対象のパスへの変更は検出されませんでした。");
   });
 });
