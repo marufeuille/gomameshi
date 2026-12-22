@@ -37,6 +37,7 @@ import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
 import { SCOPES } from "./mcp";
 import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
 import { RELEASE_NOTES, type ReleaseNote } from "./releaseNotes";
+import { MAX_FORM_BODY_BYTES, readBoundedFormData, rebuildRequest } from "./requestBody";
 import {
   misconfigured,
   registerSaasRoutes,
@@ -561,7 +562,14 @@ ${blocked}`,
     if (!approver) return signInRequired();
 
     const oauth = getOAuthApi(getOptions(), c.env);
-    const form = await c.req.raw.clone().formData();
+    const gotForm = await readBoundedFormData(c.req.raw, MAX_FORM_BODY_BYTES);
+    if (!gotForm.ok) {
+      return gotForm.reason === "too_large"
+        ? page("ごまめし", '<div class="warn-box"><p class="warn">リクエストのサイズが大きすぎます。</p></div>', 413)
+        : page("ごまめし", '<div class="warn-box"><p class="warn">不正なリクエストです。</p></div>', 400);
+    }
+    const { form, bytes } = gotForm;
+    const boundedRequest = rebuildRequest(c.req.raw, bytes);
     const rawHandle = form.get("handle");
     const handle = typeof rawHandle === "string" ? rawHandle : "";
     let clearConsentUser: string | null = null;
@@ -600,7 +608,7 @@ ${blocked}`,
     let approvedClientId: string | undefined;
     try {
       if (form.get("decision") !== "approve") {
-        const denied = await oauth.denyConsent(c.req.raw, handle);
+        const denied = await oauth.denyConsent(boundedRequest, handle);
         if (clearConsentUser) denied.headers.append("set-cookie", clearConsentUser);
         if (
           !isAllowedRedirect(denied.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, denied.request.clientId) ||
@@ -620,7 +628,7 @@ ${blocked}`,
         .getAll("scope")
         .map(String)
         .filter((s) => (SCOPES as readonly string[]).includes(s));
-      const approved = await oauth.approveConsent(c.req.raw, handle, { scope });
+      const approved = await oauth.approveConsent(boundedRequest, handle, { scope });
       if (clearConsentUser) approved.headers.append("set-cookie", clearConsentUser);
       approvedClientId = approved.request.clientId;
       if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, approved.request.clientId)) {
