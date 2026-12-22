@@ -22,6 +22,7 @@ import { redeemInviteCode } from "./invite";
 import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
 import { MCP_URL_LABEL, connectSteps, latestUpdateSection, legalNoticeBanner, saasPage } from "./publicPages";
 import { purgeAccount } from "./purge";
+import { rateLimitAccount } from "./rateLimit";
 import { RELEASE_NOTES, type ReleaseNote } from "./releaseNotes";
 import { accountDetails, billingForms, requireSaas, signInPath, statusLine, type HonoEnv } from "./saasAuth";
 import { clearSessionCookie, csrfToken, readSession } from "./session";
@@ -198,6 +199,13 @@ export function registerAccountRoutes(
     if (cfg instanceof Response) return cfg;
     const current = await readSession(cfg.db, c.req.raw, { rotate: true });
     if (!current) return redirect(signInPath("/account"));
+    const limited = await rateLimitAccount(
+      c.env,
+      "account",
+      current.session.account.id,
+      current.setCookie ? { "set-cookie": current.setCookie } : undefined,
+    );
+    if (limited) return limited;
     const now = clock();
     const account = await settleAccount(cfg.db, current.session.account, now);
     const csrf = await csrfToken(cfg.sessionSecret, current.session);
@@ -267,6 +275,8 @@ ${latestUpdate}
     if (cfg instanceof Response) return cfg;
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
+    const limited = await rateLimitAccount(c.env, "account", got.session.account.id);
+    if (limited) return limited;
     // Grants are stored per user, so this can only ever reach one's own.
     await getOAuthApi(getOptions(), c.env).revokeGrant(c.req.param("id"), got.session.account.id);
     return redirect("/account?done=revoked", undefined, 303);
@@ -277,6 +287,8 @@ ${latestUpdate}
     if (cfg instanceof Response) return cfg;
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
+    const limited = await rateLimitAccount(c.env, "billing", got.session.account.id);
+    if (limited) return limited;
     const code = String(got.form.get("code") ?? "").slice(0, 64);
     const account = await settleAccount(cfg.db, got.session.account);
     try {
@@ -355,6 +367,8 @@ ${billed ? "<li>退会後は、アカウント画面から領収書・お支払�
     if (cfg instanceof Response) return cfg;
     const got = await formSession(c, cfg.db, cfg.origin, cfg.sessionSecret);
     if (got instanceof Response) return got;
+    const limited = await rateLimitAccount(c.env, "billing", got.session.account.id);
+    if (limited) return limited;
     if (got.form.get("confirm") !== "1") {
       return saasPage(
         "ごまめし",

@@ -137,5 +137,8 @@ export function safeReturnTo(value: string | null | undefined, origin: string): 
     return null;
   }
   if (url.origin !== origin) return null;
-  return `${url.pathname}${url.search}`;
+  const out = `${url.pathname}${url.search}`;
+  if (!out.startsWith("/") || out.startsWith("//") || out.includes("\\")) return null;
+  if (/[\u0000-\u001f\u007f]/.test(out)) return null;
+  return out;
 }
