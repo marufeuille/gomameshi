@@ -47,6 +47,7 @@ import {
   type HonoEnv,
 } from "./saasAuth";
 import { isSameOriginRequest, readSession } from "./session";
+import { readCookie, seal, sha256Hex, timingSafeEqual, unseal } from "./tokens";
 import { SELFHOST_USER } from "./userDb";
 
 /**
@@ -282,11 +283,31 @@ const scopeLabel: Record<string, string> = {
   write: "記録・食品・レシピ・目標を作成・修正・削除する",
 };
 
+const CONSENT_USER_COOKIE_PREFIX = "__Host-oauth-consent-user-";
+const CONSENT_USER_PURPOSE = "oauth-consent-user";
+const CONSENT_USER_TTL_SEC = 600;
+const MAX_CONSENT_HANDLE_LENGTH = 256;
+
+interface ConsentUserBinding {
+  userId: string;
+  handleHash: string;
+  exp: number;
+}
+
+function consentUserCookieName(handleHash: string): string {
+  return `${CONSENT_USER_COOKIE_PREFIX}${handleHash.slice(0, 16)}`;
+}
+
+function consentUserCookie(name: string, value: string, maxAgeSec: number): string {
+  return `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
+}
+
 async function consentPage(
   c: C,
   getOptions: () => OAuthProviderOptions<Env>,
   authRequest: AuthRequest,
   approver: Approver,
+  consentBinding?: { secret: string; now: number },
 ): Promise<Response> {
   const oauth = getOAuthApi(getOptions(), c.env);
   const details = await oauth.describeConsent(authRequest);
@@ -296,6 +317,18 @@ async function consentPage(
   );
   const headers = new Headers(consent.headers);
   if (approver.setCookie) headers.append("set-cookie", approver.setCookie);
+  if (consentBinding) {
+    const handleHash = await sha256Hex(consent.handle);
+    const sealed = await seal(consentBinding.secret, CONSENT_USER_PURPOSE, {
+      userId: approver.userId,
+      handleHash,
+      exp: consentBinding.now + CONSENT_USER_TTL_SEC * 1000,
+    } satisfies ConsentUserBinding);
+    headers.append(
+      "set-cookie",
+      consentUserCookie(consentUserCookieName(handleHash), sealed, CONSENT_USER_TTL_SEC),
+    );
+  }
   return page(
     "ごまめしへのアクセス許可",
     `<div class="consent-card">
@@ -485,17 +518,23 @@ export function createAuthApp(
       const blocked = !mcpAccess(account).allowed
         ? '<p class="warn">現在のご契約状態では、記録の読み書きはできません。許可したあと、<a href="/account">アカウント画面</a>からご契約ください。</p>'
         : "";
-      return await consentPage(c, getOptions, parsed, {
-        userId: account.id,
-        // saas モードでは、サインイン中の Google アカウントの情報（メール
-        // アドレス・氏名）を受け取っていないので、契約状態だけを出す。
-        label: "",
-        note: `<p>このブラウザでサインイン中のごまめしアカウントに対して許可します。</p>
+      return await consentPage(
+        c,
+        getOptions,
+        parsed,
+        {
+          userId: account.id,
+          // saas モードでは、サインイン中の Google アカウントの情報（メール
+          // アドレス・氏名）を受け取っていないので、契約状態だけを出す。
+          label: "",
+          note: `<p>このブラウザでサインイン中のごまめしアカウントに対して許可します。</p>
 <p>ご契約状態: ${escapeHtml(statusLine(account))}</p>
 ${blocked}`,
-        footer: saasFooter(),
-        setCookie: current.setCookie,
-      });
+          footer: saasFooter(),
+          setCookie: current.setCookie,
+        },
+        { secret: cfg.sessionSecret, now: clock() },
+      );
     } catch (e) {
       const clientId = new URL(c.req.url).searchParams.get("client_id") ?? undefined;
       return authorizationFailure(e, c.env.REDIRECT_URI_ALLOWLIST, clientId);
@@ -507,6 +546,7 @@ ${blocked}`,
     if (mode === null) return misconfigured();
 
     let approver: Approver | null;
+    let consentSecret: string | null = null;
     if (mode === "selfhost") {
       approver = await selfhostApprover(c.req.raw, c.env);
     } else {
@@ -517,6 +557,7 @@ ${blocked}`,
       }
       const current = await readSession(cfg.db, c.req.raw);
       approver = current ? { userId: current.session.account.id, label: "" } : null;
+      consentSecret = cfg.sessionSecret;
     }
     if (!approver) return signInRequired();
 
@@ -529,11 +570,46 @@ ${blocked}`,
     }
     const { form, bytes } = gotForm;
     const boundedRequest = rebuildRequest(c.req.raw, bytes);
-    const handle = String(form.get("handle") ?? "");
+    const rawHandle = form.get("handle");
+    const handle = typeof rawHandle === "string" ? rawHandle : "";
+    let clearConsentUser: string | null = null;
+    if (consentSecret) {
+      if (!handle || handle.length > MAX_CONSENT_HANDLE_LENGTH) {
+        return badRequest("この確認画面はすでに無効です。もう一度最初からやり直してください。", {
+          "cache-control": "no-store",
+        });
+      }
+      const handleHash = await sha256Hex(handle);
+      const cookieName = consentUserCookieName(handleHash);
+      const rawBinding = readCookie(c.req.raw, cookieName);
+      const binding = rawBinding
+        ? await unseal<ConsentUserBinding>(consentSecret, CONSENT_USER_PURPOSE, rawBinding)
+        : null;
+      clearConsentUser = consentUserCookie(cookieName, "", 0);
+      const now = clock();
+      const bindingValid =
+        binding !== null &&
+        typeof binding.userId === "string" &&
+        typeof binding.handleHash === "string" &&
+        typeof binding.exp === "number" &&
+        Number.isFinite(binding.exp) &&
+        binding.exp >= now &&
+        timingSafeEqual(binding.handleHash, handleHash) &&
+        timingSafeEqual(binding.userId, approver.userId);
+      if (!bindingValid) {
+        const headers = new Headers({ "cache-control": "no-store" });
+        if (rawBinding) headers.append("set-cookie", clearConsentUser);
+        return badRequest(
+          "サインイン中のアカウントが変更されたか、確認画面の有効期限が切れました。もう一度最初からやり直してください。",
+          headers,
+        );
+      }
+    }
     let approvedClientId: string | undefined;
     try {
       if (form.get("decision") !== "approve") {
         const denied = await oauth.denyConsent(boundedRequest, handle);
+        if (clearConsentUser) denied.headers.append("set-cookie", clearConsentUser);
         if (
           !isAllowedRedirect(denied.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, denied.request.clientId) ||
           !isSameRedirectTarget(denied.redirectTo, denied.request.redirectUri)
@@ -553,6 +629,7 @@ ${blocked}`,
         .map(String)
         .filter((s) => (SCOPES as readonly string[]).includes(s));
       const approved = await oauth.approveConsent(boundedRequest, handle, { scope });
+      if (clearConsentUser) approved.headers.append("set-cookie", clearConsentUser);
       approvedClientId = approved.request.clientId;
       if (!isAllowedRedirect(approved.request.redirectUri, c.env.REDIRECT_URI_ALLOWLIST, approved.request.clientId)) {
         logRefusedRedirect("approve", approved.request.redirectUri, approved.request.clientId);
