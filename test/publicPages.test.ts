@@ -174,6 +174,28 @@ describe("public pages in saas mode", () => {
     expect(terms).toContain("Google アカウントを失った場合");
   });
 
+  it("shows onboarding steps, comparison cards, client guidance, and bottom CTA with ref propagation", async () => {
+    const html = await (await call("/?ref=note-onboarding")).text();
+    expect(html).toContain("HOW IT WORKS");
+    expect(html).not.toContain("TRY IT NOW");
+    expect(html).toContain('id="why-gomameshi"');
+    expect(html).toContain("普通に AI へ聞くのと何が違う？");
+    expect(html).toContain("はじめかた・対応クライアント");
+    expect(html).toContain("Claude（Web / Desktop / モバイル）");
+    expect(html).toContain("ChatGPT（Web 版）");
+    expect(html).toContain("Claude Code / その他の MCP クライアント");
+    expect(html).toContain("まずは 14 日間、無料でお試しいただけます");
+
+    const ctaMatches = html.match(/href="\/auth\/google\?return_to=%2Faccount&amp;ref=note-onboarding"/g) ?? [];
+    expect(ctaMatches.length).toBe(2);
+    expect(html).not.toContain('href="/auth/google?return_to=%2Faccount"');
+
+    // Guardrails still hold.
+    expect(html).not.toContain(env.MCP_RESOURCE_URL);
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("病名");
+  });
+
   it("serves the self-hosted astronaut SVG favicon and hero JPEG", async () => {
     const favicon = await call("/favicon.svg", {}, env);
     expect(favicon.status).toBe(200);

@@ -88,14 +88,14 @@ async function grantsToShow(
   return { grants: grants.slice(0, GRANTS_SHOWN), more: grants.length > GRANTS_SHOWN };
 }
 
-export async function connectedApps(
+async function renderConnectedApps(
   oauth: Pick<OAuthHelpers, "listUserGrants" | "lookupClient">,
   userId: string,
   csrf: string,
-): Promise<string> {
+): Promise<{ html: string; count: number }> {
   const { grants, more } = await grantsToShow(oauth, userId);
   if (grants.length === 0) {
-    return '<div class="box"><p class="muted">接続しているアプリはありません。</p></div>';
+    return { html: '<div class="box"><p class="muted">接続しているアプリはありません。</p></div>', count: 0 };
   }
   // One lookup per distinct client, however many grants point at it.
   const labels = new Map<string, Promise<string>>();
@@ -123,20 +123,39 @@ export async function connectedApps(
   // 解除するのはごまめし側のアクセス権だけで、AI アプリ側の設定は残る。
   const whatRevokeMeans =
     '<p class="muted">「接続を解除する」で取り消すのは、そのアプリからごまめしを使う権限です。AI アプリ側に追加したコネクタの設定は残ることがあるので、使わなくなった場合はそちらでも削除してください。</p>';
-  return items.join("") + note + whatRevokeMeans;
+  return { html: items.join("") + note + whatRevokeMeans, count: grants.length };
 }
 
-function connectGuide(mcpUrl: string): string {
+export async function connectedApps(
+  oauth: Pick<OAuthHelpers, "listUserGrants" | "lookupClient">,
+  userId: string,
+  csrf: string,
+): Promise<string> {
+  return (await renderConnectedApps(oauth, userId, csrf)).html;
+}
+
+function connectGuide(mcpUrl: string, opts: { hasConnectedApps: boolean }): string {
   const url = escapeHtml(mcpUrl);
+  const lead = opts.hasConnectedApps
+    ? ""
+    : '<p class="setup-lead-notice">まずは下の URL をお使いの AI に追加して接続しましょう。</p>';
   return `<section class="section-block">
 <h2>AI とつなぐ</h2>
+${lead}
 <div class="setup-box setup-box--compact">
   ${connectSteps(mcpUrl)}
   <div class="connector-sheet">
     <div class="connector-field">
-      <div class="connector-field-label"><span>${MCP_URL_LABEL}</span></div>
+      <div class="connector-field-label"><span>${MCP_URL_LABEL}</span><span class="connector-field-hint">クリックで全選択</span></div>
       <div class="connector-field-val">${url}</div>
     </div>
+  </div>
+  <div class="first-prompts">
+    <p class="first-prompts-title">つないだら、まず話しかけてみましょう</p>
+    <ul class="first-prompt-list">
+      <li>「お昼に鶏むね肉のグリル 150g と白米 180g を食べた」</li>
+      <li>「1日の目標を 1,800 kcal に設定して」</li>
+    </ul>
   </div>
 </div>
 </section>`;
@@ -222,7 +241,15 @@ export function registerAccountRoutes(
           : "";
     const legalNotice = legalNoticeBanner(configuredLegalNotice, now);
     const latestUpdate = latestUpdateSection(configuredReleaseNotes);
-    const apps = await connectedApps(getOAuthApi(getOptions(), c.env), account.id, csrf);
+    const apps = await renderConnectedApps(getOAuthApi(getOptions(), c.env), account.id, csrf);
+    const canUseMcp = mcpAccess(account, now).allowed;
+    const connectSection = `${connectGuide(c.env.MCP_RESOURCE_URL, { hasConnectedApps: apps.count > 0 })}
+<section class="section-block">
+  <h2>接続しているアプリ</h2>
+  ${apps.html}
+</section>`;
+    const billingSection = `${billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : ""}
+${inviteForm(account, csrf, now)}`;
     const contact = site.supportEmail
       ? `<p>お問い合わせ先: <a href="mailto:${escapeHtml(site.supportEmail)}">${escapeHtml(site.supportEmail)}</a></p>`
       : "";
@@ -241,13 +268,7 @@ ${legalNotice}
   </div>
   ${details ? `<div class="status-details">${details}</div>` : ""}
 </div>
-${billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : ""}
-${inviteForm(account, csrf, now)}
-${connectGuide(c.env.MCP_RESOURCE_URL)}
-<section class="section-block">
-  <h2>接続しているアプリ</h2>
-  ${apps}
-</section>
+${canUseMcp ? `${connectSection}\n${billingSection}` : `${billingSection}\n${connectSection}`}
 ${latestUpdate}
 <section class="section-block">
   <h2>データの書き出し</h2>
