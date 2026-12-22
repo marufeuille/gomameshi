@@ -4,13 +4,13 @@
 
 1. PR を出すと CI（typecheck・テスト）が走る
 2. `main` にマージすると、CI のあと `deploy-dev` ジョブが **dev**（Worker `gomameshi-dev`）にデプロイする
-3. **本番**（Worker `gomameshi`）へは GitHub Actions → **Release**（平日夕方の定期実行による自動準備、または手動実行）で `check` と事前チェック（差分・`dev` スモーク・必要な評価パック）を通過させたあと、`production` Environment を承認（**Approve and deploy**）して出す（デプロイ直後に本番スモークが自動で走る。定期実行の挙動・非常口・事前チェックのみの実行は [docs/release-check.md](docs/release-check.md)）
+3. **本番**（Worker `gomameshi`）へは GitHub Actions → **Release** を手動実行し、`check` と事前チェック（差分・`dev` スモーク・必要な評価パック）を通過させたあと、`production` Environment を承認（**Approve and deploy**）して出す（デプロイ直後に本番スモークが自動で走る。既存の未承認ランの扱い・非常口・事前チェックのみの実行は [docs/release-check.md](docs/release-check.md)）
 
 ## 環境
 
 | 環境 | Worker | 設定 | URL | デプロイ |
 |---|---|---|---|---|
-| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル（`APP_MODE=saas`） | `https://gomameshi.app` | `production` 承認（`Release` ワークフロー: 定期準備＋手動） |
+| 本番 | `gomameshi` | `wrangler.jsonc` のトップレベル（`APP_MODE=saas`） | `https://gomameshi.app` | `production` 承認（`Release` ワークフロー手動実行） |
 | dev | `gomameshi-dev` | `wrangler.jsonc` の `env.dev`（`APP_MODE=saas`） | `https://dev.gomameshi.app` | `main` へのマージで自動 |
 
 dev の KV・管理用 D1・R2 は dev 専用で、Durable Object も Worker ごとに別なので、dev から本番のデータには触れない。dev のデータは使い捨てでよい。

@@ -157,7 +157,7 @@ Google でのサインインと Stripe（テストモード）の課金を、手
 
 ## デプロイ
 
-`main` にマージすると GitHub Actions が dev（Worker `gomameshi-dev`）へ自動でデプロイする。本番（Worker `gomameshi`）へは GitHub Actions の **Release** ワークフロー（平日夕方の定期実行による事前チェック自動準備、または手動実行）でチェック通過後に `production` Environment を承認して出す。UserDb のスキーマは起動時に自動で当たる。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
+`main` にマージすると GitHub Actions が dev（Worker `gomameshi-dev`）へ自動でデプロイする。本番（Worker `gomameshi`）へは GitHub Actions の **Release** ワークフローを手動実行し、チェック通過後に `production` Environment を承認して出す。UserDb のスキーマは起動時に自動で当たる。セルフホスト向け・SaaS 向けの手順と必要なシークレットは [DEPLOY.md](DEPLOY.md)。
 
 ## データについて
 

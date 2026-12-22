@@ -1,9 +1,6 @@
 name: Release
 
 on:
-  schedule:
-    # 平日 09:15 UTC（18:15 JST）。毎時 0 分を避け、未リリース差分がある日だけ本番承認待ちまで自動準備する。
-    - cron: "15 9 * * 1-5"
   workflow_dispatch:
     inputs:
       deploy_to_production:
@@ -90,9 +87,9 @@ jobs:
       - name: Validate and resolve release inputs
         id: inputs
         env:
-          DEPLOY_TO_PRODUCTION: ${{ github.event_name == 'schedule' || inputs.deploy_to_production == true }}
-          RUN_AI_EVAL: ${{ github.event_name == 'schedule' || inputs.run_ai_eval == true }}
-          NOTIFY_SLACK: ${{ github.event_name == 'schedule' || inputs.notify_slack == true }}
+          DEPLOY_TO_PRODUCTION: ${{ inputs.deploy_to_production == true }}
+          RUN_AI_EVAL: ${{ inputs.run_ai_eval == true }}
+          NOTIFY_SLACK: ${{ inputs.notify_slack == true }}
           SKIP_HTTP: ${{ inputs.skip_http == true }}
           EMERGENCY_SKIP_CHECK: ${{ inputs.emergency_skip_check == true }}
           EMERGENCY_REASON: ${{ inputs.emergency_reason }}
