@@ -36,6 +36,7 @@ import { escapeHtml, page, redirect } from "./html";
 import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
 import { SCOPES } from "./mcp";
 import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
+import { rateLimitAccount } from "./rateLimit";
 import { RELEASE_NOTES, type ReleaseNote } from "./releaseNotes";
 import {
   misconfigured,
@@ -470,11 +471,25 @@ export function createAuthApp(
 
     const cfg = requireSaas(c);
     if (cfg instanceof Response) return cfg;
+    let rotatedCookie: string | undefined;
     try {
+      const current = await readSession(cfg.db, c.req.raw, { rotate: true });
+      rotatedCookie = current?.setCookie;
+      if (current) {
+        const limited = await rateLimitAccount(
+          c.env,
+          "authorize",
+          current.session.account.id,
+          rotatedCookie ? { "set-cookie": rotatedCookie } : undefined,
+        );
+        if (limited) return limited;
+      }
       // Check the request before sending anyone through Google for it.
       const parsed = await parseRequest(c, getOptions);
-      if (parsed instanceof Response) return parsed;
-      const current = await readSession(cfg.db, c.req.raw, { rotate: true });
+      if (parsed instanceof Response) {
+        if (rotatedCookie) parsed.headers.append("set-cookie", rotatedCookie);
+        return parsed;
+      }
       if (!current) {
         const url = new URL(c.req.url);
         return redirect(signInPath(`${url.pathname}${url.search}`));
@@ -497,7 +512,9 @@ ${blocked}`,
       });
     } catch (e) {
       const clientId = new URL(c.req.url).searchParams.get("client_id") ?? undefined;
-      return authorizationFailure(e, c.env.REDIRECT_URI_ALLOWLIST, clientId);
+      const res = authorizationFailure(e, c.env.REDIRECT_URI_ALLOWLIST, clientId);
+      if (rotatedCookie) res.headers.append("set-cookie", rotatedCookie);
+      return res;
     }
   });
 
@@ -516,6 +533,10 @@ ${blocked}`,
       }
       const current = await readSession(cfg.db, c.req.raw);
       approver = current ? { userId: current.session.account.id, label: "" } : null;
+      if (approver) {
+        const limited = await rateLimitAccount(c.env, "authorize", approver.userId);
+        if (limited) return limited;
+      }
     }
     if (!approver) return signInRequired();
 
