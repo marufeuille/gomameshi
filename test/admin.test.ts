@@ -815,6 +815,14 @@ describe("daily auto-purge Cron and dry-run", () => {
     await env.DB.prepare("INSERT INTO sessions (id_hash, user_id, expires_at, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)")
       .bind(`expired-${crypto.randomUUID()}`, withinGrace.account.id, now - 1000, now - DAY, now - DAY)
       .run();
+    const expiredStateHash = `expired-state-${crypto.randomUUID()}`;
+    const liveStateHash = `live-state-${crypto.randomUUID()}`;
+    await env.DB.prepare("INSERT INTO signin_states (state_hash, expires_at, created_at) VALUES (?, ?, ?)")
+      .bind(expiredStateHash, now - 1000, now - 601_000)
+      .run();
+    await env.DB.prepare("INSERT INTO signin_states (state_hash, expires_at, created_at) VALUES (?, ?, ?)")
+      .bind(liveStateHash, now + 600_000, now)
+      .run();
 
     const dryRes = await adminCall("POST", "/admin/cron/purge", {});
     expect(dryRes.status).toBe(200);
@@ -823,12 +831,14 @@ describe("daily auto-purge Cron and dry-run", () => {
       lapsed: { count: number; ids: string[] };
       graceExpired: { count: number; ids: string[] };
       expiredSessions: number;
+      expiredSignInStates: number;
     };
     expect(preview.dryRun).toBe(true);
     expect(preview.lapsed.ids).toContain(lapsedTrial.account.id);
     expect(preview.graceExpired.ids).toEqual(expect.arrayContaining([dueExpired.account.id, dueCanceled.account.id]));
     expect(preview.graceExpired.ids).not.toContain(withinGrace.account.id);
     expect(preview.expiredSessions).toBeGreaterThanOrEqual(1);
+    expect(preview.expiredSignInStates).toBeGreaterThanOrEqual(1);
     expect((await readAccount(env.DB, dueExpired.account.id))!.billingStatus).toBe("expired");
 
     const execRes = await adminCall("POST", "/admin/cron/purge", { dryRun: false });
@@ -838,11 +848,19 @@ describe("daily auto-purge Cron and dry-run", () => {
       lapsedSettled: number;
       gracePurges: { done: number; ids: string[] };
       expiredSessionsDeleted: number;
+      expiredSignInStatesDeleted: number;
     };
     expect(executed.dryRun).toBe(false);
     expect(executed.lapsedSettled).toBeGreaterThanOrEqual(1);
     expect(executed.gracePurges.ids).toEqual(expect.arrayContaining([dueExpired.account.id, dueCanceled.account.id]));
     expect(executed.expiredSessionsDeleted).toBeGreaterThanOrEqual(1);
+    expect(executed.expiredSignInStatesDeleted).toBeGreaterThanOrEqual(1);
+    expect(
+      await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?").bind(expiredStateHash).first(),
+    ).toBeNull();
+    expect(
+      await env.DB.prepare("SELECT state_hash FROM signin_states WHERE state_hash = ?").bind(liveStateHash).first(),
+    ).not.toBeNull();
     expect((await readAccount(env.DB, dueExpired.account.id))!.billingStatus).toBe("deleted");
     expect((await readAccount(env.DB, dueCanceled.account.id))!.billingStatus).toBe("deleted");
     expect((await readAccount(env.DB, withinGrace.account.id))!.billingStatus).toBe("canceled");
