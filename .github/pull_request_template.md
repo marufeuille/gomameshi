@@ -12,7 +12,7 @@
 
 <!--
 利用者向け対象ファイルを触ったが、内部リファクタリング等で利用者から見える挙動変更が無い場合のみ、
-コメント外に独立した行で以下を記載してください（記載しても pr:risk は人間レビューのため high になります）。
+コメント外に独立した行で以下を記載してください（記載した場合 `pr:risk` は事後レビュー推奨の `review` になり、他ルールで `high` でない限り CI 通過後に `needs-post-review` ラベル付きで自動マージ可）。
 
 No-Release-Note: <具体的な理由を記載>
 -->
@@ -21,5 +21,5 @@ No-Release-Note: <具体的な理由を記載>
 
 - [ ] `bun run check` が通過している
 - [ ] `bun run check:release-notes -- --base origin/main` が通過している
-- [ ] `bun run pr:risk -- --base origin/main` の結果を確認した（`high` の場合は自動マージしない）
+- [ ] `bun run pr:risk -- --base origin/main` の結果を確認した（`review` は `needs-post-review` ラベル付与、`high` は自動マージしない）
 - [ ] 公開リポジトリの境界を守っている（運営情報・環境固有値・要配慮個人情報を含まない）

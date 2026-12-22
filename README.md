@@ -94,7 +94,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 | `scripts/release-preflight.ts` | `Release` ワークフローの事前判定・未承認ラン整理 CLI（`prepare` ジョブ用） |
 | `scripts/releaseGithub.ts` | `release-check.ts` / `release-preflight.ts` 共通の GitHub API ヘルパー |
 | `scripts/releaseCheck.ts` | リリースチェックのロジック・評価パック形式・HTTP スモーク・通知整形 |
-| `scripts/pr-risk.ts` | PR 変更パスのリスク判定（`low` / `high`）CLI（`bun run pr:risk`） |
+| `scripts/pr-risk.ts` | PR 変更パスのリスク判定（`low` / `review` / `high`）CLI（`bun run pr:risk`） |
 | `scripts/prRisk.ts` | `pr-risk.ts` 用のリスク判定ルール・パス正規化・出力整形ロジック |
 | `scripts/check-release-notes.ts` | 利用者向け変更時のリリースノート更新確認 CLI（`bun run check:release-notes`） |
 | `scripts/releaseNotesCheck.ts` | `check-release-notes.ts` 用の判定・`No-Release-Note` 解析・出力整形ロジック |
@@ -124,7 +124,7 @@ printf 'ACCESS_DEV_BYPASS=1\nMCP_RESOURCE_URL=http://localhost:8787/mcp\n' > .de
 bun run dev              # http://localhost:8787/mcp
 ```
 
-- 利用者から見える変更をした PR では、同じ PR で `server/src/releaseNotes.ts` に追記し、`bun run gen:changelog` で `CHANGELOG.md` を更新する（内部の変更や環境固有・運営に関する情報は書かない）。利用者向け対象ファイルを変更してリリースノートが未更新の PR は `bun run check:release-notes` / CI（`check`）で失敗し、`pr:risk` でも `high` になる。内部変更のみで不要な場合は、PR 本文に独立した行で `No-Release-Note: <具体的な理由>` を記載する（`pr:risk` は人間レビューのため `high` のまま維持）。
+- 利用者から見える変更をした PR では、同じ PR で `server/src/releaseNotes.ts` に追記し、`bun run gen:changelog` で `CHANGELOG.md` を更新する（内部の変更や環境固有・運営に関する情報は書かない）。利用者向け対象ファイルを変更してリリースノートが未更新の PR は `bun run check:release-notes` / CI（`check`）で失敗し、`pr:risk` でも `review`（事後レビュー推奨）になる。内部変更のみで不要な場合は、PR 本文に独立した行で `No-Release-Note: <具体的な理由>` を記載する（`pr:risk` は事後レビュー推奨の `review` になり、他ルールで `high` でない限り CI 通過後に `needs-post-review` ラベル付きで自動マージ可）。
 
 ### saas モードを手元で試す
 

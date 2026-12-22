@@ -283,7 +283,7 @@ export function checkReleaseNotes(
       releaseNotesUpdated,
       changelogUpdated,
       exemptionReason: parsedExemption.reason,
-      message: `PR 本文の No-Release-Note 理由により免除しました（pr:risk は人間レビューのため high のまま維持されます）。`,
+      message: `PR 本文の No-Release-Note 理由により免除しました（pr:risk は事後レビュー推奨の review になります。他ルールで high でない限り CI 通過後に needs-post-review ラベル付きで自動マージ可）。`,
     };
   }
 
@@ -308,7 +308,7 @@ export function checkReleaseNotes(
       `利用者向けファイル（${fileList}）が変更されていますが、${RELEASE_NOTES_PATH} が更新されていません${invalidSuffix}。` +
       ` ${RELEASE_NOTES_PATH} にエントリを追記して bun run gen:changelog で CHANGELOG.md を更新するか、` +
       `利用者から見える挙動変更が無い場合のみ PR 本文へ独立した行で \`No-Release-Note: <具体的な理由>\` を記載してください` +
-      `（その場合も pr:risk は人間レビューのため high になります）。`,
+      `（その場合 pr:risk は事後レビュー推奨の review になり、他ルールで high でない限り CI 通過後に needs-post-review ラベル付きで自動マージ可）。`,
   };
 }
 
@@ -479,7 +479,7 @@ export function formatReleaseNotesCheckMarkdown(report: ReleaseNotesCheckReport)
       "",
       "### 対応方法",
       `1. 利用者から見える変更がある場合: \`${RELEASE_NOTES_PATH}\` にエントリを追記し、\`bun run gen:changelog\` で \`CHANGELOG.md\` を更新する。`,
-      "2. 内部リファクタリング等で利用者から見える挙動変更が無い場合のみ: PR 本文に独立した行で `No-Release-Note: <具体的な理由>` を記載する（`pr:risk` は人間レビューのため `high` のまま維持されます）。",
+      "2. 内部リファクタリング等で利用者から見える挙動変更が無い場合のみ: PR 本文に独立した行で `No-Release-Note: <具体的な理由>` を記載する（`pr:risk` は事後レビュー推奨の `review` になり、他ルールで `high` でない限り CI 通過後に `needs-post-review` ラベル付きで自動マージ可）。",
     );
   }
 

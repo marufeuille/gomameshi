@@ -10,8 +10,8 @@
 
 ## 開発フロー
 
-- **利用者向け変更にはリリースノートを同じ PR に含める**: 利用者から見える挙動が変わる PR では、`server/src/releaseNotes.ts` にエントリを追記し（気づかせたい変更は `announce: true`、軽微な調整や整理は `announce: false`）、`bun run gen:changelog` で `CHANGELOG.md` を同期する。利用者向け対象ファイル（`scripts/sensitivePaths.ts` の `USER_FACING_RELEASE_NOTE_PATHS`）を変更しつつ利用者から見える挙動変更が無い内部変更のみの場合は、PR 本文の独立した行に `No-Release-Note: <具体的な理由>` を記載する（その場合も `pr:risk` は人間レビューのため `high` のまま維持される）。
+- **利用者向け変更にはリリースノートを同じ PR に含める**: 利用者から見える挙動が変わる PR では、`server/src/releaseNotes.ts` にエントリを追記し（気づかせたい変更は `announce: true`、軽微な調整や整理は `announce: false`）、`bun run gen:changelog` で `CHANGELOG.md` を同期する。利用者向け対象ファイル（`scripts/sensitivePaths.ts` の `USER_FACING_RELEASE_NOTE_PATHS`）を変更しつつ利用者から見える挙動変更が無い内部変更のみの場合は、PR 本文の独立した行に `No-Release-Note: <具体的な理由>` を記載する（その場合 `pr:risk` は事後レビュー推奨の `review` になり、他ルールで `high` でない限り CI 通過後に自動マージ可）。
 - **検証とリスク判定を行う**: 変更と検証（`bun run check`、必要に応じて `bun run gen:changelog`・`bun run cf-typegen` の差分確認）が済んだらブランチを push して PR を作成し、`bun run check:release-notes -- --base origin/main` と `bun run pr:risk -- --base origin/main`（または `bun scripts/pr-risk.ts --base origin/main`）でリリースノート更新と変更パスのリスクを判定する。
-- **低リスク（`low`）は `main` マージ（dev 自動デプロイ）まで進めてよい**: リスク判定が `low` で、セルフレビューと CI（`check`、リリースノート判定を含む）を通過し、仕様判断を伴わない変更は `main` へマージしてよい（`main` へのマージで dev 環境へ自動デプロイされる）。
-- **高リスク（`high`）・仕様判断ありは PR で止める**: リスク判定が `high`（課金・認証・DB マイグレーション・公開ページや法務文言・ワークフロー・設定・依存パッケージ・運用スクリプト・ポリシー定義・利用者向け変更でのリリースノート未更新など）またはエラー終了した場合、あるいは `low` パスでも仕様判断を伴う変更は自動マージせず、Ready for Review の PR で止めて人間レビューを待つ。
+- **`low` / `review` は `main` マージ（dev 自動デプロイ）まで進めてよい**: リスク判定が `low` または `review` で、セルフレビューと CI（`check`・リリースノート判定・セキュリティ系チェック）を通過し、仕様判断を伴わない変更は `main` へマージしてよい（`main` へのマージで dev 環境へ自動デプロイされる）。`review` の場合はマージ前に PR へ `needs-post-review` ラベルを付与し、変更点・該当リスク理由・確認ポイントの短い要約を PR コメントに残して、事後レビューや本番リリース前チェックで振り返れるようにする。
+- **`high`・仕様判断ありは PR で止める**: リスク判定が `high`（ワークフロー・開発ルールや自動マージ機構・DB スキーマ/マイグレーション・Cloudflare/Wrangler 設定・依存パッケージ/テスト基盤・法務文言など）または fail-closed / エラー終了した場合、あるいは `low` / `review` パスでも仕様判断を伴う変更は自動マージせず、Ready for Review の PR で止めて人間レビューを待つ。
 - **本番デプロイは勝手に実行しない**: `production` 向けのワークフロー実行や本番環境への操作は、明示的な指示があるときだけ行う。

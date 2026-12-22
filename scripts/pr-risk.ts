@@ -6,7 +6,7 @@
 //     [--format <markdown|json>] [--fail-on-high]
 //
 // Exit codes:
-//   0: Classified normally (low or high when --fail-on-high is not set)
+//   0: Classified normally (low, review, or high when --fail-on-high is not set)
 //   1: Error / fail-closed (invalid args, git error, empty diff, invalid path)
 //   2: High risk detected with --fail-on-high
 
