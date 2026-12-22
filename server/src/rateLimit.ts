@@ -34,6 +34,7 @@ export interface PublicLimiters {
   TOKEN_LIMITER: RateLimit;
   ACCOUNT_LIMITER: RateLimit;
   BILLING_LIMITER: RateLimit;
+  ADMIN_LIMITER: RateLimit;
 }
 
 type Rule = {
@@ -76,6 +77,8 @@ const RULES: Rule[] = [
   // billing and by the daily purge. Not /webhooks/stripe, which Stripe calls
   // and which is already authenticated by its signature.
   { limiter: "BILLING_LIMITER", name: "billing", matches: (p) => p === "/billing" || p.startsWith("/billing/"), browser: true },
+  // Operator-only JSON API authenticated by ADMIN_API_TOKEN.
+  { limiter: "ADMIN_LIMITER", name: "admin", matches: (p) => p === "/admin" || p.startsWith("/admin/"), browser: false },
 ];
 
 const invalidPath = () => Response.json({ error: "invalid_path" }, { status: 400 });

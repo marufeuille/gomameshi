@@ -419,6 +419,7 @@ bunx wrangler d1 execute DB --env dev --remote --file=restore.sql
 | `TOKEN_LIMITER` 100/分 | 呼び出し元の IP | `/token`（コード交換・リフレッシュ） |
 | `ACCOUNT_LIMITER` 30/分 | 呼び出し元の IP | `/account` と `/account/*` |
 | `BILLING_LIMITER` 10/分 | 呼び出し元の IP | `/billing/*`（Stripe を呼ぶ） |
+| `ADMIN_LIMITER` 20/分 | 呼び出し元の IP | `/admin` と `/admin/*`（運用 API） |
 
 `/mcp` 以外はすべて IP で数える（`CF-Connecting-IP`。Cloudflare がエッジで付け直すので、クライアントが詐称しても上書きされる）。`wrangler dev` とテストではこのヘッダーが無く、その場合は数えずに通す（全員で1つのバケツを共有するほうが害が大きいため）。IP は個人情報なのでログには出さず、「どの限度が効いたか」だけを `rate limited` に記録する。
 

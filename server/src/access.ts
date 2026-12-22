@@ -72,13 +72,16 @@ interface Jwk {
   alg?: string;
 }
 
-// Signing keys are fetched once per isolate and refreshed when an
-// unknown kid shows up (Access rotates keys every few weeks).
+// Signing keys are fetched per isolate and refreshed when an unknown kid shows
+// up (Access rotates keys every few weeks) or after KEY_CACHE_TTL_MS has
+// elapsed so revoked/removed keys are dropped even on warm isolates.
 // A refetch happens at most once a minute, so tokens with made-up kids
 // cannot turn every request into a certs fetch.
 const keyCache = new Map<string, Map<string, CryptoKey>>();
+const keyFetchedAtMs = new Map<string, number>();
 const lastFetchMs = new Map<string, number>();
 const REFETCH_INTERVAL_MS = 60_000;
+export const KEY_CACHE_TTL_MS = 60 * 60 * 1000;
 
 function teamOrigin(teamDomain: string): string {
   const host = teamDomain.includes(".")
@@ -90,6 +93,7 @@ function teamOrigin(teamDomain: string): string {
 async function loadKeys(
   origin: string,
   fetcher: typeof fetch,
+  nowMs: number,
 ): Promise<Map<string, CryptoKey>> {
   const res = await fetcher(`${origin}/cdn-cgi/access/certs`);
   if (!res.ok) throw new Error(`Access certs fetch failed: ${res.status}`);
@@ -107,6 +111,7 @@ async function loadKeys(
     keys.set(jwk.kid, key);
   }
   keyCache.set(origin, keys);
+  keyFetchedAtMs.set(origin, nowMs);
   return keys;
 }
 
@@ -153,12 +158,21 @@ export async function verifyAccessJwt(
   if (header.alg !== "RS256" || typeof header.kid !== "string") return null;
 
   const origin = teamOrigin(config.teamDomain);
+  const nowMs = nowSec * 1000;
   let keys = keyCache.get(origin);
-  if (!keys?.has(header.kid)) {
-    const last = lastFetchMs.get(origin) ?? 0;
-    if (!keys || Date.now() - last >= REFETCH_INTERVAL_MS) {
-      lastFetchMs.set(origin, Date.now());
-      keys = await loadKeys(origin, fetcher);
+  const fetchedAt = keyFetchedAtMs.get(origin);
+  const expired = fetchedAt === undefined || nowMs - fetchedAt >= KEY_CACHE_TTL_MS;
+  if (!keys || expired || !keys.has(header.kid)) {
+    if (expired) {
+      // Never serve expired signing keys if the refetch fails or is throttled.
+      keyCache.delete(origin);
+      keyFetchedAtMs.delete(origin);
+      keys = undefined;
+    }
+    const last = lastFetchMs.get(origin);
+    if (last === undefined || nowMs - last >= REFETCH_INTERVAL_MS) {
+      lastFetchMs.set(origin, nowMs);
+      keys = await loadKeys(origin, fetcher, nowMs);
     }
   }
   const key = keys?.get(header.kid);
@@ -193,5 +207,6 @@ export async function verifyAccessJwt(
 /** Test hook: forget cached signing keys. */
 export function clearAccessKeyCache(): void {
   keyCache.clear();
+  keyFetchedAtMs.clear();
   lastFetchMs.clear();
 }

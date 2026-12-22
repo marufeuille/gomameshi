@@ -122,6 +122,13 @@
       "name": "BILLING_LIMITER",
       "namespace_id": "4808",
       "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      // 呼び出し元の IP ごと、/admin と /admin/*（運用 API）。
+      // 通常は CLI からの単発呼び出しなので 1 分に 20 で足りる。
+      "name": "ADMIN_LIMITER",
+      "namespace_id": "4809",
+      "simple": { "limit": 20, "period": 60 }
     }
   ],
   "vars": {
@@ -179,7 +186,8 @@
         { "name": "AUTHORIZE_LIMITER", "namespace_id": "5805", "simple": { "limit": 20, "period": 60 } },
         { "name": "TOKEN_LIMITER", "namespace_id": "5806", "simple": { "limit": 100, "period": 60 } },
         { "name": "ACCOUNT_LIMITER", "namespace_id": "5807", "simple": { "limit": 30, "period": 60 } },
-        { "name": "BILLING_LIMITER", "namespace_id": "5808", "simple": { "limit": 10, "period": 60 } }
+        { "name": "BILLING_LIMITER", "namespace_id": "5808", "simple": { "limit": 10, "period": 60 } },
+        { "name": "ADMIN_LIMITER", "namespace_id": "5809", "simple": { "limit": 20, "period": 60 } }
       ],
       "vars": {
         "APP_MODE": "saas",
