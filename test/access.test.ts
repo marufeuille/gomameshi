@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { accessAllowlist, clearAccessKeyCache, isAllowedIdentity, verifyAccessJwt } from "../server/src/access";
+import {
+  KEY_CACHE_TTL_MS,
+  accessAllowlist,
+  clearAccessKeyCache,
+  isAllowedIdentity,
+  verifyAccessJwt,
+} from "../server/src/access";
 
 const TEAM = "example";
 const ISS = "https://example.cloudflareaccess.com";
@@ -142,6 +148,100 @@ describe("verifyAccessJwt", () => {
     expect(await verifyAccessJwt(token, bySub, fetcher, now)).toEqual({ sub: "user-1", email: null });
     // An email-only allowlist cannot match a token with no email.
     expect(await verifyAccessJwt(token, CONF, fetcher, now)).toBeNull();
+  });
+
+  it("refetches keys after TTL expires and drops removed keys", async () => {
+    const ttlSec = KEY_CACHE_TTL_MS / 1000;
+    const rotated = await keyPair();
+    const jwk1 = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+    const jwk2 = (await crypto.subtle.exportKey("jwk", rotated.publicKey)) as JsonWebKey;
+    let activeKeys = [{ ...jwk1, kid: "k1" }];
+    let count = 0;
+    const rotatingFetch = (async (input: RequestInfo | URL) => {
+      count++;
+      expect(String(input)).toBe(`${ISS}/cdn-cgi/access/certs`);
+      return Response.json({ keys: activeKeys });
+    }) as typeof fetch;
+
+    const oldToken = await sign(pair.privateKey, { ...good(), exp: now + ttlSec + 600 }, "k1");
+    const newToken = await sign(rotated.privateKey, { ...good(), exp: now + ttlSec + 600 }, "k2");
+
+    // Populate cache at `now` and confirm it is still reused just before TTL expires.
+    expect(await verifyAccessJwt(oldToken, CONF, rotatingFetch, now)).toEqual({
+      sub: "user-1",
+      email: "me@example.com",
+    });
+    activeKeys = [{ ...jwk2, kid: "k2" }];
+    expect(await verifyAccessJwt(oldToken, CONF, rotatingFetch, now + ttlSec - 1)).toEqual({
+      sub: "user-1",
+      email: "me@example.com",
+    });
+    expect(count).toBe(1);
+
+    // At TTL expiry, certs are refetched and removed key k1 is rejected.
+    expect(await verifyAccessJwt(oldToken, CONF, rotatingFetch, now + ttlSec)).toBeNull();
+    expect(count).toBe(2);
+    // Replacement key k2 is cached from that same refetch and accepted.
+    expect(await verifyAccessJwt(newToken, CONF, rotatingFetch, now + ttlSec + 10)).toEqual({
+      sub: "user-1",
+      email: "me@example.com",
+    });
+    expect(count).toBe(2);
+  });
+
+  it("evicts expired keys fail-closed when refetch fails and throttles immediate retries", async () => {
+    const ttlSec = KEY_CACHE_TTL_MS / 1000;
+    const jwk1 = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+    let fail = false;
+    let count = 0;
+    const flakyFetch = (async () => {
+      count++;
+      if (fail) return new Response("error", { status: 500 });
+      return Response.json({ keys: [{ ...jwk1, kid: "k1" }] });
+    }) as typeof fetch;
+
+    const token = await sign(pair.privateKey, { ...good(), exp: now + ttlSec + 600 }, "k1");
+    expect(await verifyAccessJwt(token, CONF, flakyFetch, now)).toEqual({
+      sub: "user-1",
+      email: "me@example.com",
+    });
+    expect(count).toBe(1);
+
+    fail = true;
+    await expect(verifyAccessJwt(token, CONF, flakyFetch, now + ttlSec)).rejects.toThrow("500");
+    expect(count).toBe(2);
+
+    // Within REFETCH_INTERVAL_MS (60s), expired keys stay evicted and certs are not hammered.
+    expect(await verifyAccessJwt(token, CONF, flakyFetch, now + ttlSec + 1)).toBeNull();
+    expect(count).toBe(2);
+
+    // Once the throttle window passes, refetch recovers.
+    fail = false;
+    expect(await verifyAccessJwt(token, CONF, flakyFetch, now + ttlSec + 60)).toEqual({
+      sub: "user-1",
+      email: "me@example.com",
+    });
+    expect(count).toBe(3);
+  });
+
+  it("throttles unknown-kid refetches while keeping non-expired cached keys", async () => {
+    const token = await sign(pair.privateKey, good(), "k1");
+    const unknown = await sign(pair.privateKey, good(), "missing");
+    expect(await verifyAccessJwt(token, CONF, fetcher, now)).toEqual({
+      sub: "user-1",
+      email: "me@example.com",
+    });
+    expect(await verifyAccessJwt(unknown, CONF, fetcher, now + 10)).toBeNull();
+    expect(fetches).toBe(1);
+    // Valid cached key remains usable within TTL.
+    expect(await verifyAccessJwt(token, CONF, fetcher, now + 11)).toEqual({
+      sub: "user-1",
+      email: "me@example.com",
+    });
+    expect(fetches).toBe(1);
+    // Unknown kid triggers a refetch once 60s have passed.
+    expect(await verifyAccessJwt(unknown, CONF, fetcher, now + 60)).toBeNull();
+    expect(fetches).toBe(2);
   });
 });
 

@@ -23,6 +23,7 @@ const BINDINGS = [
   "TOKEN_LIMITER",
   "ACCOUNT_LIMITER",
   "BILLING_LIMITER",
+  "ADMIN_LIMITER",
 ] as const satisfies readonly (keyof PublicLimiters)[];
 
 type Binding = (typeof BINDINGS)[number];
@@ -107,6 +108,10 @@ describe("rate limits on the public surface", () => {
     { path: "/account/export", binding: "ACCOUNT_LIMITER", name: "account", browser: true },
     { path: "/billing/checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing", browser: true },
     { path: "/billing/portal", method: "POST", binding: "BILLING_LIMITER", name: "billing", browser: true },
+    { path: "/admin", binding: "ADMIN_LIMITER", name: "admin", browser: false },
+    { path: "/admin/", binding: "ADMIN_LIMITER", name: "admin", browser: false },
+    { path: "/admin/stats", binding: "ADMIN_LIMITER", name: "admin", browser: false },
+    { path: "/admin/accounts/123", method: "POST", binding: "ADMIN_LIMITER", name: "admin", browser: false },
   ];
 
   it.each(added)("counts $method $path against $binding", async ({ path, method, binding, name, browser }) => {
@@ -159,7 +164,7 @@ describe("rate limits on the public surface", () => {
     // workers-oauth-provider matches its endpoints on an exact pathname and
     // Hono is strict about the trailing slash and case, so a trailing-slash
     // or case variant is a 404 rather than an unlimited way in.
-    // /account/ and /billing/ are not in this list: their rules match the
+    // /account/, /billing/, and /admin/ are not in this list: their rules match the
     // whole subtree, so a variant of those is counted rather than missed.
     for (const path of ["/register/", "/Register", "/token/", "/Token", "/authorize/", "/Authorize", "/%61uthorize/", "/%61uthorize/."]) {
       const f = fakes(false);
@@ -181,6 +186,11 @@ describe("rate limits on the public surface", () => {
     { path: "/%61ccount%2fexport", binding: "ACCOUNT_LIMITER", name: "account" },
     { path: "/%72egister", method: "POST", binding: "REGISTER_LIMITER", name: "register" },
     { path: "/%74oken", method: "POST", binding: "TOKEN_LIMITER", name: "token" },
+    { path: "/%61dmin", binding: "ADMIN_LIMITER", name: "admin" },
+    { path: "/%61dmin/stats", binding: "ADMIN_LIMITER", name: "admin" },
+    { path: "/admin//stats", binding: "ADMIN_LIMITER", name: "admin" },
+    { path: "/foo/../admin/stats", binding: "ADMIN_LIMITER", name: "admin" },
+    { path: "/%61dmin%5cstats", binding: "ADMIN_LIMITER", name: "admin" },
     { path: "/billing//checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
     { path: "//billing/checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
     { path: "/billing/./checkout", method: "POST", binding: "BILLING_LIMITER", name: "billing" },
