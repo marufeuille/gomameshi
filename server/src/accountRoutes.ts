@@ -3,6 +3,7 @@
 // GET  /account                    status, plan, how to connect an AI,
 //                                  connected apps, export, delete
 // POST /account/grants/:id/revoke  disconnect one AI client
+// GET  /account/invite             form to redeem an invitation code
 // POST /account/invite             redeem an invitation code
 // GET  /account/export             download all of one's data as JSON
 // GET  /account/delete             what deleting means, and the confirmation
@@ -161,10 +162,12 @@ ${lead}
 </section>`;
 }
 
-function inviteForm(account: Account, csrf: string, now: number): string {
-  if (account.billingStatus === "comped" && mcpAccess(account, now).allowed) return "";
+function inviteFormCard(account: Account, csrf: string, now: number): string {
+  if (account.billingStatus === "comped" && mcpAccess(account, now).allowed) {
+    return '<div class="box"><p>すでに招待による無料利用中です。</p></div>';
+  }
   const paying = account.billingStatus === "active" || account.billingStatus === "past_due";
-  return `<details class="disclosure"><summary>招待コードをお持ちの方</summary>
+  return `<div class="card-surface">
 <form method="post" action="/account/invite">${tokenField(csrf)}
 ${paying ? "<p>コードを使うと招待による無料利用に切り替わり、有料プランの自動更新を停止します（支払い済みの期間が終わった時点で解約となり、以降の請求はありません）。</p>" : ""}
 <div class="field-row">
@@ -173,7 +176,8 @@ ${paying ? "<p>コードを使うと招待による無料利用に切り替わ�
 <button class="btn btn-accent approve">コードを使う</button>
 </div>
 <p class="muted">期間の決まっている招待コードは、使った時点から日数を数えます。</p>
-</form></details>`;
+</form>
+</div>`;
 }
 
 const notices: Record<string, string> = {
@@ -248,8 +252,7 @@ export function registerAccountRoutes(
   <h2>接続しているアプリ</h2>
   ${apps.html}
 </section>`;
-    const billingSection = `${billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : ""}
-${inviteForm(account, csrf, now)}`;
+    const billingSection = billing.ok ? billingForms(account, csrf, billing.config.monthlyYen, now) : "";
     const contact = site.supportEmail
       ? `<p>お問い合わせ先: <a href="mailto:${escapeHtml(site.supportEmail)}">${escapeHtml(site.supportEmail)}</a></p>`
       : "";
@@ -303,6 +306,35 @@ ${latestUpdate}
     return redirect("/account?done=revoked", undefined, 303);
   });
 
+  app.get("/account/invite", async (c) => {
+    const cfg = requireSaas(c);
+    if (cfg instanceof Response) return cfg;
+    const current = await readSession(cfg.db, c.req.raw, { rotate: true });
+    if (!current) return redirect(signInPath("/account/invite"));
+    const limited = await rateLimitAccount(
+      c.env,
+      "account",
+      current.session.account.id,
+      current.setCookie ? { "set-cookie": current.setCookie } : undefined,
+    );
+    if (limited) return limited;
+    const now = clock();
+    const account = await settleAccount(cfg.db, current.session.account, now);
+    const csrf = await csrfToken(cfg.sessionSecret, current.session);
+    return saasPage(
+      "招待コード | ごまめし",
+      `${backLink}
+<div class="page-head">
+  <div class="eyebrow"><span class="eyebrow-sq" aria-hidden="true"></span><span>INVITE</span></div>
+  <h1>招待コードを使う</h1>
+</div>
+${inviteFormCard(account, csrf, now)}`,
+      200,
+      current.setCookie ? { "set-cookie": current.setCookie } : undefined,
+      { wide: true },
+    );
+  });
+
   app.post("/account/invite", async (c) => {
     const cfg = requireSaas(c);
     if (cfg instanceof Response) return cfg;
@@ -317,7 +349,7 @@ ${latestUpdate}
       if (result.kind === "invalid") {
         return saasPage(
           "ごまめし",
-          `<div class="warn-box"><p class="warn">この招待コードは使えません。入力内容をご確認ください。</p></div>${backLink}`,
+          '<div class="warn-box"><p class="warn">この招待コードは使えません。入力内容をご確認ください。</p></div><p class="top-nav"><a href="/account/invite">← 招待コード入力へ戻る</a></p>',
           400,
         );
       }

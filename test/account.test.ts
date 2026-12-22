@@ -325,13 +325,21 @@ describe("account page", () => {
     expect(imported.rows.audit_logs).toBe(0);
   });
 
+  it("does not show the invite code form or link on /account", async () => {
+    const user = await newUser();
+    const html = await (await get(user, "/account")).text();
+    expect(html).not.toContain("/account/invite");
+    expect(html).not.toContain("招待コードをお持ちの方");
+  });
+
   it("needs a session, this site and the form token", async () => {
     const user = await newUser();
-    for (const path of ["/account", "/account/export", "/account/delete"]) {
+    for (const path of ["/account", "/account/invite", "/account/export", "/account/delete"]) {
       const res = await call(path);
       expect(res.status, path).toBe(302);
       expect(res.headers.get("location"), path).toContain("/auth/google");
     }
+    expect((await call("/account/invite")).headers.get("location")).toContain("return_to=%2Faccount%2Finvite");
     const csrf = await csrfOf(user);
     for (const path of ["/account/delete", "/account/invite", "/account/grants/x/revoke"]) {
       expect((await post(user, path, { csrf, confirm: "1" }, "https://evil.example")).status, path).toBe(403);
@@ -341,7 +349,7 @@ describe("account page", () => {
   });
 
   it("does not exist in selfhost mode", async () => {
-    for (const path of ["/account", "/account/export", "/account/delete"]) {
+    for (const path of ["/account", "/account/invite", "/account/export", "/account/delete"]) {
       expect((await call(path, {}, env)).status, path).toBe(404);
     }
   });
@@ -523,6 +531,26 @@ describe("invitation codes", () => {
     return code;
   }
 
+  it("renders GET /account/invite according to billing state", async () => {
+    const trialing = await newUser();
+    const trialingHtml = await (await get(trialing, "/account/invite")).text();
+    expect(trialingHtml).toContain("<h1>招待コードを使う</h1>");
+    expect(trialingHtml).toContain('action="/account/invite"');
+    expect(trialingHtml).not.toContain("有料プランの自動更新を停止します");
+
+    const paying = await newUser();
+    await subscribe(paying);
+    const payingHtml = await (await get(paying, "/account/invite")).text();
+    expect(payingHtml).toContain('action="/account/invite"');
+    expect(payingHtml).toContain("有料プランの自動更新を停止します");
+
+    const code = await issue(null);
+    await post(trialing, "/account/invite", { csrf: await csrfOf(trialing), code });
+    const compedHtml = await (await get(trialing, "/account/invite")).text();
+    expect(compedHtml).toContain("すでに招待による無料利用中です。");
+    expect(compedHtml).not.toContain('action="/account/invite"');
+  });
+
   it("makes the account free once, and hides the plan offer", async () => {
     const user = await newUser();
     const other = await newUser();
@@ -539,6 +567,7 @@ describe("invitation codes", () => {
 
     const second = await post(other, "/account/invite", { csrf: await csrfOf(other), code });
     expect(second.status).toBe(400);
+    expect(await second.text()).toContain('href="/account/invite"');
     expect((await readAccount(env.DB, other.account.id))!.billingStatus).toBe("trialing");
   });
 
