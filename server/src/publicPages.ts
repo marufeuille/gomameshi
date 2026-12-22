@@ -261,12 +261,17 @@ export const MCP_URL_LABEL = "MCP サーバー URL";
 export function connectSteps(mcpUrl: string): string {
   const url = escapeHtml(mcpUrl);
   return `<ol class="step-list">
-  <li class="step-item"><span class="step-idx">1</span><span>お使いの AI サービスの設定で、カスタムコネクタ（MCP サーバー）として下の URL を追加します。</span></li>
+  <li class="step-item"><span class="step-idx">1</span><span>お使いの AI サービスの設定画面で、カスタムコネクタ（MCP サーバー）として下の URL を追加します。</span></li>
   <li class="step-item"><span class="step-idx">2</span><span>画面の案内に沿ってサインインし、ごまめしへのアクセスを許可します。</span></li>
+  <li class="step-item"><span class="step-idx">3</span><span>接続できたら、AI の会話で食事の内容や写真を送ってみてください。</span></li>
 </ol>
+<ul class="client-hints">
+  <li><strong>Claude</strong>: Web 版や Desktop の設定で追加すると、同じアカウントのモバイルアプリからもそのまま使えます。</li>
+  <li><strong>ChatGPT</strong>: Web 版の設定からカスタムコネクタ（MCP サーバー）として追加します。</li>
+  <li><strong>Claude Code</strong>: <code class="step-code">claude mcp add --transport http gomameshi ${url}</code></li>
+</ul>
 <p class="step-note">追加する場所の呼び名や画面の作りは、AI サービス側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
-<p class="step-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>
-<p class="step-note">Claude Code の場合は次のコマンドで登録します。<code class="step-code">claude mcp add --transport http gomameshi ${url}</code></p>`;
+<p class="step-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>`;
 }
 
 /**
@@ -314,9 +319,10 @@ export function saasLanding(
 <section class="try-now">
   <div class="eyebrow">
     <span class="eyebrow-sq" aria-hidden="true"></span>
-    <span>TRY IT NOW</span>
+    <span>HOW IT WORKS</span>
   </div>
   <h2 class="section-heading">こんな風に話しかけてください</h2>
+  <p class="section-intro">食事の写真や、ひとことのメモを普段の AI に送るだけで記録できます。</p>
   <div class="prompt-pill">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M10 11H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.2-1.2 3.8-3 4.5"/>
@@ -378,6 +384,31 @@ export function saasLanding(
         </a>
       </div>
     </div>
+  </div>
+</section>
+
+<section class="diff" id="why-gomameshi">
+  <div class="section-header">
+    <div class="eyebrow">
+      <span class="eyebrow-sq" aria-hidden="true"></span>
+      <span>WHY GOMAMESHI</span>
+    </div>
+    <h2 class="section-heading">普通に AI へ聞くのと何が違う？</h2>
+    <p class="section-intro">チャットに直接送るだけでも目安は聞けますが、毎日の記録として続けるなら次の 3 つが大きく変わります。</p>
+  </div>
+  <div class="diff-grid">
+    <article class="diff-card">
+      <h3 class="diff-title">栄養値は AI が推測しない</h3>
+      <p class="diff-body">毎回ブレる推測値ではなく、日本食品標準成分表（八訂）増補2023年と量からサーバー側で計算します。</p>
+    </article>
+    <article class="diff-card">
+      <h3 class="diff-title">その場限りで消えず、日ごとの累計が残る</h3>
+      <p class="diff-body">朝・昼・夜・間食を合算し、今日の累計と目標までの残りを会話の中でいつでも振り返れます。</p>
+    </article>
+    <article class="diff-card">
+      <h3 class="diff-title">AI を乗り換えても履歴が消えない</h3>
+      <p class="diff-body">記録の本籍はごまめし側にあるため、Claude と ChatGPT を行き来しても同じ記録・目標・常用品メモを使えます。</p>
+    </article>
   </div>
 </section>
 
@@ -445,12 +476,33 @@ export function saasLanding(
     </span>
     <div class="eyebrow">
       <span class="eyebrow-sq" aria-hidden="true"></span>
-      <span>CLIENTS</span>
+      <span>SETUP &amp; CLIENTS</span>
     </div>
-    <h2 class="section-heading">対応クライアント</h2>
-    <p class="section-intro">Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。接続用の URL と設定手順は、サインイン後のアカウント画面に表示されます。</p>
-    <p class="step-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>
+    <h2 class="section-heading">はじめかた・対応クライアント</h2>
+    <p class="section-intro">普段使っている AI（Claude・ChatGPT の Web 版・Claude Code 等）に、ごまめしの接続用 URL を追加するだけで使い始められます（Streamable HTTP・OAuth 2.1 対応）。</p>
   </div>
+  <div class="setup-box">
+    <ol class="step-list">
+      <li class="step-item"><span class="step-idx">1</span><span><strong>Google で始める（14 日間無料・クレカ不要）</strong><br>サインインすると、アカウント画面に接続用の URL が表示されます。</span></li>
+      <li class="step-item"><span class="step-idx">2</span><span><strong>お使いの AI に接続用 URL を追加</strong><br>Claude や ChatGPT の設定画面で「カスタムコネクタ（MCP サーバー）」として URL を登録します。</span></li>
+      <li class="step-item"><span class="step-idx">3</span><span><strong>アクセスを許可して話しかける</strong><br>画面の案内に沿って許可すると、その場から食事の記録や集計を始められます。</span></li>
+    </ol>
+  </div>
+  <div class="client-grid">
+    <article class="client-card">
+      <h3 class="client-title">Claude（Web / Desktop / モバイル）</h3>
+      <p class="client-body">Web 版や Desktop の設定でカスタムコネクタを追加すると、同じアカウントのモバイルアプリからもそのまま使えます。</p>
+    </article>
+    <article class="client-card">
+      <h3 class="client-title">ChatGPT（Web 版）</h3>
+      <p class="client-body">Web 版の設定からカスタムコネクタ（MCP サーバー）を追加して使います。</p>
+    </article>
+    <article class="client-card">
+      <h3 class="client-title">Claude Code / その他の MCP クライアント</h3>
+      <p class="client-body"><code>claude mcp add</code> コマンドや、Streamable HTTP・OAuth 2.1 に対応したクライアントから接続できます。</p>
+    </article>
+  </div>
+  <p class="step-note setup-plan-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>
 </section>
 
 <section class="pricing" id="pricing">
@@ -534,6 +586,17 @@ export function saasLanding(
     <div class="faq-callout-meta">
       <span>Claude · ChatGPT · MCP · JSON</span>
       <a href="/faq" class="faq-callout-link">よくある質問（FAQ）を見る →</a>
+    </div>
+  </div>
+</section>
+
+<section class="landing-cta" aria-labelledby="landing-cta-heading">
+  <div class="box landing-cta-box">
+    <h2 id="landing-cta-heading">まずは 14 日間、無料でお試しいただけます</h2>
+    <p>クレジットカードの登録は不要で、期間終了後に自動で課金されることはありません。Google アカウントでサインインすると、すぐにお使いの AI との接続手順が表示されます。</p>
+    <div class="actions landing-cta-actions">
+      <a href="/auth/google?${escapeHtml(signUpQuery.toString())}" class="btn btn-primary">Google で始める（14 日間無料）</a>
+      <a href="/faq" class="btn btn-soft">よくある質問（FAQ）を見る</a>
     </div>
   </div>
 </section>`,

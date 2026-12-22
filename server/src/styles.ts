@@ -863,10 +863,17 @@ button.deny:hover {
   border-bottom: 1px solid var(--border-tab);
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--accent);
+}
+
+.connector-field-hint {
+  font-weight: 500;
+  color: var(--ink-muted);
 }
 
 .connector-field-label svg {
@@ -881,6 +888,143 @@ button.deny:hover {
   line-height: 1.6;
   color: var(--ink-primary);
   word-break: break-all;
+  user-select: all;
+  -webkit-user-select: all;
+  cursor: text;
+}
+
+/* Comparison (Why Gomameshi) */
+.diff {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 96px 20px 0;
+}
+
+.diff-grid {
+  margin-top: 34px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.diff-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-md);
+  padding: 20px;
+  min-width: 0;
+}
+
+.diff-title {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.45;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.diff-body {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--ink-secondary);
+}
+
+/* Client compatibility cards & setup hints */
+.client-grid {
+  margin-top: 16px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.client-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+  min-width: 0;
+}
+
+.client-title {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.client-body {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.client-body code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-soft);
+}
+
+.setup-plan-note {
+  text-align: center;
+  margin-top: 14px;
+}
+
+.client-hints {
+  margin: 14px 0 0;
+  padding-left: 1.25rem;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--ink-secondary);
+}
+
+.client-hints li + li {
+  margin-top: 6px;
+}
+
+.client-hints strong {
+  color: var(--ink-primary);
+}
+
+.setup-lead-notice {
+  margin: 0 0 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-notice);
+  background-color: var(--bg-notice);
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink-primary);
+}
+
+.first-prompts {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-tab);
+}
+
+.first-prompts-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.first-prompt-list {
+  margin: 8px 0 0;
+  padding-left: 1.25rem;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--ink-secondary);
+}
+
+.first-prompt-list li + li {
+  margin-top: 4px;
 }
 
 /* Pricing */
@@ -1048,6 +1192,39 @@ button.deny:hover {
 .faq-callout-link:hover {
   color: var(--accent-hover);
   text-decoration: underline;
+}
+
+/* Landing Bottom CTA */
+.landing-cta {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 56px 20px 0;
+}
+
+.landing-cta-box {
+  margin: 0;
+  padding: 28px 26px;
+  text-align: center;
+}
+
+.landing-cta-box h2 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.4;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.landing-cta-box p {
+  margin: 10px 0 0;
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--ink-secondary);
+}
+
+.landing-cta-actions {
+  justify-content: center;
+  margin: 20px 0 0;
 }
 
 /* FAQ Page (/faq) */
@@ -1983,6 +2160,7 @@ body.layout-narrow .site-footer {
   }
 
   .try-now,
+  .diff,
   .features,
   .setup,
   .pricing,
@@ -1992,6 +2170,16 @@ body.layout-narrow .site-footer {
     padding-top: 0;
   }
 
+  .landing-cta {
+    padding-top: 40px;
+  }
+
+  .landing-cta-box {
+    padding: 22px 18px;
+  }
+
+  .diff-grid,
+  .client-grid,
   .features-grid,
   .pricing-grid {
     grid-template-columns: 1fr;

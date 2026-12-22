@@ -242,6 +242,36 @@ describe("account page", () => {
     const html = await (await get(user, "/account")).text();
     expect(html).toContain(connectSteps(env.MCP_RESOURCE_URL));
     expect(html).toContain(MCP_URL_LABEL);
+    expect(html).toContain("クリックで全選択");
+    expect(html).toContain("まずは下の URL をお使いの AI に追加して接続しましょう。");
+    expect(html).toContain("つないだら、まず話しかけてみましょう");
+    expect(html).toContain("お昼に鶏むね肉のグリル 150g と白米 180g を食べた");
+    expect(html).toContain("1日の目標を 1,800 kcal に設定して");
+
+    // Trialing (MCP allowed): AI connection guide appears before the checkout form.
+    const connectIdx = html.indexOf("<h2>AI とつなぐ</h2>");
+    const billingIdx = html.indexOf("有料プランを申し込む");
+    expect(connectIdx).toBeGreaterThan(-1);
+    expect(billingIdx).toBeGreaterThan(-1);
+    expect(connectIdx).toBeLessThan(billingIdx);
+  });
+
+  it("hides the unconnected lead notice once connected and puts billing first when expired", async () => {
+    const user = await newUser();
+    await connect(user, "My AI");
+    const connectedHtml = await (await get(user, "/account")).text();
+    expect(connectedHtml).not.toContain("まずは下の URL をお使いの AI に追加して接続しましょう。");
+    expect(connectedHtml.indexOf("<h2>AI とつなぐ</h2>")).toBeLessThan(connectedHtml.indexOf("有料プランを申し込む"));
+
+    await env.DB.prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?")
+      .bind(Date.now() - 1000, user.account.id)
+      .run();
+    const expiredHtml = await (await get(user, "/account")).text();
+    const billingIdx = expiredHtml.indexOf("有料プランを申し込む");
+    const connectIdx = expiredHtml.indexOf("<h2>AI とつなぐ</h2>");
+    expect(billingIdx).toBeGreaterThan(-1);
+    expect(connectIdx).toBeGreaterThan(-1);
+    expect(billingIdx).toBeLessThan(connectIdx);
   });
 
   it("disconnects one app, and only one's own", async () => {
