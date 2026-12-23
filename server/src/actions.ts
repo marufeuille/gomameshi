@@ -137,6 +137,42 @@ function sumMicros(list: MicroValues[]): MicroValues {
   return out;
 }
 
+/**
+ * Sum salt and micronutrients strictly across composite parts/ingredients:
+ * when the list is empty or any item lacks a value for a nutrient, that
+ * nutrient becomes null rather than a partial sum.
+ */
+function sumTrackedStrict(
+  list: ReadonlyArray<{ saltG: number | null } & MicroValues>,
+): { saltG: number | null } & MicroValues {
+  if (list.length === 0) return { saltG: null, ...emptyMicros() };
+  let salt = 0;
+  let saltComplete = true;
+  const microSums = {} as Record<MicroKey, number>;
+  const microComplete = {} as Record<MicroKey, boolean>;
+  for (const key of MICRO_KEYS) {
+    microSums[key] = 0;
+    microComplete[key] = true;
+  }
+  for (const item of list) {
+    if (item.saltG == null) saltComplete = false;
+    else salt += item.saltG;
+    for (const key of MICRO_KEYS) {
+      const v = item[key];
+      if (v == null) microComplete[key] = false;
+      else microSums[key] += v;
+    }
+  }
+  const micros = {} as MicroValues;
+  for (const key of MICRO_KEYS) {
+    micros[key] = microComplete[key] ? MICRO_ROUND[key](microSums[key]) : null;
+  }
+  return {
+    saltG: saltComplete ? round2(salt) : null,
+    ...micros,
+  };
+}
+
 type TotalsMicroKey = `totals${Capitalize<MicroKey>}`;
 const totalsKeyOf = (k: MicroKey) =>
   `totals${k[0]!.toUpperCase()}${k.slice(1)}` as TotalsMicroKey;
@@ -387,6 +423,8 @@ function parseAssistNote(json: string | null): AssistNote | null {
 // confidence / lowConfidence: set when the entry comes from (or includes) a
 //   similar-product food; lowConfidence lists only the tracked keys whose
 //   value actually came from a similar-product food.
+// hasUnmatchedParts: true when a dish or recipe entry had at least one
+//   unmatched / unknown part or ingredient excluded from energy/PFC totals.
 //
 // Label values always win: decomposition only fills what the food lacks.
 // ---------------------------------------------------------------------------
@@ -445,6 +483,7 @@ const nutrientBasisOut = z.object({
   citation: citationOut.optional(),
   confidence: z.enum(["low"]).optional(),
   lowConfidence: z.array(trackedKeyZod).optional(),
+  hasUnmatchedParts: z.boolean().optional(),
 });
 
 type NutrientBasis = z.infer<typeof nutrientBasisOut>;
@@ -830,6 +869,9 @@ const daySummaryOut = z.object({
   eatingOutCount: z.number(),
   // 類似品由来の確信度が低い記録の件数（エネルギー・PFC を含む）。
   lowConfidenceCount: z.number(),
+  // 未対応・不明な部品／材料を含むため合計が不完全な記録の有無と件数。
+  hasIncomplete: z.boolean(),
+  incompleteCount: z.number(),
 });
 
 type DaySummary = z.infer<typeof daySummaryOut>;
@@ -844,7 +886,8 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     sugar = 0,
     hasSugar = false,
     eatingOutCount = 0,
-    lowConfidenceCount = 0;
+    lowConfidenceCount = 0,
+    incompleteCount = 0;
   const missing: Record<string, number> = {};
   const estimated: Record<string, number> = {};
   const lowConfidence: Record<string, number> = {};
@@ -870,6 +913,7 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
       estimated[k] = (estimated[k] ?? 0) + 1;
     }
     if (basis?.confidence === "low") lowConfidenceCount += 1;
+    if (basis?.hasUnmatchedParts) incompleteCount += 1;
     for (const k of basis?.lowConfidence ? knownTracked(basis.lowConfidence, r) : []) {
       lowConfidence[k] = (lowConfidence[k] ?? 0) + 1;
     }
@@ -892,6 +936,8 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
     hasEatingOut: eatingOutCount > 0,
     eatingOutCount,
     lowConfidenceCount,
+    hasIncomplete: incompleteCount > 0,
+    incompleteCount,
   };
 }
 
@@ -1639,8 +1685,6 @@ function sumIngredients(lines: Ingredient[]): RecipeTotals {
     p = 0,
     f = 0,
     c = 0,
-    salt = 0,
-    hasSalt = false,
     complete = true;
   const knownLines: Ingredient[] = [];
   for (const l of lines) {
@@ -1653,19 +1697,15 @@ function sumIngredients(lines: Ingredient[]): RecipeTotals {
     p += l.proteinG;
     f += l.fatG;
     c += l.carbsG;
-    if (l.saltG != null) {
-      salt += l.saltG;
-      hasSalt = true;
-    }
   }
   return {
     kcal: Math.round(kcal),
     proteinG: round1(p),
     fatG: round1(f),
     carbsG: round1(c),
-    saltG: hasSalt ? round2(salt) : null,
-    // Like salt: sum the lines that carry a value, null when none do.
-    ...sumMicros(knownLines.map((l) => microsOf(l))),
+    // Propagate missing values strictly: if any counted ingredient lacks a
+    // nutrient, leave the recipe total null rather than storing a partial sum.
+    ...sumTrackedStrict(knownLines),
     complete,
   };
 }
@@ -2490,7 +2530,7 @@ export const Actions = {
 
   logRecipe: defineAction({
     description:
-      "Logs servings of a saved recipe as one meal entry for a date and slot, snapshotting the per-serving nutrients (recipe totals ÷ servings) times the amount eaten. Throws when the recipe has no servings set.",
+      "Logs servings of a saved recipe as one meal entry for a date and slot, snapshotting the per-serving nutrients (recipe totals ÷ servings) times the amount eaten. Salt and micronutrients are null when any counted ingredient lacks a value, and basis.hasUnmatchedParts is set when any ingredient has unknown energy/PFC. Throws when the recipe has no servings set.",
     request: z.object({
       date: dateStr,
       slot: z.enum(["breakfast", "lunch", "dinner", "snack"]),
@@ -2513,18 +2553,28 @@ export const Actions = {
           "このレシピは人数（何人分）が未設定のため記録できません。レシピを編集して人数を設定してください",
         );
       }
+      const lines = recipeLines(recipe);
+      const totals = lines.length > 0 ? sumIngredients(lines) : null;
+      const baseTotals = totals ?? {
+        kcal: recipe.totalsKcal,
+        proteinG: recipe.totalsProteinG,
+        fatG: recipe.totalsFatG,
+        carbsG: recipe.totalsCarbsG,
+        saltG: recipe.totalsSaltG,
+        ...recipeTotalsMicros(recipe),
+      };
       const k = args.amount / recipe.servings;
       const snapshot: Snapshot = {
-        kcal: Math.round(recipe.totalsKcal * k),
-        proteinG: round1(recipe.totalsProteinG * k),
-        fatG: round1(recipe.totalsFatG * k),
-        carbsG: round1(recipe.totalsCarbsG * k),
+        kcal: Math.round(baseTotals.kcal * k),
+        proteinG: round1(baseTotals.proteinG * k),
+        fatG: round1(baseTotals.fatG * k),
+        carbsG: round1(baseTotals.carbsG * k),
         saltG:
-          recipe.totalsSaltG == null ? null : round2(recipe.totalsSaltG * k),
-        ...scaleMicros(recipeTotalsMicros(recipe), k),
+          baseTotals.saltG == null ? null : round2(baseTotals.saltG * k),
+        ...scaleMicros(microsOf(baseTotals), k),
       };
       // Estimates: those of the master foods the recipe's lines use.
-      const lineFoodIds = recipeLines(recipe)
+      const lineFoodIds = lines
         .filter((l) => l.basisMode === "food" && l.matchedFoodId != null)
         .map((l) => l.matchedFoodId as number);
       const lineFoods = await loadFoodsByIds(db, [...new Set(lineFoodIds)]);
@@ -2534,6 +2584,7 @@ export const Actions = {
         decomposed: [],
         decomposition: null,
         ...confidenceMeta(lineFoods, snapshot),
+        ...(totals && !totals.complete ? { hasUnmatchedParts: true } : {}),
       };
       const inserted = await db
         .insert(schema.mealLogs)
@@ -2649,7 +2700,7 @@ export const Actions = {
 
   logAssistParts: defineAction({
     description:
-      "AIアシストの分解モードで確認された部品リストを、1件の食事記録として保存する。各部品の栄養値はサーバがマスタ値×グラムで再計算し（クライアントの数値は信用しない）、合計をスナップショットとして meal_logs に1行で残す。食品マスタには一切追加しない。分解の内容（元の入力・料理名・部品一覧と各グラム・根拠・計算対象外/未マッチの別）は換算メモ（assist_note）に mode 'decomposed' で保存される。計算できる部品が1つも無い場合はエラー。",
+      "AIアシストの分解モードで確認された部品リストを、1件の食事記録として保存する。各部品の栄養値はサーバがマスタ値×グラムで再計算し（クライアントの数値は信用しない）、合計をスナップショットとして meal_logs に1行で残す。食品マスタには一切追加しない。分解の内容（元の入力・料理名・部品一覧と各グラム・根拠・計算対象外/未マッチの別）は換算メモ（assist_note）に mode 'decomposed' で保存される。counted 部品のうち1つでも値が欠ける食塩・微量栄養素は null とし、unmatched 部品があるときは basis.hasUnmatchedParts を true にする（excluded 部品は数えない）。計算できる部品が1つも無い場合はエラー。",
     request: z.object({
       date: dateStr,
       slot: z.enum(["breakfast", "lunch", "dinner", "snack"]),
@@ -2689,16 +2740,17 @@ export const Actions = {
       // part.status is "counted" AND its food resolves AND grams are set
       // AND the food converts to grams. Everything else stays in the note
       // as not-counted, with its status — never silently dropped, never
-      // zero-filled.
+      // zero-filled. Salt and micronutrients use strict null propagation
+      // across counted parts; excluded parts are ignored; unmatched parts
+      // flag basis.hasUnmatchedParts so energy/PFC read as incomplete.
       let kcal = 0,
         protein = 0,
         fat = 0,
         carbs = 0,
-        salt = 0,
-        hasSalt = false,
         totalGrams = 0,
-        countedCount = 0;
-      const microList: MicroValues[] = [];
+        countedCount = 0,
+        hasUnmatchedParts = false;
+      const countedNutrients: Array<{ saltG: number | null } & MicroValues> = [];
       const noteParts: z.infer<typeof assistNotePartOut>[] = [];
       const usedFoods = new Map<number, FoodRow>();
       for (const part of args.parts) {
@@ -2714,11 +2766,7 @@ export const Actions = {
           protein += n.proteinG;
           fat += n.fatG;
           carbs += n.carbsG;
-          if (n.saltG != null) {
-            salt += n.saltG;
-            hasSalt = true;
-          }
-          microList.push(microsOf(n));
+          countedNutrients.push(n);
           totalGrams += part.grams;
           usedFoods.set(food.id, food);
           noteParts.push({
@@ -2729,12 +2777,14 @@ export const Actions = {
             status: "counted",
           });
         } else {
+          const status = part.status === "excluded" ? "excluded" : "unmatched";
+          if (status === "unmatched") hasUnmatchedParts = true;
           noteParts.push({
             partName: part.partName,
             foodName: food ? food.name : null,
             grams: part.grams != null ? round1(part.grams) : null,
             rationale: part.rationale,
-            status: part.status === "excluded" ? "excluded" : "unmatched",
+            status,
           });
         }
       }
@@ -2757,8 +2807,7 @@ export const Actions = {
         proteinG: round1(protein),
         fatG: round1(fat),
         carbsG: round1(carbs),
-        saltG: hasSalt ? round2(salt) : null,
-        ...sumMicros(microList),
+        ...sumTrackedStrict(countedNutrients),
       };
       const usedList = [...usedFoods.values()];
       const basis: NutrientBasis = {
@@ -2767,6 +2816,7 @@ export const Actions = {
         decomposed: [],
         decomposition: null,
         ...confidenceMeta(usedList, snapshot),
+        ...(hasUnmatchedParts ? { hasUnmatchedParts: true } : {}),
       };
       const inserted = await db
         .insert(schema.mealLogs)
@@ -3030,7 +3080,7 @@ export const Actions = {
 
   getDailySummaries: defineAction({
     description:
-      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, and per-nutrient coverage (missing, estimated, lowConfidence). Days without logs return zeros with logged=false.",
+      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, hasIncomplete / incompleteCount for entries containing unmatched/unknown parts or ingredients, and per-nutrient coverage (missing, estimated, lowConfidence). Days without logs return zeros with logged=false.",
     request: z.object({ startDate: dateStr, endDate: dateStr }),
     response: z.object({ summaries: z.array(daySummaryOut) }),
     async handler(ctx, args) {

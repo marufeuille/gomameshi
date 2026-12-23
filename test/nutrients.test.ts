@@ -947,8 +947,8 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
     const [recipeEntry, officialEntry, dishEntry] = logged.data.entries;
     for (const e of [recipeEntry!, dishEntry!]) {
       expect(e.basis!.confidence).toBe("low");
-      expect(e.basis!.estimated).toContain("niacinMg");
       expect(e.basis!.estimated).toContain("ironMg");
+      expect(e.basis!.estimated).not.toContain("niacinMg");
       expect(e.basis!.lowConfidence).toContain("ironMg");
       expect(e.basis!.lowConfidence).not.toContain("niacinMg");
     }
@@ -963,7 +963,8 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
     expect(day.data.summaries[0]!.lowConfidenceCount).toBe(2);
     expect(day.data.summaries[0]!.coverage.lowConfidence.ironMg).toBe(2);
     expect(day.data.summaries[0]!.coverage.lowConfidence.niacinMg).toBeUndefined();
-    expect(day.data.summaries[0]!.coverage.estimated.niacinMg).toBe(2);
+    expect(day.data.summaries[0]!.coverage.missing.niacinMg).toBe(3);
+    expect(day.data.summaries[0]!.coverage.estimated.niacinMg).toBeUndefined();
   });
 
   it("handles legacy source='ai' rows without source_kind and legacy nutrient_basis JSON", async () => {
@@ -1526,3 +1527,352 @@ describe("MCP read nutrient filtering (GOMA-288)", () => {
     expect(res.data.nutrientAverages?.items.calciumMg?.completeDays).toBe(1);
   });
 });
+
+describe("dish and recipe missing-nutrient propagation and incomplete flag (GOMA-322)", () => {
+  const today = todayJst();
+
+  type SummaryOut = {
+    saltG?: number | null;
+    fiberG?: number | null;
+    kcal: number;
+    hasIncomplete: boolean;
+    incompleteCount: number;
+    coverage: { missing: Record<string, number> };
+  };
+
+  type DishLogRes = {
+    entries: Array<{
+      id: number;
+      saltG: number | null;
+      fiberG: number | null;
+      basis: { hasUnmatchedParts?: boolean } | null;
+      assist: { parts?: Array<{ partName: string; status: string }> } | null;
+    }>;
+    day: {
+      saltG: number | null;
+      hasIncomplete?: boolean;
+      incompleteCount?: number;
+      nutrientRemaining?: Record<string, { eaten: number | null; missing: number }>;
+    };
+  };
+
+  it("marks dish missing nutrients as null in coverage.missing and flags unmatched parts without counting excluded parts", async () => {
+    const user = "goma322-dish";
+    const date = shift(today, -1);
+    const probeSauce = await tool<{ id: number }>(user, "create_food", {
+      name: "probe sauce",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 50,
+      proteinG: 1,
+      fatG: 0,
+      carbsG: 10,
+      saltG: null,
+      fiberG: null,
+      source: "manual",
+      defaultAmount: 30,
+      defaultUnit: "g",
+    });
+    expect(probeSauce.isError).toBe(false);
+
+    const setSalt = await tool(user, "set_nutrient_target", {
+      items: [{ nutrient: "saltG", effectiveDate: date, max: 7, source: "user" }],
+    });
+    expect(setSalt.isError, setSalt.text).toBe(false);
+
+    const logged = await tool<DishLogRes>(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [
+        {
+          type: "dish",
+          dishName: "ソースご飯プレート",
+          originalText: "ご飯とprobe sauceと未知の具",
+          rationale: "再現テスト",
+          parts: [
+            { partName: "ご飯", foodId: RICE_ID, grams: 200, rationale: "計上", status: "counted" },
+            {
+              partName: "probe sauce",
+              foodId: probeSauce.data.id,
+              grams: 30,
+              rationale: "食塩と食物繊維がnull",
+              status: "counted",
+            },
+            {
+              partName: "未知の具",
+              foodId: null,
+              grams: 50,
+              rationale: "対応する食品なし",
+              status: "unmatched",
+            },
+            {
+              partName: "水",
+              foodId: null,
+              grams: 100,
+              rationale: "だし・水は計算外",
+              status: "excluded",
+            },
+          ],
+        },
+      ],
+    });
+    expect(logged.isError, logged.text).toBe(false);
+    const entry = logged.data.entries[0]!;
+    expect(entry.saltG).toBeNull();
+    expect(entry.fiberG).toBeNull();
+    expect(entry.basis?.hasUnmatchedParts).toBe(true);
+    expect(logged.data.day.saltG).toBeNull();
+    expect(logged.data.day.hasIncomplete).toBe(true);
+    expect(logged.data.day.incompleteCount).toBe(1);
+    expect(logged.data.day.nutrientRemaining?.saltG?.eaten).toBeNull();
+    expect(logged.data.day.nutrientRemaining?.saltG?.missing).toBe(1);
+
+    const day = await tool<{ summaries: SummaryOut[] }>(user, "get_daily_summaries", {
+      startDate: date,
+      endDate: date,
+      nutrients: ["saltG", "kcal", "fiberG"],
+    });
+    const s = day.data.summaries[0]!;
+    expect("saltG" in s).toBe(false);
+    expect("fiberG" in s).toBe(false);
+    expect(s.coverage.missing.saltG).toBe(1);
+    expect(s.coverage.missing.fiberG).toBe(1);
+    expect(s.hasIncomplete).toBe(true);
+    expect(s.incompleteCount).toBe(1);
+
+    // Scaling via update_meal_log preserves hasUnmatchedParts and null saltG/fiberG.
+    const scaled = await tool<{
+      entry: { saltG: number | null; fiberG: number | null; basis: { hasUnmatchedParts?: boolean } | null };
+    }>(user, "update_meal_log", { id: entry.id, quantity: 460 });
+    expect(scaled.isError, scaled.text).toBe(false);
+    expect(scaled.data.entry.saltG).toBeNull();
+    expect(scaled.data.entry.fiberG).toBeNull();
+    expect(scaled.data.entry.basis?.hasUnmatchedParts).toBe(true);
+
+    // Excluded parts alone must not mark nutrients missing or the entry incomplete.
+    const cleanDate = shift(today, -2);
+    const cleanLog = await tool<DishLogRes>(user, "log_meal", {
+      date: cleanDate,
+      slot: "dinner",
+      items: [
+        {
+          type: "dish",
+          dishName: "お茶漬け風",
+          originalText: "ご飯に水",
+          rationale: "excluded は欠けにしない",
+          parts: [
+            { partName: "ご飯", foodId: RICE_ID, grams: 150, rationale: "計上", status: "counted" },
+            { partName: "水", foodId: null, grams: 150, rationale: "計算外", status: "excluded" },
+          ],
+        },
+      ],
+    });
+    expect(cleanLog.isError, cleanLog.text).toBe(false);
+    expect(cleanLog.data.entries[0]!.saltG).toBe(0);
+    expect(cleanLog.data.entries[0]!.basis?.hasUnmatchedParts).toBeUndefined();
+    expect(cleanLog.data.day.hasIncomplete).toBeUndefined();
+
+    const cleanDay = await tool<{ summaries: SummaryOut[] }>(user, "get_daily_summaries", {
+      startDate: cleanDate,
+      endDate: cleanDate,
+      nutrients: ["saltG", "kcal", "fiberG"],
+    });
+    const cs = cleanDay.data.summaries[0]!;
+    expect(cs.saltG).toBe(0);
+    expect(typeof cs.fiberG).toBe("number");
+    expect(cs.coverage.missing.saltG).toBeUndefined();
+    expect(cs.coverage.missing.fiberG).toBeUndefined();
+    expect(cs.hasIncomplete).toBe(false);
+    expect(cs.incompleteCount).toBe(0);
+  });
+
+  it("flags dish entries incomplete when a counted part cannot be converted to grams", async () => {
+    const user = "goma322-unconvertible";
+    const date = shift(today, -1);
+    const noUnitGrams = await tool<{ id: number }>(user, "create_food", {
+      name: "単位換算なし食品",
+      basisType: "serving",
+      basisLabel: "1個あたり",
+      kcal: 120,
+      proteinG: 5,
+      fatG: 3,
+      carbsG: 18,
+      saltG: 0.5,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "個",
+    });
+    const logged = await tool<DishLogRes>(user, "log_meal", {
+      date,
+      slot: "snack",
+      items: [
+        {
+          type: "dish",
+          dishName: "換算不可部品つき",
+          originalText: "ご飯と換算不可食品",
+          rationale: "unmatched に落ちるケース",
+          parts: [
+            { partName: "ご飯", foodId: RICE_ID, grams: 100, rationale: "計上", status: "counted" },
+            {
+              partName: "換算不可食品",
+              foodId: noUnitGrams.data.id,
+              grams: 50,
+              rationale: "g換算不可",
+              status: "counted",
+            },
+          ],
+        },
+      ],
+    });
+    expect(logged.isError, logged.text).toBe(false);
+    const entry = logged.data.entries[0]!;
+    expect(entry.assist?.parts?.[1]?.status).toBe("unmatched");
+    expect(entry.basis?.hasUnmatchedParts).toBe(true);
+    expect(logged.data.day.hasIncomplete).toBe(true);
+    expect(logged.data.day.incompleteCount).toBe(1);
+  });
+
+  it("propagates missing nutrients strictly and flags unknown ingredients in recipes, including legacy rows", async () => {
+    const user = "goma322-recipe";
+    const date = shift(today, -1);
+    const probeSauce = await tool<{ id: number }>(user, "create_food", {
+      name: "レシピ用probe sauce",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 50,
+      proteinG: 1,
+      fatG: 0,
+      carbsG: 10,
+      saltG: null,
+      fiberG: null,
+      source: "manual",
+      defaultAmount: 30,
+      defaultUnit: "g",
+    });
+    const created = await tool<{ id: number }>(user, "create_recipe", {
+      title: "欠損伝播レシピ",
+      servings: 2,
+      ingredients: [
+        { name: "ご飯", foodId: RICE_ID, grams: 200 },
+        { name: "probe sauce", foodId: probeSauce.data.id, grams: 30 },
+        { name: "未知のスパイス", foodId: null, grams: 5 },
+      ],
+    });
+    expect(created.isError, created.text).toBe(false);
+
+    const listed = await tool<{
+      recipes: Array<{
+        id: number;
+        totals: Record<string, unknown> & { complete: boolean };
+        perServing: (Record<string, unknown> & { complete: boolean }) | null;
+      }>;
+    }>(user, "list_recipes", { nutrients: ["saltG", "kcal", "fiberG"] });
+    const r = listed.data.recipes.find((x) => x.id === created.data.id)!;
+    expect(r.totals.complete).toBe(false);
+    expect("saltG" in r.totals).toBe(false);
+    expect("fiberG" in r.totals).toBe(false);
+    expect("saltG" in r.perServing!).toBe(false);
+    expect("fiberG" in r.perServing!).toBe(false);
+
+    // Recipe with manual saltG + unknown ingredient keeps saltG across known lines,
+    // drops micros to null, and marks hasUnmatchedParts.
+    const manualRecipe = await tool<{ id: number }>(user, "create_recipe", {
+      title: "手入力塩分レシピ",
+      servings: 1,
+      ingredients: [
+        { name: "ご飯", foodId: RICE_ID, grams: 100 },
+        {
+          name: "たれ",
+          foodId: null,
+          grams: 10,
+          manual: { kcal: 20, proteinG: 0, fatG: 0, carbsG: 5, saltG: 1.2 },
+        },
+        { name: "謎の粉", foodId: null, grams: 1 },
+      ],
+    });
+    expect(manualRecipe.isError, manualRecipe.text).toBe(false);
+
+    // Simulate a legacy recipe row saved with a stale non-null partial totals_salt_g.
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    let legacyRecipeId = 0;
+    await runInDurableObject(stub, async (_instance, state) => {
+      const now = Date.now();
+      const lines = [
+        {
+          name: "ご飯",
+          amount: 100,
+          unit: "g",
+          amountText: "",
+          grams: 100,
+          matchedFoodId: RICE_ID,
+          matchedFoodName: "ご飯（精白米）",
+          basisMode: "food",
+          kcal: 156,
+          proteinG: 2.5,
+          fatG: 0.3,
+          carbsG: 37.1,
+          saltG: 0,
+        },
+        {
+          name: "欠損ソース",
+          amount: 20,
+          unit: "g",
+          amountText: "",
+          grams: 20,
+          matchedFoodId: null,
+          matchedFoodName: null,
+          basisMode: "manual",
+          kcal: 20,
+          proteinG: 0,
+          fatG: 0,
+          carbsG: 5,
+          saltG: null,
+        },
+      ];
+      state.storage.sql.exec(
+        `INSERT INTO recipes
+          (title, servings, source_type, ingredients_json, totals_kcal, totals_protein_g, totals_fat_g, totals_carbs_g, totals_salt_g, created_at, updated_at)
+         VALUES ('旧部分合計レシピ', 1, 'manual', ?, 176, 2.5, 0.3, 42.1, 0, ?, ?)`,
+        JSON.stringify({ v: 1, data: lines }),
+        now,
+        now,
+      );
+      legacyRecipeId = state.storage.sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").one().id;
+    });
+
+    const logged = await tool<DishLogRes>(user, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [
+        { type: "recipe", recipeId: created.data.id, servings: 1 },
+        { type: "recipe", recipeId: manualRecipe.data.id, servings: 1 },
+        { type: "recipe", recipeId: legacyRecipeId, servings: 1 },
+      ],
+    });
+    expect(logged.isError, logged.text).toBe(false);
+    const [newEntry, manualEntry, legacyEntry] = logged.data.entries;
+    expect(newEntry!.saltG).toBeNull();
+    expect(newEntry!.fiberG).toBeNull();
+    expect(newEntry!.basis?.hasUnmatchedParts).toBe(true);
+
+    expect(manualEntry!.saltG).toBe(1.2);
+    expect(manualEntry!.fiberG).toBeNull();
+    expect(manualEntry!.basis?.hasUnmatchedParts).toBe(true);
+
+    expect(legacyEntry!.saltG).toBeNull();
+    expect(legacyEntry!.basis?.hasUnmatchedParts).toBeUndefined();
+
+    const day = await tool<{ summaries: SummaryOut[] }>(user, "get_daily_summaries", {
+      startDate: date,
+      endDate: date,
+      nutrients: ["saltG", "kcal", "fiberG"],
+    });
+    const s = day.data.summaries[0]!;
+    expect(s.saltG).toBe(1.2);
+    expect(s.coverage.missing.saltG).toBe(2);
+    expect(s.coverage.missing.fiberG).toBe(3);
+    expect(s.hasIncomplete).toBe(true);
+    expect(s.incompleteCount).toBe(2);
+  });
+});
+

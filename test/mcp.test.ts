@@ -601,6 +601,7 @@ describe("OAuth + MCP", () => {
             status: string;
           }>;
         } | null;
+        basis?: { hasUnmatchedParts?: boolean } | null;
       }>;
     }>(token, "log_meal", {
       date: today,
@@ -625,6 +626,7 @@ describe("OAuth + MCP", () => {
     expect(entry.kcal).toBe(16);
     expect(entry.proteinG).toBe(0.3);
     expect(entry.saltG).toBe(0);
+    expect(entry.basis?.hasUnmatchedParts).toBe(true);
     expect(entry.assist?.mode).toBe("decomposed");
     expect(entry.assist?.parts).toEqual([
       { partName: "ご飯", foodName: "ご飯（精白米）", grams: 10, rationale: "計上", status: "counted" },
