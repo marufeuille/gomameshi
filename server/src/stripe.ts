@@ -192,14 +192,60 @@ export async function signStripePayload(secret: string, payload: string, t = Mat
 
 // ---------------------------------------------------------- stopping
 
+/** Safety ceiling on pagination requests for a single Stripe list scan. */
+export const MAX_STRIPE_LIST_PAGES = 100;
+
+export interface StripeListResponse<T> {
+  data: T[];
+  has_more?: boolean;
+}
+
+/**
+ * Fetches every page of a Stripe list endpoint using `has_more` and
+ * `starting_after`. Fails closed if Stripe reports more pages without
+ * advancing or exceeds `maxPages`.
+ */
+export async function listAll<T extends { id: string }>(
+  stripe: StripeClient,
+  path: string,
+  params: StripeParams = {},
+  maxPages = MAX_STRIPE_LIST_PAGES,
+): Promise<T[]> {
+  const { starting_after: initialCursor, limit, ...rest } = params;
+  const items: T[] = [];
+  const seenCursors = new Set<string>();
+  let startingAfter = typeof initialCursor === "string" && initialCursor ? initialCursor : undefined;
+  if (startingAfter) seenCursors.add(startingAfter);
+  const pageLimit = limit ?? 100;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+    const query: StripeParams = {
+      ...rest,
+      limit: pageLimit,
+      ...(startingAfter !== undefined ? { starting_after: startingAfter } : {}),
+    };
+    const page = await stripe.request<StripeListResponse<T>>("GET", path, query);
+    if (!Array.isArray(page.data)) {
+      throw new StripeError(`Stripe list response for ${path} had no data array`, 0);
+    }
+    items.push(...page.data);
+    if (page.has_more !== true) return items;
+    const lastId = page.data.at(-1)?.id;
+    if (typeof lastId !== "string" || !lastId || seenCursors.has(lastId)) {
+      throw new StripeError(`Stripe list pagination for ${path} did not advance`, 0);
+    }
+    seenCursors.add(lastId);
+    startingAfter = lastId;
+  }
+  throw new StripeError(`Stripe list pagination for ${path} exceeded ${maxPages} pages`, 0);
+}
+
 /** Expires the customer's checkout pages that could still be paid. */
 export async function expireOpenCheckouts(stripe: StripeClient, customerId: string): Promise<void> {
-  const open = await stripe.request<{ data: Array<{ id: string }> }>("GET", "/checkout/sessions", {
+  const open = await listAll<{ id: string }>(stripe, "/checkout/sessions", {
     customer: customerId,
     status: "open",
-    limit: 100,
   });
-  for (const s of open.data) {
+  for (const s of open) {
     await stripe.request("POST", `/checkout/sessions/${encodeURIComponent(s.id)}/expire`);
   }
 }
@@ -211,12 +257,11 @@ export async function expireOpenCheckouts(stripe: StripeClient, customerId: stri
  * the meantime (400) is left as it is.
  */
 export async function retireCheckouts(stripe: StripeClient, customerId: string, keep: number): Promise<void> {
-  const open = await stripe.request<{ data: Array<{ id: string }> }>("GET", "/checkout/sessions", {
+  const open = await listAll<{ id: string }>(stripe, "/checkout/sessions", {
     customer: customerId,
     status: "open",
-    limit: 100,
   });
-  for (const s of open.data.slice(keep)) {
+  for (const s of open.slice(keep)) {
     try {
       await stripe.request("POST", `/checkout/sessions/${encodeURIComponent(s.id)}/expire`);
     } catch (e) {
@@ -233,11 +278,10 @@ export async function retireCheckouts(stripe: StripeClient, customerId: string, 
 export async function stopBilling(stripe: StripeClient, customerId: string): Promise<void> {
   await expireOpenCheckouts(stripe, customerId);
   // Without `status`, Stripe lists every subscription that is not canceled.
-  const subs = await stripe.request<{ data: StripeSubscription[] }>("GET", "/subscriptions", {
+  const subs = await listAll<StripeSubscription>(stripe, "/subscriptions", {
     customer: customerId,
-    limit: 100,
   });
-  for (const sub of subs.data) {
+  for (const sub of subs) {
     if (sub.status === "canceled" || sub.status === "incomplete_expired") continue;
     await stripe.request("DELETE", `/subscriptions/${encodeURIComponent(sub.id)}`);
   }

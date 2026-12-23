@@ -17,7 +17,7 @@
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { DAY_MS, TRIAL_GRACE_DAYS } from "./accounts";
 import { applySubscription, settleLapsedAccounts } from "./billing";
-import { expireOpenCheckouts, stopBilling, StripeError, type StripeClient, type StripeSubscription } from "./stripe";
+import { expireOpenCheckouts, listAll, stopBilling, StripeError, type StripeClient, type StripeSubscription } from "./stripe";
 import type { UserDb } from "./userDb";
 
 export const DEFAULT_PURGE_BATCH_LIMIT = 50;
@@ -116,11 +116,10 @@ export async function purgeGraceExpiredAccount(
     // the other way round, a page that completes in between makes a
     // subscription this run never sees, and it outlives the purged account.
     await expireOpenCheckouts(deps.stripe, row.stripe_customer_id);
-    const subs = await deps.stripe.request<{ data: StripeSubscription[] }>("GET", "/subscriptions", {
+    const subs = await listAll<StripeSubscription>(deps.stripe, "/subscriptions", {
       customer: row.stripe_customer_id,
-      limit: 100,
     });
-    const liveSub = subs.data.find(
+    const liveSub = subs.find(
       (s) => (s.status === "active" || s.status === "trialing" || s.status === "past_due") && !s.pause_collection,
     );
     if (liveSub) {
@@ -130,7 +129,7 @@ export async function purgeGraceExpiredAccount(
       );
       return "skipped";
     }
-    for (const sub of subs.data) {
+    for (const sub of subs) {
       if (sub.status === "canceled" || sub.status === "incomplete_expired") continue;
       await deps.stripe.request("DELETE", `/subscriptions/${encodeURIComponent(sub.id)}`);
     }

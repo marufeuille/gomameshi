@@ -41,6 +41,7 @@ import {
 } from "./accounts";
 import { jstDateTime } from "./html";
 import {
+  listAll,
   periodEnd,
   retireCheckouts,
   stopBilling,
@@ -191,11 +192,10 @@ export async function ensureCustomer(db: D1Database, stripe: StripeClient, a: Ac
 
 /** Whether Stripe already has a paid subscription (the Webhook may not have arrived yet). */
 async function hasPaidSubscription(stripe: StripeClient, customerId: string): Promise<boolean> {
-  const subs = await stripe.request<{ data: StripeSubscription[] }>("GET", "/subscriptions", {
+  const subs = await listAll<StripeSubscription>(stripe, "/subscriptions", {
     customer: customerId,
-    limit: 100,
   });
-  return subs.data.some((s) => !s.pause_collection && billingStatusOf(s.status) !== "canceled");
+  return subs.some((s) => !s.pause_collection && billingStatusOf(s.status) !== "canceled");
 }
 
 /**

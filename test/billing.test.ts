@@ -16,11 +16,18 @@ import {
 } from "../server/src/billing";
 import { MAX_WEBHOOK_BYTES } from "../server/src/billingRoutes";
 import { jstDateTime } from "../server/src/html";
+import { purgeGraceExpiredAccount } from "../server/src/purge";
 import { createSession } from "../server/src/session";
 import {
+  expireOpenCheckouts,
+  listAll,
+  retireCheckouts,
   signStripePayload,
+  stopBilling,
   stripeClient,
+  StripeError,
   verifyStripeSignature,
+  type StripeClient,
   type StripeSubscription,
   type StripeSubscriptionStatus,
 } from "../server/src/stripe";
@@ -86,6 +93,8 @@ interface FakeStripe {
   portals: URLSearchParams[];
   requests: string[];
   failNext: number;
+  /** When set, list endpoints return at most this many items per page with has_more. */
+  pageSize: number | null;
 }
 /** Stripe ids never repeat, so the counter runs across tests. */
 let seq = 0;
@@ -101,9 +110,22 @@ const resetStripe = () => {
     portals: [],
     requests: [],
     failNext: 0,
+    pageSize: null,
   };
 };
 resetStripe();
+
+function paginateList<T extends { id: string }>(items: T[], url: URL): { data: T[]; has_more: boolean } {
+  if (stripe.pageSize == null) return { data: items, has_more: false };
+  const startingAfter = url.searchParams.get("starting_after");
+  let start = 0;
+  if (startingAfter) {
+    const idx = items.findIndex((item) => item.id === startingAfter);
+    start = idx >= 0 ? idx + 1 : items.length;
+  }
+  const data = items.slice(start, start + stripe.pageSize);
+  return { data, has_more: start + stripe.pageSize < items.length };
+}
 
 const realFetch = globalThis.fetch;
 
@@ -133,7 +155,7 @@ async function fakeStripe(url: URL, init: RequestInit | undefined): Promise<Resp
   }
   if (method === "GET" && path === "/checkout/sessions") {
     const customer = url.searchParams.get("customer");
-    return Response.json({ data: stripe.openCheckouts.filter((s) => s.customer === customer) });
+    return Response.json(paginateList(stripe.openCheckouts.filter((s) => s.customer === customer), url));
   }
   if (method === "POST" && path === "/checkout/sessions") {
     stripe.checkouts.push(form);
@@ -155,7 +177,7 @@ async function fakeStripe(url: URL, init: RequestInit | undefined): Promise<Resp
   if (method === "GET" && path === "/subscriptions") {
     const customer = url.searchParams.get("customer");
     const data = [...stripe.subscriptions.values()].filter((s) => !customer || s.customer === customer);
-    return Response.json({ data });
+    return Response.json(paginateList(data, url));
   }
   const m = /^\/subscriptions\/([^/]+)$/.exec(path);
   if (m) {
@@ -1221,5 +1243,226 @@ describe("the daily settle", () => {
     await env.DB.prepare("UPDATE users SET billing_status = 'trialing' WHERE id = ?").bind(active.id).run();
     await worker.scheduled({ cron: "0 18 * * *", scheduledTime: now, noRetry() {} } as ScheduledController, saasEnv);
     expect((await row(active.id))!.billing_status).toBe("expired");
+  });
+});
+
+describe("Stripe list pagination", () => {
+  it("listAll walks every page via starting_after and preserves query params", async () => {
+    const calls: Array<{ method: string; path: string; params: Record<string, unknown> | undefined }> = [];
+    const pages = [
+      { data: [{ id: "a" }, { id: "b" }], has_more: true },
+      { data: [{ id: "c" }, { id: "d" }], has_more: true },
+      { data: [{ id: "e" }], has_more: false },
+    ];
+    const client: StripeClient = {
+      request: async (method, path, params) => {
+        calls.push({ method, path, params: params ? { ...params } : undefined });
+        return pages.shift() as never;
+      },
+    };
+
+    const items = await listAll<{ id: string }>(client, "/subscriptions", { customer: "cus_1", starting_after: "" });
+    expect(items.map((x) => x.id)).toEqual(["a", "b", "c", "d", "e"]);
+    expect(calls).toEqual([
+      { method: "GET", path: "/subscriptions", params: { customer: "cus_1", limit: 100 } },
+      { method: "GET", path: "/subscriptions", params: { customer: "cus_1", limit: 100, starting_after: "b" } },
+      { method: "GET", path: "/subscriptions", params: { customer: "cus_1", limit: 100, starting_after: "d" } },
+    ]);
+  });
+
+  it("listAll succeeds when the exact maxPages-th page has has_more: false and preserves explicit limit", async () => {
+    let seenLimit: unknown;
+    let callCount = 0;
+    const client: StripeClient = {
+      request: async (_method, _path, params) => {
+        seenLimit = params?.limit;
+        callCount++;
+        return callCount === 1
+          ? ({ data: [{ id: "p1" }], has_more: true } as never)
+          : ({ data: [{ id: "p2" }], has_more: false } as never);
+      },
+    };
+    const items = await listAll<{ id: string }>(client, "/subscriptions", { limit: 1 }, 2);
+    expect(items.map((x) => x.id)).toEqual(["p1", "p2"]);
+    expect(seenLimit).toBe(1);
+    expect(callCount).toBe(2);
+  });
+
+  it("listAll fails closed on empty page, stalled/cyclic/initial cursor, missing data, empty id, or page limit overflow", async () => {
+    const emptyWithMore: StripeClient = {
+      request: async () => ({ data: [], has_more: true }) as never,
+    };
+    await expect(listAll(emptyWithMore, "/subscriptions")).rejects.toThrow(StripeError);
+
+    const repeated: StripeClient = {
+      request: async () => ({ data: [{ id: "same" }], has_more: true }) as never,
+    };
+    await expect(listAll(repeated, "/subscriptions")).rejects.toThrow(StripeError);
+
+    let cycleStep = 0;
+    const cyclic: StripeClient = {
+      request: async () => {
+        cycleStep++;
+        const id = cycleStep === 1 ? "a" : cycleStep === 2 ? "b" : "a";
+        return { data: [{ id }], has_more: true } as never;
+      },
+    };
+    await expect(listAll(cyclic, "/subscriptions")).rejects.toThrow(StripeError);
+
+    const repeatsInitial: StripeClient = {
+      request: async () => ({ data: [{ id: "init" }], has_more: true }) as never,
+    };
+    await expect(listAll(repeatsInitial, "/subscriptions", { starting_after: "init" })).rejects.toThrow(StripeError);
+
+    const missingData: StripeClient = {
+      request: async () => ({ has_more: false }) as never,
+    };
+    await expect(listAll(missingData, "/subscriptions")).rejects.toThrow(StripeError);
+
+    const emptyId: StripeClient = {
+      request: async () => ({ data: [{ id: "" }], has_more: true }) as never,
+    };
+    await expect(listAll(emptyId, "/subscriptions")).rejects.toThrow(StripeError);
+
+    let step = 0;
+    const endless: StripeClient = {
+      request: async () => ({ data: [{ id: `item_${++step}` }], has_more: true }) as never,
+    };
+    await expect(listAll(endless, "/subscriptions", {}, 3)).rejects.toThrow(StripeError);
+    expect(step).toBe(3);
+  });
+
+  it("expireOpenCheckouts expires open sessions across multiple pages", async () => {
+    stripe.pageSize = 2;
+    stripe.openCheckouts = ["cs_5", "cs_4", "cs_3", "cs_2", "cs_1"].map((id) => ({ id, customer: "cus_pg" }));
+    stripe.openCheckouts.push({ id: "cs_other", customer: "cus_other" });
+
+    await expireOpenCheckouts(stripeClient("sk_test_fake"), "cus_pg");
+
+    expect(stripe.openCheckouts).toEqual([{ id: "cs_other", customer: "cus_other" }]);
+    expect(stripe.requests.filter((r) => r === "GET /v1/checkout/sessions")).toHaveLength(3);
+  });
+
+  it("retireCheckouts keeps only the newest sessions and expires pages 2+", async () => {
+    stripe.pageSize = 2;
+    stripe.openCheckouts = ["cs_newest", "cs_2", "cs_3", "cs_4", "cs_oldest"].map((id) => ({ id, customer: "cus_ret" }));
+
+    await retireCheckouts(stripeClient("sk_test_fake"), "cus_ret", 1);
+
+    expect(stripe.openCheckouts).toEqual([{ id: "cs_newest", customer: "cus_ret" }]);
+    expect(stripe.requests.filter((r) => r === "GET /v1/checkout/sessions")).toHaveLength(3);
+  });
+
+  it("stopBilling expires checkouts and cancels non-ended subscriptions across multiple pages", async () => {
+    stripe.pageSize = 2;
+    stripe.openCheckouts = ["cs_a", "cs_b", "cs_c", "cs_d"].map((id) => ({ id, customer: "cus_stop" }));
+    const s1 = makeSubscription("u_stop", "cus_stop", "canceled");
+    const s2 = makeSubscription("u_stop", "cus_stop", "incomplete_expired");
+    const s3 = makeSubscription("u_stop", "cus_stop", "active");
+    const s4 = makeSubscription("u_stop", "cus_stop", "unpaid");
+    const s5 = makeSubscription("u_stop", "cus_stop", "past_due");
+    const other = makeSubscription("u_other", "cus_other", "active");
+
+    await stopBilling(stripeClient("sk_test_fake"), "cus_stop");
+
+    expect(stripe.openCheckouts).toEqual([]);
+    expect(stripe.subscriptions.get(s1.id)!.status).toBe("canceled");
+    expect(stripe.subscriptions.get(s2.id)!.status).toBe("incomplete_expired");
+    expect(stripe.subscriptions.get(s3.id)!.status).toBe("canceled");
+    expect(stripe.subscriptions.get(s4.id)!.status).toBe("canceled");
+    expect(stripe.subscriptions.get(s5.id)!.status).toBe("canceled");
+    expect(stripe.subscriptions.get(other.id)!.status).toBe("active");
+    expect(stripe.requests.filter((r) => r === "GET /v1/checkout/sessions")).toHaveLength(2);
+    expect(stripe.requests.filter((r) => r === "GET /v1/subscriptions")).toHaveLength(3);
+    expect(stripe.requests.filter((r) => r.startsWith("DELETE /v1/subscriptions/"))).toHaveLength(3);
+  });
+
+  it("hasPaidSubscription detects a paid subscription on page 2 during checkout", async () => {
+    const a = await newAccount();
+    const jar = await signedIn(a);
+    await checkout(jar);
+    const customer = (await readAccount(env.DB, a.id))!.stripeCustomerId!;
+    stripe.openCheckouts = [];
+    stripe.checkouts.length = 0;
+    stripe.requests.length = 0;
+    stripe.pageSize = 2;
+
+    makeSubscription(a.id, customer, "canceled");
+    const paused = makeSubscription(a.id, customer, "active");
+    paused.pause_collection = { behavior: "void", resumes_at: null };
+    // Page 2 holds the real live subscription.
+    makeSubscription(a.id, customer, "trialing");
+
+    const res = await checkout(jar);
+    expect(res.headers.get("location")).toBe("/account?checkout=done");
+    expect(stripe.checkouts).toHaveLength(0);
+    expect(stripe.requests.filter((r) => r === "GET /v1/subscriptions")).toHaveLength(2);
+  });
+
+  it("purgeGraceExpiredAccount skips purge when a live subscription is on page 2", async () => {
+    const a = await newAccount();
+    const now = Date.now();
+    const customer = `cus_grace_live_${a.id}`;
+    await env.DB.prepare(
+      "UPDATE users SET billing_status = 'expired', grace_ends_at = ?, stripe_customer_id = ? WHERE id = ?",
+    )
+      .bind(now - 1000, customer, a.id)
+      .run();
+    stripe.pageSize = 2;
+    makeSubscription(a.id, customer, "canceled");
+    makeSubscription(a.id, customer, "incomplete_expired");
+    const live = makeSubscription(a.id, customer, "active");
+
+    const outcome = await purgeGraceExpiredAccount(
+      {
+        db: env.DB,
+        users: env.USER_DB,
+        oauth: { listUserGrants: async () => ({ items: [], cursor: undefined }), revokeGrant: async () => {} },
+        stripe: stripeClient("sk_test_fake"),
+      },
+      a.id,
+      now,
+    );
+
+    expect(outcome).toBe("skipped");
+    expect(stripe.subscriptions.get(live.id)!.status).toBe("active");
+    expect(stripe.requests.filter((r) => r === "GET /v1/subscriptions")).toHaveLength(2);
+    expect((await row(a.id))!).toMatchObject({ billing_status: "active", data_purged_at: null });
+  });
+
+  it("purgeGraceExpiredAccount cancels non-ended subscriptions on page 2 before purging", async () => {
+    const a = await newAccount();
+    const now = Date.now();
+    const customer = `cus_grace_purge_${a.id}`;
+    await env.DB.prepare(
+      "UPDATE users SET billing_status = 'canceled', grace_ends_at = ?, stripe_customer_id = ? WHERE id = ?",
+    )
+      .bind(now - 1000, customer, a.id)
+      .run();
+    stripe.pageSize = 2;
+    const ended = makeSubscription(a.id, customer, "canceled");
+    const paused = makeSubscription(a.id, customer, "active");
+    paused.pause_collection = { behavior: "void", resumes_at: null };
+    const unpaid = makeSubscription(a.id, customer, "unpaid");
+
+    const outcome = await purgeGraceExpiredAccount(
+      {
+        db: env.DB,
+        users: env.USER_DB,
+        oauth: { listUserGrants: async () => ({ items: [], cursor: undefined }), revokeGrant: async () => {} },
+        stripe: stripeClient("sk_test_fake"),
+      },
+      a.id,
+      now,
+    );
+
+    expect(outcome).toBe("purged");
+    expect(stripe.subscriptions.get(ended.id)!.status).toBe("canceled");
+    expect(stripe.subscriptions.get(paused.id)!.status).toBe("canceled");
+    expect(stripe.subscriptions.get(unpaid.id)!.status).toBe("canceled");
+    expect(stripe.requests.filter((r) => r === "GET /v1/subscriptions")).toHaveLength(2);
+    const after = (await row(a.id))!;
+    expect(after.billing_status).toBe("deleted");
+    expect(after.data_purged_at).not.toBeNull();
   });
 });
