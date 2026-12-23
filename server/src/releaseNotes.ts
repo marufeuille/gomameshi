@@ -51,6 +51,22 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-23",
+    title: "料理・レシピ記録で欠けた栄養素を不明として扱い、未対応の部品があることを示すようにしました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "fixed",
+        text: "dish（部品分解）とレシピの記録・合計計算で、計算対象の部品・材料のうち1つでも値が無い食塩・微量栄養素は部分合計にせず不明（null）として扱い、日ごとの coverage.missing に数えられるようにしました（だし・水などの excluded 部品は数えません）。",
+      },
+      {
+        kind: "improved",
+        text: "未対応・不明な部品や材料（unmatched / unknown）を含む dish・レシピの記録に basis.hasUnmatchedParts を残し、日ごとの集計と log_meal 応答に hasIncomplete・incompleteCount を返すようにしました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-21",
     title: "成分表に無い調理法や料理名の訂正時に、材料へ分解して記録しやすくしました",
     scope: "all",

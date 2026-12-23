@@ -601,6 +601,9 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         fatG: day.fatG,
         carbsG: day.carbsG,
         saltG: day.saltG,
+        ...(day.hasIncomplete
+          ? { hasIncomplete: true, incompleteCount: day.incompleteCount }
+          : {}),
         target,
         remaining: target
           ? {
@@ -636,7 +639,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           NUTRIENT_OMISSION_NOTE,
           "目標まわり（target・nutrientTargets・nutrientRemaining・nutrientAverages）は nutrients で絞らずそのまま返す。",
           "食塩・糖質・微量栄養素の目標がある日は nutrientTargets と日ごとの残り（nutrientRemaining: min/max ごとの「目標 − 摂取」。マイナスは超過、値が無いときは null）を返す。期間が7日以上で endDate 時点の栄養素目標があるときは、末尾7日間の「値がそろった日（missing が 0）」だけの平均（nutrientAverages）も返す。",
-          "食塩と微量栄養素の合計は、値が分かる品目だけの合計。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。coverage も nutrients で選んだ項目だけ返す（糖質 sugarG の欠損は fiberG を含めて見る）。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値や類似品を含むことを添える。",
+          "食塩と微量栄養素の合計は、値が分かる品目だけの合計（ただし dish / recipe で計算対象の部品・材料のうち1つでも値が無い栄養素は部分合計にせず不明 null になり、coverage.missing に数えられる。だし・水などの excluded 部品は数えない）。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。coverage も nutrients で選んだ項目だけ返す（糖質 sugarG の欠損は fiberG を含めて見る）。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。hasIncomplete / incompleteCount は未対応・不明な部品・材料（unmatched / unknown）を含むためエネルギー・PFC を含め合計が不完全な記録の有無と件数。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値・類似品や不完全な記録（hasIncomplete が true のとき）を含むことを添える。",
           "不足かどうかは1日では判断しない。値がそろった日（missing が 0 か少ない日）の週平均で見る。本人の目標が食事摂取基準と違っていても、聞かれない限り注意・比較しない。栄養素の定義は get_nutrient_definitions。",
         ].join("\n"),
       inputSchema: z.object({
@@ -1179,10 +1182,10 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
-          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。報告はこの値をそのまま使い、栄養素目標の残りを伝えるときは missing > 0 のときは値が無い品目があること（missing 件）と推定値を含むことを添え、1日だけで不足とは判断しない。",
+          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。未対応・不明な部品や材料を含む記録がその日にあるときは day.hasIncomplete（true）と day.incompleteCount も入る。報告はこの値をそのまま使い、栄養素目標の残りを伝えるときは missing > 0 のときは値が無い品目があること（missing 件）と推定値を含むことを添え、day.hasIncomplete が true のときは合計が不完全であることを添えて、1日だけで不足とは判断しない。",
           "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物や、竜田揚げ・照り焼き・炒め物など成分表にその調理法が無い一般料理は、料理単位の食品があれば food の1品で、無ければ別調理法で押し切らず dish で材料ごとのグラムと根拠を渡す（主材に加え衣・吸油分・下味調味料も含め、だし・水は excluded）。材料構成や分量比に迷う場合のみ、食品メーカー公式・公的機関・国立健康・栄養研究所 FRDB・NHK・管理栄養士監修などの標準レシピを参照して比率の根拠にし、栄養計算は成分表からサーバーで行う。本人が残したと言った分は除く。",
           "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
-          "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素。source が ai のときは citation に kind（official=メーカー公表値 / similar=類似品）・name・url が入る）。basis.confidence が low のときは類似品由来の低確信度なので（lowConfidence がその栄養素）、返答で類似品であること・出典名と URL・確信度が低めであることを利用者に伝える。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
+          "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素。source が ai のときは citation に kind（official=メーカー公表値 / similar=類似品）・name・url が入る）。dish / recipe で計算対象の部品・材料のうち1つでも値が無い食塩・微量栄養素は部分合計にせず null となり、coverage.missing や day.nutrientRemaining.*.missing に数えられる（excluded 部品は数えない）。basis.hasUnmatchedParts が true のときは未対応・不明な部品や材料があるため合計（エネルギー・PFC を含む）が不完全であることを利用者に伝える。basis.confidence が low のときは類似品由来の低確信度なので（lowConfidence がその栄養素）、返答で類似品であること・出典名と URL・確信度が低めであることを利用者に伝える。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
           "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値、またはメーカー公式／類似品の別と URL） | ほかの候補（本当にありえた別の食品だけ） |",
         ].join("\n"),
       inputSchema: z.object({
