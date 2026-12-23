@@ -17,7 +17,7 @@ import { appMode, billingConfig, saasConfig, type BillingConfig } from "./config
 import { redirect } from "./html";
 import { saasPage } from "./publicPages";
 import { rateLimitAccount } from "./rateLimit";
-import { MAX_FORM_BODY_BYTES, readBoundedFormData } from "./requestBody";
+import { MAX_FORM_BODY_BYTES, readBoundedBytes, readBoundedFormData } from "./requestBody";
 import { requireSaas, signInPath, type HonoEnv } from "./saasAuth";
 import { checkCsrfToken, isSameOriginRequest, readSession, type Session } from "./session";
 import { StripeError, stripeClient, verifyStripeSignature, type StripeEvent } from "./stripe";
@@ -25,7 +25,7 @@ import { StripeError, stripeClient, verifyStripeSignature, type StripeEvent } fr
 type C = Context<HonoEnv>;
 
 /** Webhook bodies larger than this are refused unread. */
-const MAX_WEBHOOK_BYTES = 1_000_000;
+export const MAX_WEBHOOK_BYTES = 1_000_000;
 
 const notReady = () =>
   saasPage("ごまめし", '<div class="box"><p>お支払いの受付を準備中です。しばらくしてからお試しください。</p></div>', 503);
@@ -144,10 +144,18 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
       );
       return Response.json({ error: "not_configured" }, { status: 503 });
     }
-    const length = Number(c.req.header("content-length") ?? "0");
-    if (length > MAX_WEBHOOK_BYTES) return Response.json({ error: "too_large" }, { status: 413 });
-    const payload = await c.req.text();
-    if (payload.length > MAX_WEBHOOK_BYTES) return Response.json({ error: "too_large" }, { status: 413 });
+    const body = await readBoundedBytes(c.req.raw, MAX_WEBHOOK_BYTES);
+    if (!body.ok) {
+      return body.reason === "too_large"
+        ? Response.json({ error: "too_large" }, { status: 413 })
+        : Response.json({ error: "invalid_content_length" }, { status: 400 });
+    }
+    let payload: string;
+    try {
+      payload = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body.bytes);
+    } catch {
+      return Response.json({ error: "invalid_payload" }, { status: 400 });
+    }
     if (!(await verifyStripeSignature(billing.config.webhookSecret, c.req.header("stripe-signature") ?? null, payload))) {
       console.warn(JSON.stringify({ msg: "stripe webhook invalid signature" }));
       return Response.json({ error: "invalid_signature" }, { status: 400 });

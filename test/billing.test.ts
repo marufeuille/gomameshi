@@ -14,6 +14,7 @@ import {
   settleLapsedAccounts,
   uncompAccount,
 } from "../server/src/billing";
+import { MAX_WEBHOOK_BYTES } from "../server/src/billingRoutes";
 import { jstDateTime } from "../server/src/html";
 import { createSession } from "../server/src/session";
 import {
@@ -420,6 +421,166 @@ describe("Stripe Webhook signatures", () => {
     expect((await call("/webhooks/stripe", { method: "POST", body: "{}" }, env)).status).toBe(404);
     const noStripe = { ...saasEnv, STRIPE_WEBHOOK_SECRET: undefined } as unknown as Env;
     expect((await call("/webhooks/stripe", { method: "POST", body: "{}" }, noStripe)).status).toBe(503);
+  });
+
+  function makeTrackedStream(chunks: Uint8Array[]) {
+    let index = 0;
+    let pulled = 0;
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulled++;
+          if (index < chunks.length) controller.enqueue(chunks[index++]!);
+          else controller.close();
+        },
+        cancel() {
+          canceled = true;
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 0 }),
+    );
+    return {
+      stream,
+      get pulled() {
+        return pulled;
+      },
+      get canceled() {
+        return canceled;
+      },
+    };
+  }
+
+  it("refuses oversized or invalid Content-Length before reading the webhook stream", async () => {
+    const oversized = makeTrackedStream([new Uint8Array(16)]);
+    const tooLarge = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": String(MAX_WEBHOOK_BYTES + 1) },
+      body: oversized.stream,
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.json()).toEqual({ error: "too_large" });
+    expect(oversized.pulled).toBe(0);
+    expect(oversized.canceled).toBe(true);
+
+    for (const rawLength of ["10, 20", "abc", "-1"]) {
+      const invalid = makeTrackedStream([new Uint8Array(16)]);
+      const res = await call("/webhooks/stripe", {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": rawLength },
+        body: invalid.stream,
+      });
+      expect(res.status, `content-length=${rawLength}`).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_content_length" });
+      expect(invalid.pulled).toBe(0);
+      expect(invalid.canceled).toBe(true);
+    }
+  });
+
+  it("cancels chunked webhook streams once actual UTF-8 bytes exceed MAX_WEBHOOK_BYTES", async () => {
+    const chunked = makeTrackedStream([
+      new Uint8Array(MAX_WEBHOOK_BYTES),
+      new Uint8Array(1),
+      new Uint8Array(1024),
+    ]);
+    const res = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: chunked.stream,
+    });
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: "too_large" });
+    expect(chunked.pulled).toBe(2);
+    expect(chunked.canceled).toBe(true);
+
+    // UTF-16 length <= MAX_WEBHOOK_BYTES, but UTF-8 byte length > MAX_WEBHOOK_BYTES.
+    const multibyte = "あ".repeat(Math.floor(MAX_WEBHOOK_BYTES / 3) + 1);
+    expect(multibyte.length).toBeLessThanOrEqual(MAX_WEBHOOK_BYTES);
+    const multibyteBytes = new TextEncoder().encode(multibyte);
+    expect(multibyteBytes.byteLength).toBeGreaterThan(MAX_WEBHOOK_BYTES);
+    const multibyteStream = makeTrackedStream([multibyteBytes]);
+    const multibyteRes = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: multibyteStream.stream,
+    });
+    expect(multibyteRes.status).toBe(413);
+    expect(await multibyteRes.json()).toEqual({ error: "too_large" });
+    expect(multibyteStream.canceled).toBe(true);
+  });
+
+  it("rejects invalid UTF-8 and preserves raw UTF-8 bytes (including leading BOM) for signature checks", async () => {
+    const badUtf8 = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: new Uint8Array([0xff, 0xfe]),
+    });
+    expect(badUtf8.status).toBe(400);
+    expect(await badUtf8.json()).toEqual({ error: "invalid_payload" });
+
+    const bare = JSON.stringify({ id: "evt_bom", type: "charge.succeeded", created: 1, data: { object: {} } });
+    const withBom = `\uFEFF${bare}`;
+    const bomBytes = new TextEncoder().encode(withBom);
+
+    // Signature computed without the BOM must not match a BOM-prefixed body.
+    const mismatched = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: { "content-type": "application/json", "stripe-signature": await signStripePayload(WEBHOOK_SECRET, bare) },
+      body: bomBytes,
+    });
+    expect(mismatched.status).toBe(400);
+    expect(await mismatched.json()).toEqual({ error: "invalid_signature" });
+
+    // Signature computed over the BOM-prefixed string passes signature verification and fails JSON parsing.
+    const matched = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: { "content-type": "application/json", "stripe-signature": await signStripePayload(WEBHOOK_SECRET, withBom) },
+      body: bomBytes,
+    });
+    expect(matched.status).toBe(400);
+    expect(await matched.json()).toEqual({ error: "invalid_payload" });
+  });
+
+  it("accepts valid signed chunked multibyte and exact-limit webhook payloads", async () => {
+    const multiPayload = JSON.stringify({
+      id: "evt_chunked_utf8",
+      type: "charge.succeeded",
+      created: Math.floor(Date.now() / 1000),
+      data: { object: { note: "ごまめしテスト" } },
+    });
+    const encoded = new TextEncoder().encode(multiPayload);
+    const splitAt = Math.floor(encoded.byteLength / 2);
+    // Deliberately split mid-array so multi-chunk merging reassembles valid UTF-8 for HMAC verification.
+    const chunked = makeTrackedStream([encoded.slice(0, splitAt), encoded.slice(splitAt)]);
+    const chunkedRes = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "stripe-signature": await signStripePayload(WEBHOOK_SECRET, multiPayload),
+      },
+      body: chunked.stream,
+    });
+    expect(chunkedRes.status).toBe(200);
+    expect(await chunkedRes.json()).toEqual({ received: true, outcome: "ignored" });
+
+    const base = JSON.stringify({
+      id: "evt_exact_limit",
+      type: "charge.succeeded",
+      created: Math.floor(Date.now() / 1000),
+      data: { object: {} },
+    });
+    const exactPayload = `${base}${" ".repeat(MAX_WEBHOOK_BYTES - base.length)}`;
+    expect(new TextEncoder().encode(exactPayload).byteLength).toBe(MAX_WEBHOOK_BYTES);
+    const exactRes = await call("/webhooks/stripe", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "stripe-signature": await signStripePayload(WEBHOOK_SECRET, exactPayload),
+      },
+      body: exactPayload,
+    });
+    expect(exactRes.status).toBe(200);
+    expect(await exactRes.json()).toEqual({ received: true, outcome: "ignored" });
   });
 });
 
