@@ -319,11 +319,31 @@ function toActiveNutrientTarget(e: NutrientTargetEntry): ActiveNutrientTarget {
   };
 }
 
-function latestNutrientTargets(entries: readonly NutrientTargetEntry[]): NutrientTargetMap {
-  // entries are oldest first; later rows overwrite earlier ones for the same nutrient.
+interface TargetHistoryLike {
+  effectiveDate: string;
+  kcal: number | null;
+  proteinG: number | null;
+  fatG: number | null;
+  carbsG: number | null;
+}
+
+interface DailyTargets {
+  targetKcal: number | null;
+  targetProteinG: number | null;
+  targetFatG: number | null;
+  targetCarbsG: number | null;
+}
+
+function activeNutrientTargets(
+  entries: readonly NutrientTargetEntry[],
+  date: string,
+): NutrientTargetMap {
+  // entries are oldest first; later rows on or before `date` overwrite earlier ones.
   const out: NutrientTargetMap = {};
   for (const e of entries) {
-    out[e.nutrient] = toActiveNutrientTarget(e);
+    if (e.effectiveDate <= date) {
+      out[e.nutrient] = toActiveNutrientTarget(e);
+    }
   }
   return out;
 }
@@ -335,6 +355,44 @@ function hasAnyPfcValue(p: Pfc): boolean {
     p.fatG != null ||
     p.carbsG != null
   );
+}
+
+function hasAnyDailyTarget(t: DailyTargets): boolean {
+  return (
+    t.targetKcal != null ||
+    t.targetProteinG != null ||
+    t.targetFatG != null ||
+    t.targetCarbsG != null
+  );
+}
+
+function toDailyTargets(p: Pfc | null): DailyTargets {
+  return {
+    targetKcal: p?.kcal ?? null,
+    targetProteinG: p?.proteinG ?? null,
+    targetFatG: p?.fatG ?? null,
+    targetCarbsG: p?.carbsG ?? null,
+  };
+}
+
+/** Resolves the target applying on a date: newest entry on or before it, else settings only when history is empty. */
+function makeTargetResolver(
+  entries: readonly TargetHistoryLike[],
+  settings: DailyTargets,
+): (date: string) => Pfc | null {
+  // entries are oldest first.
+  const newestFirst = [...entries].reverse();
+  const fallback: Pfc = {
+    kcal: settings.targetKcal,
+    proteinG: settings.targetProteinG,
+    fatG: settings.targetFatG,
+    carbsG: settings.targetCarbsG,
+  };
+  return (date: string) => {
+    const h = newestFirst.find((e) => e.effectiveDate <= date);
+    if (h) return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
+    return entries.length === 0 && hasAnyPfcValue(fallback) ? fallback : null;
+  };
 }
 
 interface SummaryLike {
@@ -512,34 +570,13 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       call("listTargetHistory", {}),
       call("getSettings", {}),
     ]);
-    // entries are oldest first.
-    const newestFirst = [...entries].reverse();
-    return (date: string) => {
-      const h = newestFirst.find((e) => e.effectiveDate <= date);
-      if (h) return { kcal: h.kcal, proteinG: h.proteinG, fatG: h.fatG, carbsG: h.carbsG };
-      const fallback: Pfc = {
-        kcal: current.targetKcal,
-        proteinG: current.targetProteinG,
-        fatG: current.targetFatG,
-        carbsG: current.targetCarbsG,
-      };
-      return entries.length === 0 && hasAnyPfcValue(fallback) ? fallback : null;
-    };
+    return makeTargetResolver(entries, current);
   }
 
   /** Active salt / 糖質 / micronutrient targets on a given date. */
   async function loadNutrientTargetResolver(): Promise<(date: string) => NutrientTargetMap> {
     const { entries } = await call("listNutrientTargets", {});
-    // entries are oldest first.
-    return (date: string) => {
-      const out: NutrientTargetMap = {};
-      for (const e of entries) {
-        if (e.effectiveDate <= date) {
-          out[e.nutrient] = toActiveNutrientTarget(e);
-        }
-      }
-      return out;
-    };
+    return (date: string) => activeNutrientTargets(entries, date);
   }
 
   /**
@@ -914,16 +951,17 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     },
     () =>
       read(async () => {
-        const [current, { entries }, { entries: nutrientEntries }] = await Promise.all([
+        const [settings, { entries }, { entries: nutrientEntries }] = await Promise.all([
           call("getSettings", {}),
           call("listTargetHistory", {}),
           call("listNutrientTargets", {}),
         ]);
+        const today = todayJst(new Date(clock()));
         return {
-          current,
+          current: toDailyTargets(makeTargetResolver(entries, settings)(today)),
           history: [...entries].reverse(),
           nutrients: {
-            current: latestNutrientTargets(nutrientEntries),
+            current: activeNutrientTargets(nutrientEntries, today),
             history: [...nutrientEntries].reverse(),
           },
         };
@@ -1020,7 +1058,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     () =>
       read(async () => {
         const [
-          targets,
+          settings,
           { notes },
           { entries: pfcHistory },
           { entries: nutrientEntries },
@@ -1043,6 +1081,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
             .limit(1),
         ]);
         const now = clock();
+        const today = todayJst(new Date(now));
         const notice = profileLegalNotice(siteOrigin, legalNotice, now);
         const lastSeenId = readRows[0]?.lastSeenId ?? null;
         const updates = pendingProfileUpdates({
@@ -1070,15 +1109,13 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
               },
             });
         }
-        const nutrientTargets = latestNutrientTargets(nutrientEntries);
+        const targets = toDailyTargets(makeTargetResolver(pfcHistory, settings)(today));
+        const nutrientTargets = activeNutrientTargets(nutrientEntries, today);
         const hasNutrientTargets = Object.keys(nutrientTargets).length > 0;
         const hasAnyTarget =
-          targets.targetKcal != null ||
-          targets.targetProteinG != null ||
-          targets.targetFatG != null ||
-          targets.targetCarbsG != null ||
+          hasAnyDailyTarget(targets) ||
           pfcHistory.length > 0 ||
-          hasNutrientTargets;
+          nutrientEntries.length > 0;
         let targetGuide: { message: string; hint: string } | undefined;
         if (!hasAnyTarget && guideRows.length === 0) {
           await db

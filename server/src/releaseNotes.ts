@@ -51,6 +51,22 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-23-2",
+    title: "未来日の目標を登録していても、get_profile と get_targets が今日有効な目標を返すようにしました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "fixed",
+        text: "get_profile と get_targets が、読み取り時点の今日（JST）の日付で有効なエネルギー・PFC および食塩・糖質・微量栄養素の目標を履歴から選ぶようにしました。未来日の予約目標は開始日（JST）になるまで現在の目標に出ず、get_targets の履歴にはそのまま表示されます（履歴が無く設定だけにある既存データはこれまでどおり読めます）。",
+      },
+      {
+        kind: "fixed",
+        text: "未来日の目標だけが登録されている場合、get_profile と get_targets では現在の目標を未設定（各項目 null・栄養素目標は空）として返し、初回の targetGuide は出さないようにしました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-23",
     title: "料理・レシピ記録で欠けた栄養素を不明として扱い、未対応の部品があることを示すようにしました",
     scope: "all",
