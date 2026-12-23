@@ -657,3 +657,262 @@ describe("get_profile targetGuide, migration 0006, and snapshot compatibility", 
     expect(summary.rows.nutrient_targets).toBe(0);
   });
 });
+
+describe("future-dated targets in get_profile and get_targets", () => {
+  async function toolAt<T = any>(
+    user: string,
+    name: string,
+    args: unknown,
+    nowMs: number,
+    scopes: string[] = ["read", "write"],
+  ) {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db, {
+        legalNotice: null,
+        now: () => nowMs,
+      });
+      const authInfo = mcpAuthInfo(
+        { token: "tok", clientId: "cli", audience: "https://gomameshi.app/mcp", scope: scopes },
+        { userId: user, saas: { origin: "https://gomameshi.app" } },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const msg = (
+        res.headers.get("content-type")?.includes("text/event-stream")
+          ? body
+              .split("\n")
+              .filter((l) => l.startsWith("data:"))
+              .map((l) => JSON.parse(l.slice(5)))
+              .find((m) => "result" in m || "error" in m)
+          : JSON.parse(body)
+      ) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+      const text = msg.result.content[0]!.text;
+      return {
+        isError: msg.result.isError === true,
+        text,
+        data: (msg.result.isError ? null : JSON.parse(text)) as T,
+      };
+    });
+  }
+
+  it("returns today's active target while future entries exist and switches on effectiveDate (JST) without writes", async () => {
+    const user = `future-switch-${crypto.randomUUID()}`;
+    const today = todayJst();
+    const yesterday = shift(today, -1);
+    const futureDate = shift(today, 30);
+
+    await tool(user, "set_target", { effectiveDate: yesterday, kcal: 2000, proteinG: 100 });
+    await tool(user, "set_target", { effectiveDate: futureDate, kcal: 1500, proteinG: 80 });
+    await tool(user, "set_nutrient_target", {
+      items: [
+        { nutrient: "saltG", effectiveDate: yesterday, max: 7, source: "user" },
+        { nutrient: "saltG", effectiveDate: futureDate, max: 5, source: "user" },
+      ],
+    });
+
+    // Today JST: still uses yesterday's target across get_profile, get_targets, and get_daily_summaries.
+    const beforeMidnightMs = Date.parse(`${shift(futureDate, -1)}T23:59:59+09:00`);
+    const profileBefore = await toolAt<{
+      targets: { targetKcal: number | null; targetProteinG: number | null; targetFatG: number | null; targetCarbsG: number | null };
+      nutrientTargets?: { saltG?: { max: number; effectiveDate: string } };
+      targetGuide?: unknown;
+    }>(user, "get_profile", {}, beforeMidnightMs, ["read"]);
+    expect(profileBefore.isError).toBe(false);
+    expect(profileBefore.data.targets).toEqual({
+      targetKcal: 2000,
+      targetProteinG: 100,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect(profileBefore.data.nutrientTargets?.saltG).toMatchObject({
+      max: 7,
+      effectiveDate: yesterday,
+    });
+    expect("targetGuide" in profileBefore.data).toBe(false);
+
+    const targetsBefore = await toolAt<{
+      current: { targetKcal: number | null; targetProteinG: number | null; targetFatG: number | null; targetCarbsG: number | null };
+      history: Array<{ effectiveDate: string; kcal: number | null }>;
+      nutrients: {
+        current: { saltG?: { max: number; effectiveDate: string } };
+        history: Array<{ effectiveDate: string; max: number | null }>;
+      };
+    }>(user, "get_targets", {}, beforeMidnightMs, ["read"]);
+    expect(targetsBefore.isError).toBe(false);
+    expect(targetsBefore.data.current).toEqual({
+      targetKcal: 2000,
+      targetProteinG: 100,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect(targetsBefore.data.nutrients.current.saltG).toMatchObject({
+      max: 7,
+      effectiveDate: yesterday,
+    });
+    // Future entries remain visible in history (newest first).
+    expect(targetsBefore.data.history.map((h) => [h.effectiveDate, h.kcal])).toEqual([
+      [futureDate, 1500],
+      [yesterday, 2000],
+    ]);
+    expect(targetsBefore.data.nutrients.history.map((h) => [h.effectiveDate, h.max])).toEqual([
+      [futureDate, 5],
+      [yesterday, 7],
+    ]);
+
+    const daily = await tool<{
+      summaries: Array<{ target: { kcal: number | null } | null; nutrientTargets?: { saltG?: { max: number } } }>;
+    }>(user, "get_daily_summaries", { startDate: today, endDate: today }, ["read"]);
+    expect(daily.data.summaries[0]!.target?.kcal).toBe(2000);
+    expect(daily.data.summaries[0]!.nutrientTargets?.saltG?.max).toBe(7);
+
+    // At 00:00:00 JST on futureDate, switches automatically with no writes.
+    const onStartDayMs = Date.parse(`${futureDate}T00:00:00+09:00`);
+    const profileAfter = await toolAt<{
+      targets: { targetKcal: number | null; targetProteinG: number | null; targetFatG: number | null; targetCarbsG: number | null };
+      nutrientTargets?: { saltG?: { max: number; effectiveDate: string } };
+    }>(user, "get_profile", {}, onStartDayMs, ["read"]);
+    expect(profileAfter.data.targets).toEqual({
+      targetKcal: 1500,
+      targetProteinG: 80,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect(profileAfter.data.nutrientTargets?.saltG).toMatchObject({
+      max: 5,
+      effectiveDate: futureDate,
+    });
+
+    const targetsAfter = await toolAt<{
+      current: { targetKcal: number | null; targetProteinG: number | null; targetFatG: number | null; targetCarbsG: number | null };
+      nutrients: { current: { saltG?: { max: number; effectiveDate: string } } };
+    }>(user, "get_targets", {}, onStartDayMs, ["read"]);
+    expect(targetsAfter.data.current).toEqual({
+      targetKcal: 1500,
+      targetProteinG: 80,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect(targetsAfter.data.nutrients.current.saltG).toMatchObject({
+      max: 5,
+      effectiveDate: futureDate,
+    });
+  });
+
+  it("returns null/empty current targets and suppresses targetGuide when only future targets exist", async () => {
+    const futureDate = shift(todayJst(), 14);
+    const nowMs = Date.parse(`${todayJst()}T12:00:00+09:00`);
+
+    // Case 1: only future PFC target.
+    const pfcOnly = `future-pfc-${crypto.randomUUID()}`;
+    await tool(pfcOnly, "set_target", { effectiveDate: futureDate, kcal: 1800 });
+
+    const pfcProf = await toolAt<{
+      targets: Record<string, number | null>;
+      nutrientTargets?: unknown;
+      targetGuide?: unknown;
+    }>(pfcOnly, "get_profile", {}, nowMs, ["read"]);
+    expect(pfcProf.data.targets).toEqual({
+      targetKcal: null,
+      targetProteinG: null,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect("nutrientTargets" in pfcProf.data).toBe(false);
+    expect("targetGuide" in pfcProf.data).toBe(false);
+
+    const pfcTargets = await toolAt<{
+      current: Record<string, number | null>;
+      history: Array<{ effectiveDate: string; kcal: number | null }>;
+      nutrients: { current: Record<string, unknown>; history: unknown[] };
+    }>(pfcOnly, "get_targets", {}, nowMs, ["read"]);
+    expect(pfcTargets.data.current).toEqual({
+      targetKcal: null,
+      targetProteinG: null,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect(pfcTargets.data.history).toMatchObject([{ effectiveDate: futureDate, kcal: 1800 }]);
+    expect(pfcTargets.data.nutrients.current).toEqual({});
+
+    // Case 2: only future nutrient target.
+    const ntOnly = `future-nt-${crypto.randomUUID()}`;
+    await tool(ntOnly, "set_nutrient_target", {
+      items: [{ nutrient: "saltG", effectiveDate: futureDate, max: 6, source: "user" }],
+    });
+
+    const ntProf = await toolAt<{
+      targets: Record<string, number | null>;
+      nutrientTargets?: unknown;
+      targetGuide?: unknown;
+    }>(ntOnly, "get_profile", {}, nowMs, ["read"]);
+    expect(ntProf.data.targets).toEqual({
+      targetKcal: null,
+      targetProteinG: null,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect("nutrientTargets" in ntProf.data).toBe(false);
+    expect("targetGuide" in ntProf.data).toBe(false);
+
+    const ntTargets = await toolAt<{
+      nutrients: { current: Record<string, unknown>; history: Array<{ effectiveDate: string; max: number | null }> };
+    }>(ntOnly, "get_targets", {}, nowMs, ["read"]);
+    expect(ntTargets.data.nutrients.current).toEqual({});
+    expect(ntTargets.data.nutrients.history).toMatchObject([{ effectiveDate: futureDate, max: 6 }]);
+  });
+
+  it("falls back to settings when target_history is empty", async () => {
+    const legacy = `legacy-settings-${crypto.randomUUID()}`;
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(legacy));
+    await runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      await db.insert(schema.settings).values([
+        { key: "target_kcal", value: "2100" },
+        { key: "target_protein_g", value: "105" },
+      ]);
+    });
+
+    const prof = await tool<{
+      targets: Record<string, number | null>;
+      targetGuide?: unknown;
+    }>(legacy, "get_profile", {}, ["read"]);
+    expect(prof.data.targets).toEqual({
+      targetKcal: 2100,
+      targetProteinG: 105,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect("targetGuide" in prof.data).toBe(false);
+
+    const targets = await tool<{
+      current: Record<string, number | null>;
+      history: unknown[];
+    }>(legacy, "get_targets", {}, ["read"]);
+    expect(targets.data.current).toEqual({
+      targetKcal: 2100,
+      targetProteinG: 105,
+      targetFatG: null,
+      targetCarbsG: null,
+    });
+    expect(targets.data.history).toEqual([]);
+  });
+});
