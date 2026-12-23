@@ -109,6 +109,16 @@ function emptyMicros(): MicroValues {
   return out;
 }
 
+/** Scale every known micronutrient by k without rounding. */
+function scaleMicrosRaw(m: MicroValues, k: number): MicroValues {
+  const out = {} as MicroValues;
+  for (const key of MICRO_KEYS) {
+    const v = m[key];
+    out[key] = v == null ? null : v * k;
+  }
+  return out;
+}
+
 /** Scale every known micronutrient by k, rounded per nutrient. */
 function scaleMicros(m: MicroValues, k: number): MicroValues {
   const out = {} as MicroValues;
@@ -117,6 +127,21 @@ function scaleMicros(m: MicroValues, k: number): MicroValues {
     out[key] = v == null ? null : MICRO_ROUND[key](v * k);
   }
   return out;
+}
+
+/** Round salt and every known micronutrient according to display/storage precision. */
+function roundTracked(
+  tracked: { saltG: number | null } & MicroValues,
+): { saltG: number | null } & MicroValues {
+  const micros = {} as MicroValues;
+  for (const key of MICRO_KEYS) {
+    const v = tracked[key];
+    micros[key] = v == null ? null : MICRO_ROUND[key](v);
+  }
+  return {
+    saltG: tracked.saltG == null ? null : round2(tracked.saltG),
+    ...micros,
+  };
 }
 
 /** Sum the known values per nutrient; null when nothing is known. */
@@ -138,11 +163,11 @@ function sumMicros(list: MicroValues[]): MicroValues {
 }
 
 /**
- * Sum salt and micronutrients strictly across composite parts/ingredients:
- * when the list is empty or any item lacks a value for a nutrient, that
- * nutrient becomes null rather than a partial sum.
+ * Sum salt and micronutrients strictly across composite parts/ingredients without
+ * rounding: when the list is empty or any item lacks a value for a nutrient,
+ * that nutrient becomes null rather than a partial sum.
  */
-function sumTrackedStrict(
+function sumTrackedStrictRaw(
   list: ReadonlyArray<{ saltG: number | null } & MicroValues>,
 ): { saltG: number | null } & MicroValues {
   if (list.length === 0) return { saltG: null, ...emptyMicros() };
@@ -165,12 +190,23 @@ function sumTrackedStrict(
   }
   const micros = {} as MicroValues;
   for (const key of MICRO_KEYS) {
-    micros[key] = microComplete[key] ? MICRO_ROUND[key](microSums[key]) : null;
+    micros[key] = microComplete[key] ? microSums[key] : null;
   }
   return {
-    saltG: saltComplete ? round2(salt) : null,
+    saltG: saltComplete ? salt : null,
     ...micros,
   };
+}
+
+/**
+ * Sum salt and micronutrients strictly across composite parts/ingredients:
+ * when the list is empty or any item lacks a value for a nutrient, that
+ * nutrient becomes null rather than a partial sum.
+ */
+function sumTrackedStrict(
+  list: ReadonlyArray<{ saltG: number | null } & MicroValues>,
+): { saltG: number | null } & MicroValues {
+  return roundTracked(sumTrackedStrictRaw(list));
 }
 
 type TotalsMicroKey = `totals${Capitalize<MicroKey>}`;
@@ -489,12 +525,145 @@ const nutrientBasisOut = z.object({
 type NutrientBasis = z.infer<typeof nutrientBasisOut>;
 type Decomposition = z.infer<typeof decompositionOut>;
 
+// Internal-only unrounded nutrient snapshot stored alongside public fields inside
+// `meal_logs.nutrient_basis` so `updateMealLog` can recalculate from the original
+// logged basis without cumulative rounding drift. Never included in `nutrientBasisOut`.
+const rawMicroValuesOut = Object.fromEntries(
+  MICRO_KEYS.map((k) => [k, z.number().min(0).nullable().optional()]),
+) as Record<MicroKey, z.ZodOptional<z.ZodNullable<z.ZodNumber>>>;
+
+const rawNutrientValuesOut = z.object({
+  kcal: z.number().min(0),
+  proteinG: z.number().min(0),
+  fatG: z.number().min(0),
+  carbsG: z.number().min(0),
+  saltG: z.number().min(0).nullable(),
+  ...rawMicroValuesOut,
+});
+
+const rawDecompositionBasisOut = z.object({
+  refQuantity: z.number().positive(),
+  partGrams: z.array(z.number().min(0).nullable()),
+  checkDecomposition: z.object({
+    kcal: z.number().min(0),
+    proteinG: z.number().min(0),
+    fatG: z.number().min(0),
+    carbsG: z.number().min(0),
+  }),
+  values: z.object({
+    saltG: z.number().min(0).nullable().optional(),
+    ...rawMicroValuesOut,
+  }),
+});
+
+const rawNutrientBasisOut = z.object({
+  quantity: z.number().positive(),
+  num: z.number().positive().optional(),
+  values: rawNutrientValuesOut,
+  decomposition: rawDecompositionBasisOut.optional(),
+});
+
+type RawNutrientBasis = z.infer<typeof rawNutrientBasisOut>;
+type RawDecompositionBasis = z.infer<typeof rawDecompositionBasisOut>;
+
+function encodeRawValues(snapshot: Snapshot): z.infer<typeof rawNutrientValuesOut> {
+  const out: Record<string, number | null> = {
+    kcal: snapshot.kcal,
+    proteinG: snapshot.proteinG,
+    fatG: snapshot.fatG,
+    carbsG: snapshot.carbsG,
+    saltG: snapshot.saltG,
+  };
+  for (const k of MICRO_KEYS) {
+    const v = snapshot[k];
+    if (v != null) out[k] = v;
+  }
+  return out as z.infer<typeof rawNutrientValuesOut>;
+}
+
+function decodeRawValues(raw: z.infer<typeof rawNutrientValuesOut>): Snapshot {
+  const out = {
+    kcal: raw.kcal,
+    proteinG: raw.proteinG,
+    fatG: raw.fatG,
+    carbsG: raw.carbsG,
+    saltG: raw.saltG,
+  } as Snapshot;
+  for (const k of MICRO_KEYS) {
+    const v = raw[k];
+    out[k] = v == null ? null : v;
+  }
+  return out;
+}
+
+function encodeRawTracked(
+  keys: readonly TrackedKey[],
+  values: Record<TrackedKey, number | null>,
+): z.infer<typeof rawDecompositionBasisOut>["values"] {
+  const out: Record<string, number> = {};
+  for (const k of keys) {
+    const v = values[k];
+    if (v != null) out[k] = v;
+  }
+  return out as z.infer<typeof rawDecompositionBasisOut>["values"];
+}
+
+function rawScaleMultiplier(
+  raw: { quantity: number; num?: number },
+  quantity: number,
+): number {
+  return raw.num != null
+    ? (quantity * raw.num) / raw.quantity
+    : quantity / raw.quantity;
+}
+
 /** Parse a stored nutrient basis; a missing or corrupt payload reads as null. */
 function parseNutrientBasis(json: string | null): NutrientBasis | null {
   if (json == null) return null;
   try {
     const parsed = nutrientBasisOut.safeParse(unwrapStoredJson(JSON.parse(json)));
     return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse both the public basis and the optional internal unrounded basis.
+ * If `raw` is missing, corrupt, or inconsistent with `basis.decomposition` /
+ * `basis.decomposed`, `raw` reads as null so callers safely fall back to
+ * row-based scaling without losing the public basis metadata.
+ */
+function parseStoredNutrientBasis(
+  json: string | null,
+): { basis: NutrientBasis; raw: RawNutrientBasis | null } | null {
+  if (json == null) return null;
+  try {
+    const unwrapped = unwrapStoredJson(JSON.parse(json));
+    const parsed = nutrientBasisOut.safeParse(unwrapped);
+    if (!parsed.success) return null;
+    let raw: RawNutrientBasis | null = null;
+    if (unwrapped != null && typeof unwrapped === "object" && "raw" in unwrapped) {
+      const rawCandidate = (unwrapped as { raw?: unknown }).raw;
+      if (rawCandidate != null) {
+        const parsedRaw = rawNutrientBasisOut.safeParse(rawCandidate);
+        if (parsedRaw.success) {
+          const rd = parsedRaw.data.decomposition;
+          const pd = parsed.data.decomposition;
+          const decompValid =
+            rd == null
+              ? pd == null && parsed.data.decomposed.length === 0
+              : pd != null &&
+                rd.partGrams.length === pd.parts.length &&
+                rd.partGrams.every((g, i) => (g == null) === (pd.parts[i]!.grams == null)) &&
+                parsed.data.decomposed.every((k) => rd.values[k as TrackedKey] != null);
+          if (decompValid) {
+            raw = parsedRaw.data;
+          }
+        }
+      }
+    }
+    return { basis: parsed.data, raw };
   } catch {
     return null;
   }
@@ -610,14 +779,18 @@ function driftTooFar(own: number, dec: number, rule: { ratio: number; floor: num
  */
 async function applyDecomposition(
   db: Db,
-  snapshot: Snapshot,
+  rawOwn: Snapshot,
   input: DecompositionIn,
   inheritedFrom: number | null,
+  refQuantity: number,
 ): Promise<{
   snapshot: Snapshot;
+  rawSnapshot: Snapshot;
   decomposed: TrackedKey[];
   decomposition: Decomposition;
+  rawDecomposition: RawDecompositionBasis;
 }> {
+  const ownSnapshot = roundSnapshot(rawOwn);
   const ids = [
     ...new Set(
       input.parts.map((p) => p.foodId).filter((id): id is number => id != null),
@@ -641,9 +814,10 @@ async function applyDecomposition(
     complete[k] = true;
   }
   const parts: Decomposition["parts"] = [];
+  const rawPartGrams: Array<number | null> = [];
   for (const part of input.parts) {
     const food = part.foodId != null ? foodById.get(part.foodId) : undefined;
-    const n = food && part.grams != null ? nutrientsForGrams(food, part.grams) : null;
+    const n = food && part.grams != null ? rawNutrientsForGrams(food, part.grams) : null;
     if (part.status !== "excluded" && food && part.grams != null && n) {
       counted += 1;
       kcal += n.kcal;
@@ -663,6 +837,7 @@ async function applyDecomposition(
         rationale: part.rationale,
         status: "counted",
       });
+      rawPartGrams.push(part.grams);
     } else {
       const status = part.status === "excluded" ? "excluded" : "unmatched";
       if (status === "unmatched") incomplete = true;
@@ -674,6 +849,7 @@ async function applyDecomposition(
         rationale: part.rationale,
         status,
       });
+      rawPartGrams.push(part.grams);
     }
   }
   if (counted === 0) {
@@ -682,15 +858,18 @@ async function applyDecomposition(
     );
   }
 
-  const filled: Snapshot = { ...snapshot };
+  assertFiniteSnapshot({ kcal, proteinG: protein, fatG: fat, carbsG: carbs });
+  const rawFilled: Snapshot = { ...rawOwn };
   const decomposed: TrackedKey[] = [];
   if (!incomplete) {
     for (const k of TRACKED_KEYS) {
-      if (snapshot[k] != null || !complete[k]) continue;
-      filled[k] = k === "saltG" ? round2(sums[k]) : MICRO_ROUND[k](sums[k]);
+      if (rawOwn[k] != null || !complete[k]) continue;
+      rawFilled[k] = sums[k];
       decomposed.push(k);
     }
   }
+  assertFiniteSnapshot(rawFilled);
+  const filled: Snapshot = assertFiniteSnapshot(roundSnapshot(rawFilled));
 
   const dec = {
     kcal: Math.round(kcal),
@@ -699,10 +878,10 @@ async function applyDecomposition(
     carbsG: round1(carbs),
   };
   const drift: string[] = [];
-  if (driftTooFar(snapshot.kcal, dec.kcal, CHECK_KCAL)) drift.push("エネルギー");
-  if (driftTooFar(snapshot.proteinG, dec.proteinG, CHECK_PFC)) drift.push("たんぱく質");
-  if (driftTooFar(snapshot.fatG, dec.fatG, CHECK_PFC)) drift.push("脂質");
-  if (driftTooFar(snapshot.carbsG, dec.carbsG, CHECK_PFC)) drift.push("炭水化物");
+  if (driftTooFar(ownSnapshot.kcal, dec.kcal, CHECK_KCAL)) drift.push("エネルギー");
+  if (driftTooFar(ownSnapshot.proteinG, dec.proteinG, CHECK_PFC)) drift.push("たんぱく質");
+  if (driftTooFar(ownSnapshot.fatG, dec.fatG, CHECK_PFC)) drift.push("脂質");
+  if (driftTooFar(ownSnapshot.carbsG, dec.carbsG, CHECK_PFC)) drift.push("炭水化物");
   const messages: string[] = [];
   if (drift.length > 0) {
     messages.push(
@@ -714,19 +893,31 @@ async function applyDecomposition(
   }
   return {
     snapshot: filled,
+    rawSnapshot: rawFilled,
     decomposed,
     decomposition: {
       rationale: input.rationale,
       inheritedFrom,
       parts,
       check: {
-        kcal: { own: snapshot.kcal, decomposition: dec.kcal },
-        proteinG: { own: snapshot.proteinG, decomposition: dec.proteinG },
-        fatG: { own: snapshot.fatG, decomposition: dec.fatG },
-        carbsG: { own: snapshot.carbsG, decomposition: dec.carbsG },
+        kcal: { own: ownSnapshot.kcal, decomposition: dec.kcal },
+        proteinG: { own: ownSnapshot.proteinG, decomposition: dec.proteinG },
+        fatG: { own: ownSnapshot.fatG, decomposition: dec.fatG },
+        carbsG: { own: ownSnapshot.carbsG, decomposition: dec.carbsG },
         warning: drift.length > 0,
         message: messages.length > 0 ? messages.join("。") : null,
       },
+    },
+    rawDecomposition: {
+      refQuantity,
+      partGrams: rawPartGrams,
+      checkDecomposition: {
+        kcal,
+        proteinG: protein,
+        fatG: fat,
+        carbsG: carbs,
+      },
+      values: encodeRawTracked(decomposed, rawFilled),
     },
   };
 }
@@ -745,9 +936,9 @@ function decompositionAsInput(d: Decomposition, k: number): DecompositionIn {
   };
 }
 
-/** The stored form of a nutrient basis. */
-function basisJson(b: NutrientBasis): string {
-  return stringifyStoredJson(b);
+/** The stored form of a nutrient basis, optionally embedding internal unrounded values. */
+function basisJson(b: NutrientBasis, raw?: RawNutrientBasis | null): string {
+  return stringifyStoredJson(raw ? { ...b, raw } : b);
 }
 
 /**
@@ -1613,16 +1804,58 @@ function scaleFactor(food: FoodRow, quantity: number, unit: string): number {
   return k;
 }
 
-function nutrientsFor(food: FoodRow, quantity: number, unit: string) {
+function rawValuesOfFood(food: FoodRow): Snapshot {
+  return {
+    kcal: food.kcal,
+    proteinG: food.proteinG,
+    fatG: food.fatG,
+    carbsG: food.carbsG,
+    saltG: food.saltG,
+    ...microsOf(food),
+  };
+}
+
+function scaleRawSnapshot(raw: Snapshot, k: number): Snapshot {
+  return {
+    kcal: raw.kcal * k,
+    proteinG: raw.proteinG * k,
+    fatG: raw.fatG * k,
+    carbsG: raw.carbsG * k,
+    saltG: raw.saltG == null ? null : raw.saltG * k,
+    ...scaleMicrosRaw(raw, k),
+  };
+}
+
+function roundSnapshot(raw: Snapshot): Snapshot {
+  return {
+    kcal: Math.round(raw.kcal),
+    proteinG: round1(raw.proteinG),
+    fatG: round1(raw.fatG),
+    carbsG: round1(raw.carbsG),
+    ...roundTracked(raw),
+  };
+}
+
+/** Scale ratio descriptor matching `scaleFactor(food, quantity, unit)` exactly. */
+function rawScaleForFood(
+  food: FoodRow,
+  quantity: number,
+  unit: string,
+): { quantity: number; num?: number } {
+  scaleFactor(food, quantity, unit);
+  if (food.basisType === "per100g") {
+    return unit === "g"
+      ? { quantity: 100 }
+      : { quantity: 100, num: food.unitGrams! };
+  }
+  return unit === "g"
+    ? { quantity: food.unitGrams! }
+    : { quantity: 1 };
+}
+
+function rawNutrientsFor(food: FoodRow, quantity: number, unit: string): Snapshot {
   const k = scaleFactor(food, quantity, unit);
-  return assertFiniteSnapshot({
-    kcal: Math.round(food.kcal * k),
-    proteinG: round1(food.proteinG * k),
-    fatG: round1(food.fatG * k),
-    carbsG: round1(food.carbsG * k),
-    saltG: food.saltG == null ? null : round2(food.saltG * k),
-    ...scaleMicros(microsOf(food), k),
-  });
+  return assertFiniteSnapshot(scaleRawSnapshot(rawValuesOfFood(food), k));
 }
 
 async function loadDay(db: Db, date: string): Promise<LogRow[]> {
@@ -1726,10 +1959,10 @@ function perServingOf(
   };
 }
 
-/** Nutrients of `grams` of a master food, or null when not convertible. */
-function nutrientsForGrams(food: FoodRow, grams: number) {
+/** Unrounded nutrients of `grams` of a master food, or null when not convertible. */
+function rawNutrientsForGrams(food: FoodRow, grams: number): Snapshot | null {
   if (food.basisType === "per100g") {
-    return nutrientsFor(food, grams, "g");
+    return rawNutrientsFor(food, grams, "g");
   }
   if (
     food.unitGrams == null ||
@@ -1738,7 +1971,13 @@ function nutrientsForGrams(food: FoodRow, grams: number) {
   ) {
     return null;
   }
-  return nutrientsFor(food, grams / food.unitGrams, food.defaultUnit);
+  return rawNutrientsFor(food, grams / food.unitGrams, food.defaultUnit);
+}
+
+/** Nutrients of `grams` of a master food, or null when not convertible. */
+function nutrientsForGrams(food: FoodRow, grams: number) {
+  const raw = rawNutrientsForGrams(food, grams);
+  return raw ? assertFiniteSnapshot(roundSnapshot(raw)) : null;
 }
 
 /**
@@ -2564,14 +2803,20 @@ export const Actions = {
         ...recipeTotalsMicros(recipe),
       };
       const k = args.amount / recipe.servings;
-      const snapshot: Snapshot = {
-        kcal: Math.round(baseTotals.kcal * k),
-        proteinG: round1(baseTotals.proteinG * k),
-        fatG: round1(baseTotals.fatG * k),
-        carbsG: round1(baseTotals.carbsG * k),
-        saltG:
-          baseTotals.saltG == null ? null : round2(baseTotals.saltG * k),
-        ...scaleMicros(microsOf(baseTotals), k),
+      const rawBase: Snapshot = {
+        kcal: baseTotals.kcal,
+        proteinG: baseTotals.proteinG,
+        fatG: baseTotals.fatG,
+        carbsG: baseTotals.carbsG,
+        saltG: baseTotals.saltG,
+        ...microsOf(baseTotals),
+      };
+      const snapshot: Snapshot = assertFiniteSnapshot(
+        roundSnapshot(scaleRawSnapshot(rawBase, k)),
+      );
+      const raw: RawNutrientBasis = {
+        quantity: recipe.servings,
+        values: encodeRawValues(rawBase),
       };
       // Estimates: those of the master foods the recipe's lines use.
       const lineFoodIds = lines
@@ -2596,7 +2841,7 @@ export const Actions = {
           quantity: args.amount,
           unit: "人前",
           eatingOut: args.eatingOut ? 1 : 0,
-          nutrientBasis: basisJson(basis),
+          nutrientBasis: basisJson(basis, raw),
           ...snapshot,
         })
         .returning();
@@ -2641,10 +2886,16 @@ export const Actions = {
       if (args.assistNote && args.assistNote.baseFoodName !== food.name) {
         throw new Error("換算メモの基準食品が、記録する食品と一致しません");
       }
-      const ownSnapshot: Snapshot = nutrientsFor(food, args.quantity, args.unit);
+      const rawOwnBase = rawValuesOfFood(food);
+      const rawScale = rawScaleForFood(food, args.quantity, args.unit);
+      const rawOwn: Snapshot = assertFiniteSnapshot(
+        scaleRawSnapshot(rawOwnBase, rawScaleMultiplier(rawScale, args.quantity)),
+      );
+      const ownSnapshot: Snapshot = assertFiniteSnapshot(roundSnapshot(rawOwn));
       let snapshot: Snapshot = ownSnapshot;
       let decomposed: TrackedKey[] = [];
       let decomposition: Decomposition | null = null;
+      let rawDecomposition: RawDecompositionBasis | undefined;
       let input: DecompositionIn | null = args.decomposition ?? null;
       let inheritedFrom: number | null = null;
       if (
@@ -2659,10 +2910,17 @@ export const Actions = {
         }
       }
       if (input) {
-        const applied = await applyDecomposition(db, snapshot, input, inheritedFrom);
+        const applied = await applyDecomposition(
+          db,
+          rawOwn,
+          input,
+          inheritedFrom,
+          args.quantity,
+        );
         snapshot = applied.snapshot;
         decomposed = applied.decomposed;
         decomposition = applied.decomposition;
+        rawDecomposition = applied.rawDecomposition;
       }
       const citation = foodCitation(food);
       const basis: NutrientBasis = {
@@ -2672,6 +2930,11 @@ export const Actions = {
         decomposition,
         ...(citation ? { citation } : {}),
         ...confidenceMeta([food], ownSnapshot),
+      };
+      const raw: RawNutrientBasis = {
+        ...rawScale,
+        values: encodeRawValues(rawOwnBase),
+        ...(rawDecomposition ? { decomposition: rawDecomposition } : {}),
       };
       const inserted = await db
         .insert(schema.mealLogs)
@@ -2686,7 +2949,7 @@ export const Actions = {
           assistNote: args.assistNote
             ? stringifyStoredJson(args.assistNote)
             : null,
-          nutrientBasis: basisJson(basis),
+          nutrientBasis: basisJson(basis, raw),
           ...snapshot,
         })
         .returning();
@@ -2758,7 +3021,7 @@ export const Actions = {
           part.foodId != null ? foodById.get(part.foodId) : undefined;
         const n =
           part.status === "counted" && food && part.grams != null
-            ? nutrientsForGrams(food, part.grams)
+            ? rawNutrientsForGrams(food, part.grams)
             : null;
         if (part.status === "counted" && food && part.grams != null && n) {
           countedCount += 1;
@@ -2802,13 +3065,14 @@ export const Actions = {
         mode: "decomposed",
         parts: noteParts,
       };
-      const snapshot: Snapshot = {
-        kcal: Math.round(kcal),
-        proteinG: round1(protein),
-        fatG: round1(fat),
-        carbsG: round1(carbs),
-        ...sumTrackedStrict(countedNutrients),
-      };
+      const rawSnapshot: Snapshot = assertFiniteSnapshot({
+        kcal,
+        proteinG: protein,
+        fatG: fat,
+        carbsG: carbs,
+        ...sumTrackedStrictRaw(countedNutrients),
+      });
+      const snapshot: Snapshot = assertFiniteSnapshot(roundSnapshot(rawSnapshot));
       const usedList = [...usedFoods.values()];
       const basis: NutrientBasis = {
         source: "dish",
@@ -2817,6 +3081,10 @@ export const Actions = {
         decomposition: null,
         ...confidenceMeta(usedList, snapshot),
         ...(hasUnmatchedParts ? { hasUnmatchedParts: true } : {}),
+      };
+      const raw: RawNutrientBasis = {
+        quantity: totalGrams,
+        values: encodeRawValues(rawSnapshot),
       };
       const inserted = await db
         .insert(schema.mealLogs)
@@ -2829,7 +3097,7 @@ export const Actions = {
           unit: "g",
           eatingOut: args.eatingOut ? 1 : 0,
           assistNote: stringifyStoredJson(note),
-          nutrientBasis: basisJson(basis),
+          nutrientBasis: basisJson(basis, raw),
           ...snapshot,
         })
         .returning();
@@ -2907,7 +3175,9 @@ export const Actions = {
       if (args.date != null) patch.date = args.date;
       if (args.slot != null) patch.slot = args.slot;
       if (args.eatingOut != null) patch.eatingOut = args.eatingOut ? 1 : 0;
-      let basis = parseNutrientBasis(row.nutrientBasis);
+      const stored = parseStoredNutrientBasis(row.nutrientBasis);
+      let basis = stored?.basis ?? null;
+      let raw = stored?.raw ?? null;
       const current: Snapshot = {
         kcal: row.kcal,
         proteinG: row.proteinG,
@@ -2917,43 +3187,105 @@ export const Actions = {
         ...microsOf(row),
       };
       let next: Snapshot = current;
+      const targetQuantity = args.quantity ?? row.quantity;
       if (args.quantity != null && args.quantity !== row.quantity) {
         const k = args.quantity / row.quantity;
         if (!Number.isFinite(k) || k <= 0) {
           throw new Error("量の換算結果が不正です");
         }
         patch.quantity = args.quantity;
-        next = assertFiniteSnapshot({
-          kcal: Math.round(row.kcal * k),
-          proteinG: round1(row.proteinG * k),
-          fatG: round1(row.fatG * k),
-          carbsG: round1(row.carbsG * k),
-          saltG: row.saltG == null ? null : round2(row.saltG * k),
-          ...scaleMicros(microsOf(row), k),
-        });
-        const d = basis?.decomposition;
-        if (basis && d) {
-          const scale = (pair: { own: number; decomposition: number }, r: (n: number) => number) => ({
-            own: r(pair.own * k),
-            decomposition: r(pair.decomposition * k),
-          });
-          basis = {
-            ...basis,
-            decomposition: {
-              ...d,
-              parts: d.parts.map((p) => ({
-                ...p,
-                grams: p.grams == null ? null : round1(p.grams * k),
-              })),
-              check: {
-                ...d.check,
-                kcal: scale(d.check.kcal, Math.round),
-                proteinG: scale(d.check.proteinG, round1),
-                fatG: scale(d.check.fatG, round1),
-                carbsG: scale(d.check.carbsG, round1),
+        if (basis && raw) {
+          const ownK = rawScaleMultiplier(raw, args.quantity);
+          if (!Number.isFinite(ownK) || ownK <= 0) {
+            throw new Error("量の換算結果が不正です");
+          }
+          const scaledRaw = scaleRawSnapshot(decodeRawValues(raw.values), ownK);
+          const ownScaledRounded = assertFiniteSnapshot(roundSnapshot(scaledRaw));
+          if (basis.decomposition && raw.decomposition) {
+            const decK = args.quantity / raw.decomposition.refQuantity;
+            if (!Number.isFinite(decK) || decK <= 0) {
+              throw new Error("量の換算結果が不正です");
+            }
+            for (const key of basis.decomposed as TrackedKey[]) {
+              const v = raw.decomposition.values[key];
+              if (scaledRaw[key] == null && v != null) {
+                scaledRaw[key] = v * decK;
+              }
+            }
+            next = assertFiniteSnapshot(roundSnapshot(scaledRaw));
+            const rd = raw.decomposition;
+            const d = basis.decomposition;
+            const scaleCheck = (
+              ownRounded: number,
+              decRaw: number,
+              r: (n: number) => number,
+            ) => {
+              const scaledDec = decRaw * decK;
+              if (!Number.isFinite(scaledDec)) {
+                throw new Error("量の換算結果が不正です");
+              }
+              return { own: ownRounded, decomposition: r(scaledDec) };
+            };
+            const scaledParts = d.parts.map((p, i) => {
+              const g = rd.partGrams[i];
+              if (g == null) return { ...p, grams: null };
+              const scaledG = g * decK;
+              if (!Number.isFinite(scaledG)) {
+                throw new Error("量の換算結果が不正です");
+              }
+              return { ...p, grams: round1(scaledG) };
+            });
+            basis = {
+              ...basis,
+              decomposition: {
+                ...d,
+                parts: scaledParts,
+                check: {
+                  ...d.check,
+                  kcal: scaleCheck(ownScaledRounded.kcal, rd.checkDecomposition.kcal, Math.round),
+                  proteinG: scaleCheck(ownScaledRounded.proteinG, rd.checkDecomposition.proteinG, round1),
+                  fatG: scaleCheck(ownScaledRounded.fatG, rd.checkDecomposition.fatG, round1),
+                  carbsG: scaleCheck(ownScaledRounded.carbsG, rd.checkDecomposition.carbsG, round1),
+                },
               },
-            },
-          };
+            };
+          } else {
+            next = ownScaledRounded;
+          }
+        } else {
+          // Fallback for legacy logs saved without an unrounded basis snapshot.
+          next = assertFiniteSnapshot({
+            kcal: Math.round(row.kcal * k),
+            proteinG: round1(row.proteinG * k),
+            fatG: round1(row.fatG * k),
+            carbsG: round1(row.carbsG * k),
+            saltG: row.saltG == null ? null : round2(row.saltG * k),
+            ...scaleMicros(microsOf(row), k),
+          });
+          const d = basis?.decomposition;
+          if (basis && d) {
+            const scale = (pair: { own: number; decomposition: number }, r: (n: number) => number) => ({
+              own: r(pair.own * k),
+              decomposition: r(pair.decomposition * k),
+            });
+            basis = {
+              ...basis,
+              decomposition: {
+                ...d,
+                parts: d.parts.map((p) => ({
+                  ...p,
+                  grams: p.grams == null ? null : round1(p.grams * k),
+                })),
+                check: {
+                  ...d.check,
+                  kcal: scale(d.check.kcal, Math.round),
+                  proteinG: scale(d.check.proteinG, round1),
+                  fatG: scale(d.check.fatG, round1),
+                  carbsG: scale(d.check.carbsG, round1),
+                },
+              },
+            };
+          }
         }
       }
       if (args.decomposition) {
@@ -2975,9 +3307,26 @@ export const Actions = {
           };
         }
         // Back to the food's own values, then refill from the new parts.
-        const own: Snapshot = { ...next };
-        for (const k of basis.decomposed) own[k] = null;
-        const applied = await applyDecomposition(db, own, args.decomposition, null);
+        let rawOwn: Snapshot;
+        if (raw) {
+          const ownK = rawScaleMultiplier(raw, targetQuantity);
+          if (!Number.isFinite(ownK) || ownK <= 0) {
+            throw new Error("量の換算結果が不正です");
+          }
+          rawOwn = assertFiniteSnapshot(
+            scaleRawSnapshot(decodeRawValues(raw.values), ownK),
+          );
+        } else {
+          rawOwn = { ...next };
+          for (const k of basis.decomposed) rawOwn[k] = null;
+        }
+        const applied = await applyDecomposition(
+          db,
+          rawOwn,
+          args.decomposition,
+          null,
+          targetQuantity,
+        );
         next = applied.snapshot;
         const previous = new Set<TrackedKey>(basis.decomposed);
         basis = {
@@ -2992,10 +3341,17 @@ export const Actions = {
           decomposed: applied.decomposed,
           decomposition: applied.decomposition,
         };
+        raw = raw
+          ? { ...raw, decomposition: applied.rawDecomposition }
+          : {
+              quantity: targetQuantity,
+              values: encodeRawValues(rawOwn),
+              decomposition: applied.rawDecomposition,
+            };
       }
       if (next !== current) Object.assign(patch, next);
       if (basis && (patch.quantity != null || args.decomposition)) {
-        patch.nutrientBasis = basisJson(basis);
+        patch.nutrientBasis = basisJson(basis, raw);
       }
       if (Object.keys(patch).length === 0) {
         return { entry: toLogOut(row), before: toLogOut(row) };
