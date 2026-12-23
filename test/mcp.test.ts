@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { beforeAll, describe, expect, it } from "vitest";
-import { isRealDate, MIN_UNIT_GRAMS } from "../server/src/actions";
+import { Actions, isRealDate, LOG_MEAL_DEDUP_WINDOW_MS, MIN_UNIT_GRAMS } from "../server/src/actions";
 import {
   LEGAL_REVISION_NOTICE,
   profileLegalNotice,
@@ -485,6 +485,8 @@ describe("OAuth + MCP", () => {
     const tools = json.result.tools as Array<{ name: string; description?: string }>;
     const createFood = tools.find((t) => t.name === "create_food");
     expect(createFood?.description).toContain("食べた量も分かっているときは確認を挟まずそのまま log_meal で記録");
+    expect(createFood?.description).toContain("市販品を登録する前に");
+    expect(createFood?.description).toContain("search_foods / resolve_foods");
     const weekly = tools.find((t) => t.name === "get_weekly_summary");
     expect(weekly?.description).toContain("日曜始まり");
     expect(weekly?.description).toContain('confidence が "low" の栄養素は不足の判定・サジェストに使わない');
@@ -2314,6 +2316,332 @@ describe("write-only OAuth grant redaction", () => {
     expect(denied.text).toContain("read");
   });
 });
+
+describe("duplicate registration and rapid retry guards", () => {
+  async function callTool<T = Record<string, unknown>>(
+    userName: string,
+    name: string,
+    args: unknown,
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "dedup-test",
+          audience: "https://gomameshi.app/mcp",
+          scope: ["read", "write"],
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const json = res.headers.get("content-type")?.includes("text/event-stream")
+        ? body
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+            .find((m) => "result" in m || "error" in m)
+        : (JSON.parse(body) as Record<string, unknown>);
+      const result = (json as { result: { content: Array<{ text: string }>; isError?: boolean } })
+        .result;
+      const text = result.content[0]!.text;
+      return {
+        isError: result.isError === true,
+        text,
+        data: (result.isError ? null : JSON.parse(text)) as T | null,
+      };
+    });
+  }
+
+  async function sqlIn<T>(userName: string, query: string, ...binds: unknown[]): Promise<T[]> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql.exec(query, ...binds).toArray() as T[],
+    );
+  }
+
+  it("deduplicates new user foods in upsertFood by normalized name, basisType, and kcal/PFC", async () => {
+    const user = "dedup-food-user";
+    const base = {
+      name: "テスト プロテイン（Cocoa）",
+      basisType: "serving" as const,
+      basisLabel: "1食（30g）あたり",
+      kcal: 120,
+      proteinG: 20,
+      fatG: 2,
+      carbsG: 5,
+      saltG: 0.3,
+      source: "label" as const,
+      defaultAmount: 1,
+      defaultUnit: "食",
+    };
+
+    const first = await callTool<{ id: number }>(user, "create_food", base);
+    expect(first.isError, first.text).toBe(false);
+    const firstId = first.data!.id;
+
+    // Matching normalized name (whitespace/full-width space/parens/case), basisType, kcal/PFC
+    // returns existing id even when secondary fields differ.
+    const dup = await callTool<{ id: number }>(user, "create_food", {
+      ...base,
+      name: "テスト　プロテイン(cocoa)",
+      basisLabel: "1袋あたり",
+      saltG: 0.4,
+      source: "manual",
+    });
+    expect(dup.isError, dup.text).toBe(false);
+    expect(dup.data!.id).toBe(firstId);
+
+    // Concurrent duplicate creates resolve to a single row.
+    const [raceA, raceB] = await Promise.all([
+      callTool<{ id: number }>(user, "create_food", {
+        ...base,
+        name: "テストプロテイン（cocoa）",
+      }),
+      callTool<{ id: number }>(user, "create_food", {
+        ...base,
+        name: "テストプロテイン(COCOA)",
+      }),
+    ]);
+    expect(raceA.data!.id).toBe(firstId);
+    expect(raceB.data!.id).toBe(firstId);
+
+    // Different basisType or macro creates a distinct food.
+    const diffBasis = await callTool<{ id: number }>(user, "create_food", {
+      ...base,
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+    });
+    const diffMacro = await callTool<{ id: number }>(user, "create_food", {
+      ...base,
+      kcal: 121,
+    });
+    expect(diffBasis.data!.id).not.toBe(firstId);
+    expect(diffMacro.data!.id).not.toBe(firstId);
+
+    // Updating an existing food with id still works.
+    const updated = await callTool<{ id: number }>(user, "update_food", {
+      ...base,
+      id: firstId,
+      kcal: 125,
+    });
+    expect(updated.isError, updated.text).toBe(false);
+    expect(updated.data!.id).toBe(firstId);
+
+    // Names that normalize to empty string do not falsely collide.
+    const emptyNormA = await callTool<{ id: number }>(user, "create_food", {
+      ...base,
+      name: "（）",
+      kcal: 99,
+    });
+    const emptyNormB = await callTool<{ id: number }>(user, "create_food", {
+      ...base,
+      name: "   ",
+      kcal: 99,
+    });
+    expect(emptyNormA.data!.id).not.toBe(emptyNormB.data!.id);
+
+    // Recreating after soft-delete inserts a new row.
+    const del = await callTool(user, "delete_food", { id: diffMacro.data!.id });
+    expect(del.isError, del.text).toBe(false);
+    const recreated = await callTool<{ id: number }>(user, "create_food", {
+      ...base,
+      kcal: 121,
+    });
+    expect(recreated.data!.id).not.toBe(diffMacro.data!.id);
+
+    const liveRows = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM foods WHERE deleted_at IS NULL",
+    );
+    expect(liveRows[0]!.n).toBe(5);
+  });
+
+  it("deduplicates logMeal retries within 10 seconds and inserts again after 10 seconds", async () => {
+    const user = "dedup-meal-user";
+    const today = todayJst();
+    const yesterday = shift(today, -1);
+
+    const first = await callTool<{
+      entries: Array<{ id: number; kcal: number }>;
+      meal: { kcal: number };
+      day: { kcal: number; entryCount: number };
+    }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    expect(first.isError, first.text).toBe(false);
+    const firstId = first.data!.entries[0]!.id;
+
+    // Immediate retry (simulating 0.3s rapid retry) returns existing entry and skips use bump.
+    const retry = await callTool<{
+      entries: Array<{ id: number; kcal: number }>;
+      meal: { kcal: number };
+      day: { kcal: number };
+    }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    expect(retry.isError, retry.text).toBe(false);
+    expect(retry.data!.entries).toHaveLength(1);
+    expect(retry.data!.entries[0]!.id).toBe(firstId);
+    expect(retry.data!.day.kcal).toBe(first.data!.day.kcal);
+    const lunchCount = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE date = ? AND slot = 'lunch' AND deleted_at IS NULL",
+      today,
+    );
+    expect(lunchCount[0]!.n).toBe(1);
+
+    // Direct action call explicitly exposes deduped: true.
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    const directDedup = await runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      return Actions.logMeal.handler(
+        {
+          db: () => db as never,
+          invalidateQueries: () => {},
+        },
+        {
+          date: today,
+          slot: "lunch",
+          foodId: RICE_ID,
+          quantity: 150,
+          unit: "g",
+        },
+      );
+    });
+    expect(directDedup.deduped).toBe(true);
+    expect(directDedup.entry.id).toBe(firstId);
+
+    const usageAfterRetry = await sqlIn<{ use_count: number }>(
+      user,
+      "SELECT use_count FROM catalog_food_usage WHERE food_id = ?",
+      RICE_ID,
+    );
+    expect(usageAfterRetry[0]!.use_count).toBe(1);
+
+    // Concurrent calls for the same key create only one row.
+    const [raceA, raceB] = await Promise.all([
+      callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+        date: today,
+        slot: "dinner",
+        items: [{ type: "food", foodId: RICE_ID, quantity: 100, unit: "g" }],
+      }),
+      callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+        date: today,
+        slot: "dinner",
+        items: [{ type: "food", foodId: RICE_ID, quantity: 100, unit: "g" }],
+      }),
+    ]);
+    expect(raceA.data!.entries[0]!.id).toBe(raceB.data!.entries[0]!.id);
+    const dinnerCount = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE date = ? AND slot = 'dinner' AND deleted_at IS NULL",
+      today,
+    );
+    expect(dinnerCount[0]!.n).toBe(1);
+
+    // Duplicate identical item inside a single log_meal call is not double-counted in meal or day.
+    const batchedDup = await callTool<{
+      entries: Array<{ id: number; kcal: number }>;
+      meal: { kcal: number };
+      day: { kcal: number };
+    }>(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [
+        { type: "food", foodId: RICE_ID, quantity: 50, unit: "g" },
+        { type: "food", foodId: RICE_ID, quantity: 50, unit: "g" },
+      ],
+    });
+    expect(batchedDup.isError, batchedDup.text).toBe(false);
+    expect(batchedDup.data!.entries).toHaveLength(1);
+    expect(batchedDup.data!.meal.kcal).toBe(batchedDup.data!.entries[0]!.kcal);
+    const snackCount = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE date = ? AND slot = 'snack' AND deleted_at IS NULL",
+      today,
+    );
+    expect(snackCount[0]!.n).toBe(1);
+
+    // Boundary: still within 10s (9s old) -> deduped.
+    await sqlIn(
+      user,
+      "UPDATE meal_logs SET created_at = ? WHERE id = ?",
+      Date.now() - (LOG_MEAL_DEDUP_WINDOW_MS - 1_000),
+      firstId,
+    );
+    const withinWindow = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    expect(withinWindow.data!.entries[0]!.id).toBe(firstId);
+
+    // Boundary: past 10s (> 10s old) -> inserts a new row.
+    await sqlIn(
+      user,
+      "UPDATE meal_logs SET created_at = ? WHERE id = ?",
+      Date.now() - (LOG_MEAL_DEDUP_WINDOW_MS + 1),
+      firstId,
+    );
+    const afterWindow = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    expect(afterWindow.isError, afterWindow.text).toBe(false);
+    expect(afterWindow.data!.entries[0]!.id).not.toBe(firstId);
+
+    // Different date or quantity within 10s inserts normally.
+    const diffDate = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: yesterday,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    const diffQty = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 160, unit: "g" }],
+    });
+    expect(diffDate.data!.entries[0]!.id).not.toBe(afterWindow.data!.entries[0]!.id);
+    expect(diffQty.data!.entries[0]!.id).not.toBe(afterWindow.data!.entries[0]!.id);
+
+    // Soft-deleted log within 10s does not block re-logging.
+    const delRes = await callTool(user, "delete_meal_log", { id: diffQty.data!.entries[0]!.id });
+    expect(delRes.isError, delRes.text).toBe(false);
+    const relogAfterDelete = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 160, unit: "g" }],
+    });
+    expect(relogAfterDelete.data!.entries[0]!.id).not.toBe(diffQty.data!.entries[0]!.id);
+  });
+});
+
 
 
 
