@@ -461,6 +461,7 @@ describe("OAuth + MCP", () => {
     expect(names).toEqual(
       expect.arrayContaining([
         "get_daily_summaries",
+        "get_weekly_summary",
         "list_meal_logs",
         "search_foods",
         "resolve_foods",
@@ -481,10 +482,12 @@ describe("OAuth + MCP", () => {
       ]),
     );
     expect(names).not.toContain("import_food_table");
-    const createFood = (json.result.tools as Array<{ name: string; description?: string }>).find(
-      (t) => t.name === "create_food",
-    );
+    const tools = json.result.tools as Array<{ name: string; description?: string }>;
+    const createFood = tools.find((t) => t.name === "create_food");
     expect(createFood?.description).toContain("食べた量も分かっているときは確認を挟まずそのまま log_meal で記録");
+    const weekly = tools.find((t) => t.name === "get_weekly_summary");
+    expect(weekly?.description).toContain("日曜始まり");
+    expect(weekly?.description).toContain('confidence が "low" の栄養素は不足の判定・サジェストに使わない');
   });
 
   it("records, edits, soft-deletes and audits a meal", async () => {

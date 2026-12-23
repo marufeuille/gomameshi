@@ -157,6 +157,9 @@ function shapeDailySummary(
       missing: filterCounts(summary.coverage.missing, selected),
       estimated: filterCounts(summary.coverage.estimated, selected),
       lowConfidence: filterCounts(summary.coverage.lowConfidence, selected),
+      coverageRatio: filterCounts(summary.coverage.coverageRatio, selected),
+      estimatedRatio: filterCounts(summary.coverage.estimatedRatio, selected),
+      lowConfidenceRatio: filterCounts(summary.coverage.lowConfidenceRatio, selected),
     },
   };
 }
@@ -676,8 +679,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           NUTRIENT_OMISSION_NOTE,
           "目標まわり（target・nutrientTargets・nutrientRemaining・nutrientAverages）は nutrients で絞らずそのまま返す。",
           "食塩・糖質・微量栄養素の目標がある日は nutrientTargets と日ごとの残り（nutrientRemaining: min/max ごとの「目標 − 摂取」。マイナスは超過、値が無いときは null）を返す。期間が7日以上で endDate 時点の栄養素目標があるときは、末尾7日間の「値がそろった日（missing が 0）」だけの平均（nutrientAverages）も返す。",
-          "食塩と微量栄養素の合計は、値が分かる品目だけの合計（ただし dish / recipe で計算対象の部品・材料のうち1つでも値が無い栄養素は部分合計にせず不明 null になり、coverage.missing に数えられる。だし・水などの excluded 部品は数えない）。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。coverage も nutrients で選んだ項目だけ返す（糖質 sugarG の欠損は fiberG を含めて見る）。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。hasIncomplete / incompleteCount は未対応・不明な部品・材料（unmatched / unknown）を含むためエネルギー・PFC を含め合計が不完全な記録の有無と件数。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値・類似品や不完全な記録（hasIncomplete が true のとき）を含むことを添える。",
-          "不足かどうかは1日では判断しない。値がそろった日（missing が 0 か少ない日）の週平均で見る。本人の目標が食事摂取基準と違っていても、聞かれない限り注意・比較しない。栄養素の定義は get_nutrient_definitions。",
+          "食塩と微量栄養素の合計は、値が分かる品目だけの合計（ただし dish / recipe で計算対象の部品・材料のうち1つでも値が無い栄養素は部分合計にせず不明 null になり、coverage.missing に数えられる。だし・水などの excluded 部品は数えない）。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。あわせてその日の記録総エネルギーに対する比率（coverage.coverageRatio = 値あり品目の kcal 合計 ÷ その日の総 kcal、総 kcal 0 の日は 0）と、値あり品目のエネルギーに占める推定・類似品由来の割合（coverage.estimatedRatio / coverage.lowConfidenceRatio、0 の項目は省略）を返す。coverage も nutrients で選んだ項目だけ返す（糖質 sugarG の欠損は fiberG を含めて見る）。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。hasIncomplete / incompleteCount は未対応・不明な部品・材料（unmatched / unknown）を含むためエネルギー・PFC を含め合計が不完全な記録の有無と件数。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値・類似品や不完全な記録（hasIncomplete が true のとき）を含むことを添える。",
+          "不足かどうかは1日では判断しない。週次の平均と確信度を見るときは get_weekly_summary を使う。本人の目標が食事摂取基準と違っていても、聞かれない限り注意・比較しない。栄養素の定義は get_nutrient_definitions。",
         ].join("\n"),
       inputSchema: z.object({
         startDate: dateStr,
@@ -761,6 +764,36 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           };
         }
         return { summaries: mapped };
+      }),
+  );
+
+  server.registerTool(
+    "get_weekly_summary",
+    {
+      title: "週ごとの合計と確信度",
+      description: [
+        "startDate から最大7日間の週次集計を返す（JST の今日より未来の日は除外）。週次レポートの基準では日曜始まりの日付を startDate に渡す。",
+        '既定ではエネルギー・PFC の平均（averages）と食塩（nutrients.saltG）のみ返す。糖質（sugarG）や微量栄養素が必要なら nutrients にキー配列または "all" を渡す。',
+        "averages は記録のある日（loggedDays）だけのエネルギー・PFC 平均（記録が無ければ null）。",
+        "nutrients の各栄養素は { average, validDays, estimatedRatio, lowConfidenceRatio, confidence, topMissingFoods } を返す。validDays は1日のエネルギーカバー率（値あり品目の kcal 合計 ÷ その日の総 kcal、総 kcal 0 の日は 0）が 80%（0.8）以上の日数。average は validDays だけの1日合計の平均（validDays が 0 なら null）。estimatedRatio / lowConfidenceRatio は validDays の値あり品目エネルギーに占める推定値 / 類似品由来の低確信度値の割合。confidence は validDays >= 5 かつ estimatedRatio < 0.5 かつ lowConfidenceRatio <= 0.5 なら high、validDays >= 3 なら medium、それ未満は low。topMissingFoods は期間内でその栄養素が欠けている主な品目をエネルギー寄与順に最大5件返す（糖質 sugarG のカバー率・欠損品目は fiberG を基準に算出）。",
+        "incompleteDays は未対応・不明な部品・材料（unmatched / unknown）を含む記録がある日数。lowConfidenceDays は類似品由来の記録を含む日数。",
+        "重要: confidence が \"low\" の栄養素は不足の判定・サジェストに使わないこと。不足傾向として断定せず、値が欠けていること（必要なら topMissingFoods）だけを添える。本人の目標が食事摂取基準と違っていても、聞かれない限り注意・比較しない。栄養素の定義は get_nutrient_definitions。",
+      ].join("\n"),
+      inputSchema: z.object({
+        startDate: dateStr.describe("週の開始日 YYYY-MM-DD（JST。日曜始まり）"),
+        nutrients: nutrientsParam,
+      }),
+      annotations: readOnly,
+    },
+    (args) =>
+      read(async () => {
+        const selected = resolveNutrientSelection(args.nutrients);
+        const weekly = await call("getWeeklySummary", { startDate: args.startDate });
+        const nutrients: Record<string, (typeof weekly.nutrients)[string]> = {};
+        for (const [k, v] of Object.entries(weekly.nutrients)) {
+          if (hasSelectedNutrient(selected, k)) nutrients[k] = v;
+        }
+        return { ...weekly, nutrients };
       }),
   );
 
