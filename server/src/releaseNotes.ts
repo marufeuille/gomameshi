@@ -51,6 +51,26 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-23-4",
+    title: "週次の読み取り（get_weekly_summary）と、日ごとのエネルギー比カバー率を追加しました",
+    scope: "all",
+    announce: true,
+    items: [
+      {
+        kind: "added",
+        text: "週の開始日から最大7日間（JST の今日より未来の日は除外）を集計する get_weekly_summary を追加しました。記録日のエネルギー・PFC 平均に加え、栄養素ごとの有効日数・7日平均・推定/類似品の割合・確信度（high / medium / low）・値が欠けている主な品目（上位5件）を返します。",
+      },
+      {
+        kind: "added",
+        text: "get_daily_summaries の coverage に、その日に記録した総エネルギーに対するカバー率（coverageRatio）と、値あり品目に占める推定・類似品由来のエネルギー割合（estimatedRatio / lowConfidenceRatio）を追加しました（品目数の missing / estimated / lowConfidence はそのまま残ります）。",
+      },
+      {
+        kind: "improved",
+        text: "get_weekly_summary の説明に、確信度が low の栄養素は不足の判定・提案（サジェスト）に使わず欠けている品目を添えるだけにする方針を明記しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-23-3",
     title: "update_meal_log で量を直したとき、記録時の丸める前の基準値から計算し直すようにしました",
     scope: "all",

@@ -25,6 +25,7 @@ import {
   MICRO_ROUND,
   NUTRIENT_TARGET_KEYS,
   NUTRIENT_TARGET_MAX,
+  NUTRIENT_TARGET_ROUND,
   TRACKED_KEYS,
   isTrackedKey,
   sugarOf,
@@ -46,6 +47,7 @@ type LogRow = typeof schema.mealLogs.$inferSelect;
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 const round2 = (n: number) => Math.round(n * 100) / 100;
+const round4 = (n: number) => Math.round(n * 10000) / 10000;
 
 // Citation URLs are rendered as <a href> in the client, so a bare
 // z.string().url() is not enough: it happily accepts javascript: /
@@ -1033,6 +1035,14 @@ function toLogOut(row: LogRow): z.infer<typeof logOut> {
 
 const countsZod = z.record(z.string(), z.number());
 
+// Weekly confidence thresholds (initial defaults; tune after multi-week usage).
+export const WEEKLY_DAY_COVERAGE_THRESHOLD = 0.8;
+export const WEEKLY_HIGH_VALID_DAYS = 5;
+export const WEEKLY_MEDIUM_VALID_DAYS = 3;
+export const WEEKLY_HIGH_ESTIMATED_RATIO_MAX = 0.5;
+export const WEEKLY_HIGH_LOW_CONFIDENCE_RATIO_MAX = 0.5;
+export const WEEKLY_TOP_MISSING_FOODS_LIMIT = 5;
+
 const daySummaryOut = z.object({
   date: z.string(),
   logged: z.boolean(),
@@ -1048,10 +1058,17 @@ const daySummaryOut = z.object({
   // have NO value for it (missing) and how many of the values are
   // estimates (estimated). A key absent from a map counts 0, so a total
   // stands for every entry exactly when the key is absent from missing.
+  // Energy-weighted ratios use that day's logged energy (never a target):
+  // coverageRatio = knownKcal / totalKcal (0 when totalKcal is 0),
+  // estimatedRatio = estimatedKcal / knownKcal (omitted when 0),
+  // lowConfidenceRatio = lowConfidenceKcal / knownKcal (omitted when 0).
   coverage: z.object({
     missing: countsZod,
     estimated: countsZod,
     lowConfidence: countsZod,
+    coverageRatio: countsZod,
+    estimatedRatio: countsZod,
+    lowConfidenceRatio: countsZod,
   }),
   // 外食フラグ情報： whether the day contains any eating-out entry, and how
   // many. The dashboard syncs these to mark days whose record includes an
@@ -1067,7 +1084,69 @@ const daySummaryOut = z.object({
 
 type DaySummary = z.infer<typeof daySummaryOut>;
 
-function summarize(date: string, rows: LogRow[]): DaySummary {
+const weeklyConfidenceEnum = z.enum(["high", "medium", "low"]);
+type WeeklyConfidence = z.infer<typeof weeklyConfidenceEnum>;
+
+const topMissingFoodOut = z.object({
+  foodId: z.number().nullable(),
+  foodName: z.string(),
+  missingKcal: z.number(),
+  missingCount: z.number(),
+});
+
+const weeklyNutrientOut = z.object({
+  average: z.number().nullable(),
+  validDays: z.number(),
+  estimatedRatio: z.number(),
+  lowConfidenceRatio: z.number(),
+  confidence: weeklyConfidenceEnum,
+  topMissingFoods: z.array(topMissingFoodOut),
+});
+
+const weeklySummaryOut = z.object({
+  startDate: z.string(),
+  endDate: z.string().nullable(),
+  dayCount: z.number(),
+  loggedDays: z.number(),
+  excludedFutureDays: z.number(),
+  incompleteDays: z.number(),
+  lowConfidenceDays: z.number(),
+  thresholds: z.object({
+    dayCoverageMin: z.number(),
+    highValidDays: z.number(),
+    mediumValidDays: z.number(),
+    highEstimatedRatioMax: z.number(),
+    lowConfidenceRatioMax: z.number(),
+    topMissingFoodsLimit: z.number(),
+  }),
+  averages: z.object({
+    kcal: z.number().nullable(),
+    proteinG: z.number().nullable(),
+    fatG: z.number().nullable(),
+    carbsG: z.number().nullable(),
+  }),
+  nutrients: z.record(z.string(), weeklyNutrientOut),
+});
+
+type DayAccumulated = {
+  summary: DaySummary;
+  kcalRaw: number;
+  proteinRaw: number;
+  fatRaw: number;
+  carbsRaw: number;
+  nutrientRaw: Record<NutrientTargetKey, number>;
+  knownKcal: Record<TrackedKey, number>;
+  estimatedKcal: Record<TrackedKey, number>;
+  lowConfidenceKcal: Record<TrackedKey, number>;
+};
+
+function zeroTrackedMap(): Record<TrackedKey, number> {
+  const out = {} as Record<TrackedKey, number>;
+  for (const k of TRACKED_KEYS) out[k] = 0;
+  return out;
+}
+
+function accumulateDay(date: string, rows: LogRow[]): DayAccumulated {
   let kcal = 0,
     p = 0,
     f = 0,
@@ -1082,54 +1161,131 @@ function summarize(date: string, rows: LogRow[]): DaySummary {
   const missing: Record<string, number> = {};
   const estimated: Record<string, number> = {};
   const lowConfidence: Record<string, number> = {};
+  const knownKcal = zeroTrackedMap();
+  const estimatedKcal = zeroTrackedMap();
+  const lowConfidenceKcal = zeroTrackedMap();
+  const nutrientRaw = Object.fromEntries(
+    NUTRIENT_TARGET_KEYS.map((k) => [k, 0]),
+  ) as Record<NutrientTargetKey, number>;
+
   for (const r of rows) {
-    kcal += r.kcal;
+    const rKcal = r.kcal;
+    kcal += rKcal;
     p += r.proteinG;
     f += r.fatG;
     c += r.carbsG;
     if (r.saltG != null) {
       salt += r.saltG;
       hasSalt = true;
+      nutrientRaw.saltG += r.saltG;
+    }
+    for (const k of MICRO_KEYS) {
+      const v = r[k];
+      if (v != null) nutrientRaw[k] += v;
     }
     const s = sugarOf(r.carbsG, r.fiberG);
     if (s != null) {
       sugar += s;
       hasSugar = true;
+      nutrientRaw.sugarG += s;
     }
     for (const k of TRACKED_KEYS) {
-      if (r[k] == null) missing[k] = (missing[k] ?? 0) + 1;
+      if (r[k] == null) {
+        missing[k] = (missing[k] ?? 0) + 1;
+      } else {
+        knownKcal[k] += rKcal;
+      }
     }
     const basis = parseNutrientBasis(r.nutrientBasis);
     for (const k of basis ? knownTracked(basis.estimated, r) : []) {
       estimated[k] = (estimated[k] ?? 0) + 1;
+      estimatedKcal[k] += rKcal;
     }
     if (basis?.confidence === "low") lowConfidenceCount += 1;
     if (basis?.hasUnmatchedParts) incompleteCount += 1;
     for (const k of basis?.lowConfidence ? knownTracked(basis.lowConfidence, r) : []) {
       lowConfidence[k] = (lowConfidence[k] ?? 0) + 1;
+      lowConfidenceKcal[k] += rKcal;
     }
     if (r.eatingOut === 1) eatingOutCount += 1;
   }
+
+  const coverageRatio: Record<string, number> = {};
+  const estimatedRatio: Record<string, number> = {};
+  const lowConfidenceRatio: Record<string, number> = {};
+  if (rows.length > 0) {
+    for (const k of TRACKED_KEYS) {
+      coverageRatio[k] = kcal > 0 ? round4(knownKcal[k] / kcal) : 0;
+      if (knownKcal[k] > 0) {
+        const er = round4(estimatedKcal[k] / knownKcal[k]);
+        if (er > 0) estimatedRatio[k] = er;
+        const lr = round4(lowConfidenceKcal[k] / knownKcal[k]);
+        if (lr > 0) lowConfidenceRatio[k] = lr;
+      }
+    }
+  }
+
   return {
-    date,
-    logged: rows.length > 0,
-    entryCount: rows.length,
-    kcal: Math.round(kcal),
-    proteinG: round1(p),
-    fatG: round1(f),
-    carbsG: round1(c),
-    saltG: hasSalt ? round2(salt) : null,
-    // Micronutrient totals: known values summed, null when every entry
-    // is unknown for that nutrient (so "no data" never reads as 0).
-    ...sumMicros(rows.map((r) => microsOf(r))),
-    sugarG: hasSugar ? round1(sugar) : null,
-    coverage: { missing, estimated, lowConfidence },
-    hasEatingOut: eatingOutCount > 0,
-    eatingOutCount,
-    lowConfidenceCount,
-    hasIncomplete: incompleteCount > 0,
-    incompleteCount,
+    summary: {
+      date,
+      logged: rows.length > 0,
+      entryCount: rows.length,
+      kcal: Math.round(kcal),
+      proteinG: round1(p),
+      fatG: round1(f),
+      carbsG: round1(c),
+      saltG: hasSalt ? round2(salt) : null,
+      // Micronutrient totals: known values summed, null when every entry
+      // is unknown for that nutrient (so "no data" never reads as 0).
+      ...sumMicros(rows.map((r) => microsOf(r))),
+      sugarG: hasSugar ? round1(sugar) : null,
+      coverage: {
+        missing,
+        estimated,
+        lowConfidence,
+        coverageRatio,
+        estimatedRatio,
+        lowConfidenceRatio,
+      },
+      hasEatingOut: eatingOutCount > 0,
+      eatingOutCount,
+      lowConfidenceCount,
+      hasIncomplete: incompleteCount > 0,
+      incompleteCount,
+    },
+    kcalRaw: kcal,
+    proteinRaw: p,
+    fatRaw: f,
+    carbsRaw: c,
+    nutrientRaw,
+    knownKcal,
+    estimatedKcal,
+    lowConfidenceKcal,
   };
+}
+
+function summarize(date: string, rows: LogRow[]): DaySummary {
+  return accumulateDay(date, rows).summary;
+}
+
+function weeklyConfidence(
+  validDays: number,
+  knownKcal: number,
+  estimatedKcal: number,
+  lowConfidenceKcal: number,
+): WeeklyConfidence {
+  if (
+    validDays >= WEEKLY_HIGH_VALID_DAYS &&
+    knownKcal > 0 &&
+    estimatedKcal / knownKcal < WEEKLY_HIGH_ESTIMATED_RATIO_MAX &&
+    lowConfidenceKcal / knownKcal <= WEEKLY_HIGH_LOW_CONFIDENCE_RATIO_MAX
+  ) {
+    return "high";
+  }
+  if (validDays >= WEEKLY_MEDIUM_VALID_DAYS) {
+    return "medium";
+  }
+  return "low";
 }
 
 /** True when `date` is a real YYYY-MM-DD calendar date. */
@@ -3436,7 +3592,7 @@ export const Actions = {
 
   getDailySummaries: defineAction({
     description:
-      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, hasIncomplete / incompleteCount for entries containing unmatched/unknown parts or ingredients, and per-nutrient coverage (missing, estimated, lowConfidence). Days without logs return zeros with logged=false.",
+      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, hasIncomplete / incompleteCount for entries containing unmatched/unknown parts or ingredients, and per-nutrient coverage (item counts missing/estimated/lowConfidence plus energy-weighted coverageRatio/estimatedRatio/lowConfidenceRatio). Days without logs return zeros with logged=false.",
     request: z.object({ startDate: dateStr, endDate: dateStr }),
     response: z.object({ summaries: z.array(daySummaryOut) }),
     async handler(ctx, args) {
@@ -3469,6 +3625,169 @@ export const Actions = {
         summaries.push(summarize(date, byDate.get(date) ?? []));
       }
       return { summaries };
+    },
+  }),
+
+  getWeeklySummary: defineAction({
+    description:
+      "Returns a weekly summary for up to 7 days starting at startDate (excluding dates after today in Asia/Tokyo): logged-day energy/PFC averages, and per-nutrient valid-day averages, validDays (energy coverage >= 0.8), estimatedRatio, lowConfidenceRatio, confidence (high/medium/low), and topMissingFoods ranked by missing kcal contribution.",
+    request: z.object({ startDate: dateStr }),
+    response: weeklySummaryOut,
+    async handler(ctx, args) {
+      const today = todayJstStr();
+      const startDays = dateToDays(args.startDate);
+      const maxEndDate = daysToDate(startDays + 6);
+      const endDate = args.startDate > today ? null : maxEndDate > today ? today : maxEndDate;
+      const dayCount = endDate == null ? 0 : dateToDays(endDate) - startDays + 1;
+      const excludedFutureDays = 7 - dayCount;
+
+      const rows =
+        endDate == null
+          ? []
+          : await ctx
+              .db<typeof schema>()
+              .select()
+              .from(schema.mealLogs)
+              .where(
+                and(
+                  gte(schema.mealLogs.date, args.startDate),
+                  lte(schema.mealLogs.date, endDate),
+                  isNull(schema.mealLogs.deletedAt),
+                ),
+              )
+              .orderBy(asc(schema.mealLogs.id));
+
+      const byDate = new Map<string, LogRow[]>();
+      for (const r of rows) {
+        const list = byDate.get(r.date) ?? [];
+        list.push(r);
+        byDate.set(r.date, list);
+      }
+
+      const days: DayAccumulated[] = [];
+      if (endDate != null) {
+        const endDays = dateToDays(endDate);
+        for (let d = startDays; d <= endDays; d++) {
+          const date = daysToDate(d);
+          days.push(accumulateDay(date, byDate.get(date) ?? []));
+        }
+      }
+
+      const loggedDaysList = days.filter((d) => d.summary.logged);
+      const loggedDays = loggedDaysList.length;
+      const incompleteDays = loggedDaysList.filter((d) => d.summary.hasIncomplete).length;
+      const lowConfidenceDays = loggedDaysList.filter(
+        (d) => d.summary.lowConfidenceCount > 0,
+      ).length;
+
+      const sumKcal = loggedDaysList.reduce((acc, d) => acc + d.kcalRaw, 0);
+      const sumProtein = loggedDaysList.reduce((acc, d) => acc + d.proteinRaw, 0);
+      const sumFat = loggedDaysList.reduce((acc, d) => acc + d.fatRaw, 0);
+      const sumCarbs = loggedDaysList.reduce((acc, d) => acc + d.carbsRaw, 0);
+
+      // Missing foods aggregated once per TrackedKey across all logs in window.
+      const missingByTracked = new Map<
+        TrackedKey,
+        Map<string, { foodId: number | null; foodName: string; missingKcal: number; missingCount: number }>
+      >();
+      for (const k of TRACKED_KEYS) {
+        missingByTracked.set(k, new Map());
+      }
+      for (const r of rows) {
+        for (const k of TRACKED_KEYS) {
+          if (r[k] != null) continue;
+          const bucket = missingByTracked.get(k)!;
+          const groupKey = r.foodId != null ? `food:${r.foodId}` : `name:${r.foodName}`;
+          const prev = bucket.get(groupKey);
+          if (prev) {
+            prev.missingKcal += r.kcal;
+            prev.missingCount += 1;
+            prev.foodName = r.foodName;
+          } else {
+            bucket.set(groupKey, {
+              foodId: r.foodId,
+              foodName: r.foodName,
+              missingKcal: r.kcal,
+              missingCount: 1,
+            });
+          }
+        }
+      }
+
+      const nutrients: Record<string, z.infer<typeof weeklyNutrientOut>> = {};
+      for (const k of NUTRIENT_TARGET_KEYS) {
+        const covKey: TrackedKey = k === "sugarG" ? "fiberG" : k;
+        let sum = 0;
+        let validDays = 0;
+        let knownKcalValid = 0;
+        let estimatedKcalValid = 0;
+        let lowConfidenceKcalValid = 0;
+        for (const d of loggedDaysList) {
+          if (d.kcalRaw <= 0) continue;
+          if (d.knownKcal[covKey] / d.kcalRaw < WEEKLY_DAY_COVERAGE_THRESHOLD) continue;
+          validDays += 1;
+          sum += d.nutrientRaw[k];
+          knownKcalValid += d.knownKcal[covKey];
+          estimatedKcalValid += d.estimatedKcal[covKey];
+          lowConfidenceKcalValid += d.lowConfidenceKcal[covKey];
+        }
+        const estimatedRatio =
+          knownKcalValid > 0 ? round4(estimatedKcalValid / knownKcalValid) : 0;
+        const lowConfidenceRatio =
+          knownKcalValid > 0 ? round4(lowConfidenceKcalValid / knownKcalValid) : 0;
+        const topMissingFoods = [...missingByTracked.get(covKey)!.values()]
+          .sort(
+            (a, b) =>
+              b.missingKcal - a.missingKcal ||
+              b.missingCount - a.missingCount ||
+              (a.foodName < b.foodName ? -1 : a.foodName > b.foodName ? 1 : 0),
+          )
+          .slice(0, WEEKLY_TOP_MISSING_FOODS_LIMIT)
+          .map((item) => ({
+            foodId: item.foodId,
+            foodName: item.foodName,
+            missingKcal: Math.round(item.missingKcal),
+            missingCount: item.missingCount,
+          }));
+        nutrients[k] = {
+          average: validDays > 0 ? NUTRIENT_TARGET_ROUND[k](sum / validDays) : null,
+          validDays,
+          estimatedRatio,
+          lowConfidenceRatio,
+          confidence: weeklyConfidence(
+            validDays,
+            knownKcalValid,
+            estimatedKcalValid,
+            lowConfidenceKcalValid,
+          ),
+          topMissingFoods,
+        };
+      }
+
+      return {
+        startDate: args.startDate,
+        endDate,
+        dayCount,
+        loggedDays,
+        excludedFutureDays,
+        incompleteDays,
+        lowConfidenceDays,
+        thresholds: {
+          dayCoverageMin: WEEKLY_DAY_COVERAGE_THRESHOLD,
+          highValidDays: WEEKLY_HIGH_VALID_DAYS,
+          mediumValidDays: WEEKLY_MEDIUM_VALID_DAYS,
+          highEstimatedRatioMax: WEEKLY_HIGH_ESTIMATED_RATIO_MAX,
+          lowConfidenceRatioMax: WEEKLY_HIGH_LOW_CONFIDENCE_RATIO_MAX,
+          topMissingFoodsLimit: WEEKLY_TOP_MISSING_FOODS_LIMIT,
+        },
+        averages: {
+          kcal: loggedDays > 0 ? Math.round(sumKcal / loggedDays) : null,
+          proteinG: loggedDays > 0 ? round1(sumProtein / loggedDays) : null,
+          fatG: loggedDays > 0 ? round1(sumFat / loggedDays) : null,
+          carbsG: loggedDays > 0 ? round1(sumCarbs / loggedDays) : null,
+        },
+        nutrients,
+      };
     },
   }),
 

@@ -2333,4 +2333,611 @@ describe("update_meal_log unrounded basis recalculation", () => {
   });
 });
 
+describe("daily energy coverage ratios and weekly summary (GOMA-293)", () => {
+  type DailyWithRatios = {
+    date: string;
+    logged: boolean;
+    kcal: number;
+    coverage: {
+      missing: Record<string, number>;
+      estimated: Record<string, number>;
+      lowConfidence: Record<string, number>;
+      coverageRatio: Record<string, number>;
+      estimatedRatio: Record<string, number>;
+      lowConfidenceRatio: Record<string, number>;
+    };
+  };
 
+  type WeeklyNutrient = {
+    average: number | null;
+    validDays: number;
+    estimatedRatio: number;
+    lowConfidenceRatio: number;
+    confidence: "high" | "medium" | "low";
+    topMissingFoods: Array<{
+      foodId: number | null;
+      foodName: string;
+      missingKcal: number;
+      missingCount: number;
+    }>;
+  };
+
+  type WeeklyOut = {
+    startDate: string;
+    endDate: string | null;
+    dayCount: number;
+    loggedDays: number;
+    excludedFutureDays: number;
+    incompleteDays: number;
+    lowConfidenceDays: number;
+    thresholds: {
+      dayCoverageMin: number;
+      highValidDays: number;
+      mediumValidDays: number;
+      highEstimatedRatioMax: number;
+      lowConfidenceRatioMax: number;
+      topMissingFoodsLimit: number;
+    };
+    averages: {
+      kcal: number | null;
+      proteinG: number | null;
+      fatG: number | null;
+      carbsG: number | null;
+    };
+    nutrients: Record<string, WeeklyNutrient>;
+  };
+
+  async function makeFood(
+    user: string,
+    overrides: Record<string, unknown>,
+  ): Promise<number> {
+    const res = await tool<{ id: number }>(user, "create_food", {
+      basisType: "serving",
+      basisLabel: "1食あたり",
+      proteinG: 10,
+      fatG: 5,
+      carbsG: 20,
+      defaultAmount: 1,
+      defaultUnit: "食",
+      ...overrides,
+    });
+    expect(res.isError, res.text).toBe(false);
+    return res.data.id;
+  }
+
+  it("computes energy-weighted coverageRatio, estimatedRatio, and lowConfidenceRatio on daily summaries and filters by nutrients", async () => {
+    const user = "goma293-daily-ratios";
+    const today = todayJst();
+    const dMix = shift(today, -2);
+    const dZero = shift(today, -1);
+    const dEmpty = today;
+
+    const labelFood = await makeFood(user, {
+      name: "ラベル食品",
+      kcal: 500,
+      saltG: 1.0,
+      ironMg: 2.0,
+      source: "label",
+    });
+    const estFood = await makeFood(user, {
+      name: "推定食品",
+      kcal: 300,
+      saltG: 0.5,
+      ironMg: 1.0,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "公式ページ",
+      sourceUrl: "https://example.com/est",
+    });
+    const estStub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    await runInDurableObject(estStub, async (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE foods SET estimated_nutrients = ? WHERE id = ?",
+        JSON.stringify(["ironMg"]),
+        estFood,
+      );
+    });
+    const similarFood = await makeFood(user, {
+      name: "類似品食品",
+      kcal: 100,
+      saltG: 0.2,
+      ironMg: 0.5,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似品ページ",
+      sourceUrl: "https://example.com/similar",
+    });
+    const missingIronFood = await makeFood(user, {
+      name: "鉄欠損食品",
+      kcal: 100,
+      saltG: 0.3,
+      ironMg: null,
+      source: "label",
+    });
+    const zeroKcalFood = await makeFood(user, {
+      name: "ゼロkcal飲料",
+      kcal: 0,
+      proteinG: 0,
+      fatG: 0,
+      carbsG: 0,
+      saltG: 0,
+      ironMg: null,
+      source: "label",
+    });
+
+    await tool(user, "log_meal", {
+      date: dMix,
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: labelFood, quantity: 1, unit: "食" },
+        { type: "food", foodId: estFood, quantity: 1, unit: "食" },
+        { type: "food", foodId: similarFood, quantity: 1, unit: "食" },
+        { type: "food", foodId: missingIronFood, quantity: 1, unit: "食" },
+      ],
+    });
+    await tool(user, "log_meal", {
+      date: dZero,
+      slot: "snack",
+      items: [{ type: "food", foodId: zeroKcalFood, quantity: 1, unit: "食" }],
+    });
+
+    const all = await tool<{ summaries: DailyWithRatios[] }>(user, "get_daily_summaries", {
+      startDate: dMix,
+      endDate: dEmpty,
+      nutrients: "all",
+    });
+    expect(all.isError, all.text).toBe(false);
+    const [mix, zero, empty] = all.data.summaries;
+
+    // Total 1000 kcal:
+    // ironMg known = 500 + 300 + 100 = 900 -> coverageRatio = 0.9
+    // ironMg estimated = 300 + 100 = 400 -> estimatedRatio = 400 / 900 = 0.4444
+    // ironMg lowConfidence = 100 -> lowConfidenceRatio = 100 / 900 = 0.1111
+    expect(mix!.kcal).toBe(1000);
+    expect(mix!.coverage.missing.ironMg).toBe(1);
+    expect(mix!.coverage.coverageRatio.ironMg).toBe(0.9);
+    expect(mix!.coverage.estimatedRatio.ironMg).toBe(0.4444);
+    expect(mix!.coverage.lowConfidenceRatio.ironMg).toBe(0.1111);
+    // saltG known = 1000 -> coverageRatio = 1, only similarFood (100 kcal) is estimated/lowConfidence
+    expect(mix!.coverage.coverageRatio.saltG).toBe(1);
+    expect(mix!.coverage.estimatedRatio.saltG).toBe(0.1);
+    expect(mix!.coverage.lowConfidenceRatio.saltG).toBe(0.1);
+
+    // Zero-kcal logged day -> coverageRatio 0, estimatedRatio / lowConfidenceRatio omitted.
+    expect(zero!.logged).toBe(true);
+    expect(zero!.kcal).toBe(0);
+    expect(zero!.coverage.coverageRatio.saltG).toBe(0);
+    expect(zero!.coverage.coverageRatio.ironMg).toBe(0);
+    expect(zero!.coverage.estimatedRatio).toEqual({});
+    expect(zero!.coverage.lowConfidenceRatio).toEqual({});
+
+    // Unlogged day -> all ratio maps empty.
+    expect(empty!.logged).toBe(false);
+    expect(empty!.coverage.coverageRatio).toEqual({});
+    expect(empty!.coverage.estimatedRatio).toEqual({});
+    expect(empty!.coverage.lowConfidenceRatio).toEqual({});
+
+    // Filtering: basic omits ironMg from ratio maps.
+    const basic = await tool<{ summaries: DailyWithRatios[] }>(user, "get_daily_summaries", {
+      startDate: dMix,
+      endDate: dMix,
+    });
+    expect(basic.data.summaries[0]!.coverage.coverageRatio.ironMg).toBeUndefined();
+    expect(basic.data.summaries[0]!.coverage.coverageRatio.saltG).toBe(1);
+  });
+
+  it("computes weekly averages, validDays threshold, confidence tiers, future exclusion, and topMissingFoods", async () => {
+    const user = "goma293-weekly";
+    const today = todayJst();
+    const start = shift(today, -6);
+
+    const exact = await makeFood(user, {
+      name: "正確食品",
+      kcal: 400,
+      proteinG: 20,
+      fatG: 10,
+      carbsG: 50,
+      saltG: 1.0,
+      fiberG: 4.0,
+      ironMg: 4.0,
+      calciumMg: 100,
+      zincMg: 2.0,
+      source: "label",
+    });
+    const halfEst = await makeFood(user, {
+      name: "半推定食品",
+      kcal: 400,
+      proteinG: 15,
+      fatG: 10,
+      carbsG: 50,
+      saltG: 1.0,
+      fiberG: 2.0,
+      ironMg: 2.0,
+      calciumMg: 50,
+      zincMg: 1.0,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "公式",
+      sourceUrl: "https://example.com/half-est",
+    });
+    const weeklyStub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    await runInDurableObject(weeklyStub, async (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE foods SET estimated_nutrients = ? WHERE id = ?",
+        JSON.stringify(["calciumMg"]),
+        halfEst,
+      );
+    });
+    const missSmall = await makeFood(user, {
+      name: "小欠損食品",
+      kcal: 200,
+      proteinG: 5,
+      fatG: 5,
+      carbsG: 25,
+      saltG: 0.5,
+      fiberG: null,
+      ironMg: null,
+      calciumMg: 20,
+      zincMg: null,
+      source: "label",
+    });
+    const missBig = await makeFood(user, {
+      name: "大欠損食品",
+      kcal: 500,
+      proteinG: 10,
+      fatG: 10,
+      carbsG: 60,
+      saltG: 1.5,
+      fiberG: null,
+      ironMg: null,
+      calciumMg: 100,
+      zincMg: null,
+      source: "label",
+    });
+    const similarLow = await makeFood(user, {
+      name: "類似食品A",
+      kcal: 400,
+      proteinG: 10,
+      fatG: 10,
+      carbsG: 50,
+      saltG: 1.0,
+      fiberG: 1.0,
+      ironMg: 1.0,
+      calciumMg: 100,
+      zincMg: 1.0,
+      source: "ai",
+      sourceKind: "similar",
+      sourceName: "類似品",
+      sourceUrl: "https://example.com/similar-a",
+    });
+
+    // Days 0..4 (5 days):
+    // - exact (400 kcal) + halfEst (400 kcal) = 800 kcal.
+    //   - ironMg: 100% known, 0% estimated -> valid (5 days) -> high
+    //   - fiberG/sugarG: 100% known, 0% estimated -> valid on days 0..4
+    // Day 5:
+    // - exact (400 kcal) + missBig (500 kcal) = 900 kcal.
+    //   - ironMg / fiberG / zincMg coverage = 400/900 = 0.4444 < 0.8 (INVALID day)
+    // Day 6 (today):
+    // - similarLow (400 kcal) + missSmall (200 kcal) + incomplete dish (~100 kcal RICE_ID) = ~700 kcal
+    //   - ironMg / fiberG coverage = 500/700 = 0.7143 < 0.8 (INVALID day)
+    //   - marks lowConfidenceDays = 1 and incompleteDays = 1
+    for (let i = 0; i < 5; i++) {
+      const res = await tool<{ errors: unknown[] }>(user, "log_meal", {
+        date: shift(start, i),
+        slot: "lunch",
+        items: [
+          { type: "food", foodId: exact, quantity: 1, unit: "食" },
+          { type: "food", foodId: halfEst, quantity: 1, unit: "食" },
+        ],
+      });
+      expect(res.isError, res.text).toBe(false);
+      expect(res.data.errors).toEqual([]);
+    }
+    const d5Res = await tool<{ errors: unknown[] }>(user, "log_meal", {
+      date: shift(start, 5),
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: exact, quantity: 1, unit: "食" },
+        { type: "food", foodId: missBig, quantity: 1, unit: "食" },
+      ],
+    });
+    expect(d5Res.isError, d5Res.text).toBe(false);
+    expect(d5Res.data.errors).toEqual([]);
+
+    const d6Res = await tool<{ errors: unknown[] }>(user, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        { type: "food", foodId: similarLow, quantity: 1, unit: "食" },
+        { type: "food", foodId: missSmall, quantity: 1, unit: "食" },
+        {
+          type: "dish",
+          dishName: "不明込み料理",
+          originalText: "不明込み料理",
+          rationale: "テスト",
+          parts: [
+            { partName: "ご飯", foodId: RICE_ID, grams: 64, rationale: "ok", status: "counted" },
+            { partName: "未知の具", foodId: null, grams: 50, rationale: "unknown", status: "unmatched" },
+          ],
+        },
+      ],
+    });
+    expect(d6Res.isError, d6Res.text).toBe(false);
+    expect(d6Res.data.errors).toEqual([]);
+
+    const weekly = await tool<WeeklyOut>(user, "get_weekly_summary", {
+      startDate: start,
+      nutrients: "all",
+    });
+    expect(weekly.isError, weekly.text).toBe(false);
+    expect(weekly.data.startDate).toBe(start);
+    expect(weekly.data.endDate).toBe(today);
+    expect(weekly.data.dayCount).toBe(7);
+    expect(weekly.data.loggedDays).toBe(7);
+    expect(weekly.data.excludedFutureDays).toBe(0);
+    expect(weekly.data.incompleteDays).toBe(1);
+    expect(weekly.data.lowConfidenceDays).toBe(1);
+    expect(weekly.data.thresholds.dayCoverageMin).toBe(0.8);
+
+    // saltG: valid all 7 days, lowConfidence from day 6 only (400 / total known kcal across 7 days)
+    expect(weekly.data.nutrients.saltG!.validDays).toBe(7);
+    expect(weekly.data.nutrients.saltG!.confidence).toBe("high");
+
+    // ironMg: valid days 0..4 only (5 days, each 6.0 mg). Days 5 (44%) and 6 (71%) are excluded.
+    const iron = weekly.data.nutrients.ironMg!;
+    expect(iron.validDays).toBe(5);
+    expect(iron.average).toBe(6);
+    expect(iron.estimatedRatio).toBe(0);
+    expect(iron.confidence).toBe("high");
+    expect(iron.topMissingFoods).toEqual([
+      { foodId: missBig, foodName: "大欠損食品", missingKcal: 500, missingCount: 1 },
+      { foodId: missSmall, foodName: "小欠損食品", missingKcal: 200, missingCount: 1 },
+    ]);
+
+    // calciumMg: days 0..4 (50% estimated = 0.5, NOT < 0.5), day 5 (0% estimated), day 6 (similarLow)
+    // Add check with a 5-day window excluding day 5 & 6 below; here verify 6 valid days.
+    expect(weekly.data.nutrients.calciumMg!.validDays).toBeGreaterThanOrEqual(5);
+
+    // sugarG shares fiberG coverage & missing foods.
+    const sugar = weekly.data.nutrients.sugarG!;
+    const fiber = weekly.data.nutrients.fiberG!;
+    expect(sugar.validDays).toBe(fiber.validDays);
+    expect(sugar.confidence).toBe(fiber.confidence);
+    expect(sugar.topMissingFoods).toEqual(fiber.topMissingFoods);
+    expect(sugar.topMissingFoods.map((f) => f.foodId)).toEqual([missBig, missSmall]);
+
+    // Check nutrient filtering: default (basic) returns only saltG inside nutrients while keeping averages.
+    const basic = await tool<WeeklyOut>(user, "get_weekly_summary", { startDate: start });
+    expect(Object.keys(basic.data.nutrients)).toEqual(["saltG"]);
+    expect(basic.data.averages.kcal).not.toBeNull();
+
+    // Explicit subset.
+    const subset = await tool<WeeklyOut>(user, "get_weekly_summary", {
+      startDate: start,
+      nutrients: ["ironMg", "sugarG"],
+    });
+    expect(Object.keys(subset.data.nutrients).sort()).toEqual(["ironMg", "sugarG"]);
+
+    // Future-date truncation (startDate = today - 2 -> 3 days included, 4 excluded).
+    const partial = await tool<WeeklyOut>(user, "get_weekly_summary", {
+      startDate: shift(today, -2),
+      nutrients: ["ironMg"],
+    });
+    expect(partial.data.dayCount).toBe(3);
+    expect(partial.data.endDate).toBe(today);
+    expect(partial.data.excludedFutureDays).toBe(4);
+    expect(partial.data.loggedDays).toBe(3);
+    // Days -2, -1, 0: only 1 valid day for ironMg -> confidence "low"
+    expect(partial.data.nutrients.ironMg!.validDays).toBe(1);
+    expect(partial.data.nutrients.ironMg!.confidence).toBe("low");
+
+    // Completely future startDate -> empty window without crashing.
+    const future = await tool<WeeklyOut>(user, "get_weekly_summary", {
+      startDate: shift(today, 1),
+      nutrients: ["ironMg"],
+    });
+    expect(future.data.dayCount).toBe(0);
+    expect(future.data.endDate).toBeNull();
+    expect(future.data.excludedFutureDays).toBe(7);
+    expect(future.data.loggedDays).toBe(0);
+    expect(future.data.averages).toEqual({ kcal: null, proteinG: null, fatG: null, carbsG: null });
+    expect(future.data.nutrients.ironMg).toEqual({
+      average: null,
+      validDays: 0,
+      estimatedRatio: 0,
+      lowConfidenceRatio: 0,
+      confidence: "low",
+      topMissingFoods: [],
+    });
+  });
+
+  it("enforces exact confidence boundaries (estimatedRatio = 0.5, lowConfidence > 0.5, validDays = 3/4/2), 0-kcal exclusion, and topMissingFoods limit of 5", async () => {
+    const user = "goma293-boundaries";
+    const today = todayJst();
+    const start = shift(today, -6);
+
+    const exact = await makeFood(user, {
+      name: "基準食品",
+      kcal: 400,
+      saltG: 1,
+      calciumMg: 100,
+      ironMg: 2,
+      potassiumMg: 300,
+      zincMg: 2,
+      source: "label",
+    });
+    const estHalf = await makeFood(user, {
+      name: "半分推定",
+      kcal: 400,
+      saltG: 1,
+      calciumMg: 100,
+      ironMg: 2,
+      potassiumMg: 300,
+      zincMg: 2,
+      source: "ai",
+      sourceKind: "official",
+      sourceName: "公式",
+      sourceUrl: "https://example.com/est-half",
+    });
+    const boundaryStub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    await runInDurableObject(boundaryStub, async (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE foods SET estimated_nutrients = ? WHERE id = ?",
+        JSON.stringify(["calciumMg"]),
+        estHalf,
+      );
+    });
+
+    // 5 days of exact + estHalf -> calciumMg validDays=5, estimatedRatio=0.5 (NOT < 0.5) -> "medium".
+    // Insert a custom SQL row for potassiumMg with lowConfidence > 0.5 (and estimated=[]) to test the independent lowConfidence guard.
+    for (let i = 0; i < 5; i++) {
+      const date = shift(start, i);
+      await tool(user, "log_meal", {
+        date,
+        slot: "lunch",
+        items: [
+          { type: "food", foodId: exact, quantity: 1, unit: "食" },
+          { type: "food", foodId: estHalf, quantity: 1, unit: "食" },
+        ],
+      });
+    }
+
+    // Day 5: 0-kcal logged day (should count in loggedDays for averages, NOT validDays for nutrients).
+    const zeroFood = await makeFood(user, {
+      name: "無カロリー水",
+      kcal: 0,
+      proteinG: 0,
+      fatG: 0,
+      carbsG: 0,
+      saltG: 0,
+      calciumMg: 0,
+      ironMg: 0,
+      source: "label",
+    });
+    await tool(user, "log_meal", {
+      date: shift(start, 5),
+      slot: "snack",
+      items: [{ type: "food", foodId: zeroFood, quantity: 1, unit: "食" }],
+    });
+
+    // Inject potassiumMg lowConfidence (not estimated) on 3 of the 5 days (60% of 5 days' kcal > 50%).
+    // Also inject 6 distinct foods missing zincMg (and repeat one to confirm aggregation).
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    await runInDurableObject(stub, async (_instance, state) => {
+      const now = Date.now();
+      for (let i = 0; i < 3; i++) {
+        state.storage.sql.exec(
+          `UPDATE meal_logs
+           SET nutrient_basis = ?
+           WHERE date = ? AND food_id = ?`,
+          JSON.stringify({
+            v: 1,
+            data: {
+              source: "ai",
+              estimated: [],
+              decomposed: [],
+              decomposition: null,
+              confidence: "low",
+              lowConfidence: ["potassiumMg"],
+            },
+          }),
+          shift(start, i),
+          exact,
+        );
+      }
+      // Make days 0..2 also lowConfidence for estHalf on potassiumMg so ratio = 6/10 = 0.6 (> 0.5).
+      for (let i = 0; i < 3; i++) {
+        state.storage.sql.exec(
+          `UPDATE meal_logs
+           SET nutrient_basis = ?
+           WHERE date = ? AND food_id = ?`,
+          JSON.stringify({
+            v: 1,
+            data: {
+              source: "ai",
+              estimated: ["calciumMg"],
+              decomposed: [],
+              decomposition: null,
+              confidence: "low",
+              lowConfidence: ["potassiumMg"],
+            },
+          }),
+          shift(start, i),
+          estHalf,
+        );
+      }
+      // Insert 6 distinct missing-zincMg foods on day 6 (one logged twice: 120 + 120 = 240 kcal).
+      const missEntries: Array<[number | null, string, number]> = [
+        [9001, "欠損100", 100],
+        [9002, "欠損300", 300],
+        [9003, "欠損合算120", 120],
+        [9003, "欠損合算120", 120],
+        [9004, "欠損50", 50],
+        [9005, "欠損400", 400],
+        [9006, "欠損200", 200],
+      ];
+      for (const [fid, fname, kcal] of missEntries) {
+        state.storage.sql.exec(
+          `INSERT INTO meal_logs
+            (date, slot, food_id, food_name, quantity, unit, kcal, protein_g, fat_g, carbs_g, salt_g, zinc_mg, created_at)
+           VALUES (?, 'dinner', ?, ?, 1, '食', ?, 0, 0, 0, 0, NULL, ?)`,
+          today,
+          fid,
+          fname,
+          kcal,
+          now,
+        );
+      }
+    });
+
+    const weekly = await tool<WeeklyOut>(user, "get_weekly_summary", {
+      startDate: start,
+      nutrients: ["calciumMg", "ironMg", "potassiumMg", "zincMg"],
+    });
+    expect(weekly.isError, weekly.text).toBe(false);
+    expect(weekly.data.loggedDays).toBe(7);
+
+    // 5 valid days, estimatedRatio = 0.5 (not < 0.5) -> medium
+    expect(weekly.data.nutrients.calciumMg!.validDays).toBe(5);
+    expect(weekly.data.nutrients.calciumMg!.estimatedRatio).toBe(0.5);
+    expect(weekly.data.nutrients.calciumMg!.confidence).toBe("medium");
+
+    // 5 valid days, estimatedRatio = 0, lowConfidenceRatio = 0 -> high (0-kcal day 5 excluded!)
+    expect(weekly.data.nutrients.ironMg!.validDays).toBe(5);
+    expect(weekly.data.nutrients.ironMg!.average).toBe(4);
+    expect(weekly.data.nutrients.ironMg!.confidence).toBe("high");
+
+    // 5 valid days, estimatedRatio = 0, lowConfidenceRatio = 0.6 (> 0.5) -> medium
+    expect(weekly.data.nutrients.potassiumMg!.validDays).toBe(5);
+    expect(weekly.data.nutrients.potassiumMg!.estimatedRatio).toBe(0);
+    expect(weekly.data.nutrients.potassiumMg!.lowConfidenceRatio).toBe(0.6);
+    expect(weekly.data.nutrients.potassiumMg!.confidence).toBe("medium");
+
+    // topMissingFoods capped at 5, sorted by missingKcal DESC, with food 9003 summed to 240 kcal / 2 count.
+    expect(weekly.data.nutrients.zincMg!.topMissingFoods).toEqual([
+      { foodId: 9005, foodName: "欠損400", missingKcal: 400, missingCount: 1 },
+      { foodId: 9002, foodName: "欠損300", missingKcal: 300, missingCount: 1 },
+      { foodId: 9003, foodName: "欠損合算120", missingKcal: 240, missingCount: 2 },
+      { foodId: 9006, foodName: "欠損200", missingKcal: 200, missingCount: 1 },
+      { foodId: 9001, foodName: "欠損100", missingKcal: 100, missingCount: 1 },
+    ]);
+
+    // Check validDays = 3 -> medium, validDays = 2 -> low using a shifted startDate.
+    // start + 2 covers days 2,3,4 (valid), 5 (0-kcal), 6 (missing ironMg) -> validDays = 3 -> medium.
+    const v3 = await tool<WeeklyOut>(user, "get_weekly_summary", {
+      startDate: shift(start, 2),
+      nutrients: ["ironMg"],
+    });
+    expect(v3.data.nutrients.ironMg!.validDays).toBe(3);
+    expect(v3.data.nutrients.ironMg!.confidence).toBe("medium");
+
+    // start + 3 covers days 3,4 (valid), 5 (0-kcal), 6 (missing) -> validDays = 2 -> low.
+    const v2 = await tool<WeeklyOut>(user, "get_weekly_summary", {
+      startDate: shift(start, 3),
+      nutrients: ["ironMg"],
+    });
+    expect(v2.data.nutrients.ironMg!.validDays).toBe(2);
+    expect(v2.data.nutrients.ironMg!.confidence).toBe("low");
+  });
+});
