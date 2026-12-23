@@ -2642,6 +2642,197 @@ describe("duplicate registration and rapid retry guards", () => {
   });
 });
 
+describe("MCP tool annotations", () => {
+  interface ListedTool {
+    name: string;
+    inputSchema?: unknown;
+    annotations?: {
+      readOnlyHint?: boolean;
+      destructiveHint?: boolean;
+      openWorldHint?: boolean;
+    };
+  }
+
+  async function mcpRpc<T>(userName: string, method: string, params: unknown = {}): Promise<T> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "annotations-test",
+          audience: "https://gomameshi.app/mcp",
+          scope: ["read", "write"],
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const json = res.headers.get("content-type")?.includes("text/event-stream")
+        ? body
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+            .find((m) => "result" in m || "error" in m)
+        : (JSON.parse(body) as Record<string, unknown>);
+      return (json as { result: T }).result;
+    });
+  }
+
+  async function callTool<T = Record<string, unknown>>(
+    userName: string,
+    name: string,
+    args: unknown,
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const result = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      userName,
+      "tools/call",
+      { name, arguments: args },
+    );
+    const text = result.content[0]!.text;
+    return {
+      isError: result.isError === true,
+      text,
+      data: (result.isError ? null : JSON.parse(text)) as T | null,
+    };
+  }
+
+  function hasIdProperty(schemaNode: unknown): boolean {
+    if (!schemaNode || typeof schemaNode !== "object") return false;
+    if (Array.isArray(schemaNode)) return schemaNode.some(hasIdProperty);
+    const node = schemaNode as Record<string, unknown>;
+    if (node.properties && typeof node.properties === "object" && !Array.isArray(node.properties)) {
+      const props = node.properties as Record<string, unknown>;
+      if (Object.prototype.hasOwnProperty.call(props, "id")) return true;
+      if (Object.values(props).some(hasIdProperty)) return true;
+    }
+    for (const key of ["items", "anyOf", "oneOf", "allOf"] as const) {
+      if (key in node && hasIdProperty(node[key])) return true;
+    }
+    return false;
+  }
+
+  it("sets destructiveHint: true for every write tool that can replace or delete existing data", async () => {
+    const user = "tool-annotations-check";
+    const { tools } = await mcpRpc<{ tools: ListedTool[] }>(user, "tools/list");
+    const byName = new Map(tools.map((t) => [t.name, t]));
+
+    const expectedWriteDestructiveHint: Record<string, boolean> = {
+      log_meal: false,
+      update_meal_log: true,
+      delete_meal_log: true,
+      create_food: false,
+      update_food: true,
+      delete_food: true,
+      create_blend_food: true,
+      create_recipe: false,
+      update_recipe: true,
+      delete_recipe: true,
+      set_target: true,
+      delete_target: true,
+      set_nutrient_target: true,
+      delete_nutrient_target: true,
+      save_consumption_group: true,
+      delete_consumption_group: true,
+      set_note: true,
+    };
+
+    const writeTools = tools.filter((t) => t.annotations?.readOnlyHint === false);
+    for (const t of tools) {
+      expect(typeof t.annotations?.readOnlyHint, `${t.name}.readOnlyHint`).toBe("boolean");
+      expect(t.annotations?.openWorldHint, `${t.name}.openWorldHint`).toBe(false);
+    }
+
+    expect(writeTools.map((t) => t.name).sort()).toEqual(
+      Object.keys(expectedWriteDestructiveHint).sort(),
+    );
+
+    for (const [name, expected] of Object.entries(expectedWriteDestructiveHint)) {
+      expect(byName.get(name)?.annotations?.destructiveHint, `${name}.destructiveHint`).toBe(
+        expected,
+      );
+    }
+
+    // Any write tool whose input schema accepts an `id` field can target an existing row.
+    for (const t of writeTools) {
+      if (hasIdProperty(t.inputSchema)) {
+        expect(
+          t.annotations?.destructiveHint,
+          `${t.name} accepts id so destructiveHint must be true`,
+        ).toBe(true);
+      }
+    }
+
+    // Verify in-place replacement behavior matches destructiveHint: true.
+    const EGG_ID = 1_012_004;
+    const blendCreated = await callTool<{ id: number }>(user, "create_blend_food", {
+      name: "配合A",
+      totalGrams: 200,
+      defaultAmount: 100,
+      parts: [
+        { foodId: RICE_ID, grams: 150 },
+        { foodId: EGG_ID, grams: 50 },
+      ],
+    });
+    expect(blendCreated.isError, blendCreated.text).toBe(false);
+    const blendId = blendCreated.data!.id;
+
+    const blendReplaced = await callTool<{ id: number }>(user, "create_blend_food", {
+      id: blendId,
+      name: "配合B",
+      totalGrams: 200,
+      defaultAmount: 100,
+      parts: [
+        { foodId: RICE_ID, grams: 100 },
+        { foodId: EGG_ID, grams: 100 },
+      ],
+    });
+    expect(blendReplaced.isError, blendReplaced.text).toBe(false);
+    expect(blendReplaced.data!.id).toBe(blendId);
+    const fetchedBlend = await callTool<{ foods: Array<{ id: number; name: string }> }>(
+      user,
+      "get_foods",
+      { ids: [blendId] },
+    );
+    expect(fetchedBlend.data!.foods[0]?.name).toBe("配合B");
+
+    const groupCreated = await callTool<{ group: { id: number; name: string } }>(
+      user,
+      "save_consumption_group",
+      { name: "グループA", foodIds: [RICE_ID] },
+    );
+    expect(groupCreated.isError, groupCreated.text).toBe(false);
+    const groupId = groupCreated.data!.group.id;
+
+    const groupReplaced = await callTool<{ group: { id: number; name: string } }>(
+      user,
+      "save_consumption_group",
+      { id: groupId, name: "グループB", foodIds: [EGG_ID] },
+    );
+    expect(groupReplaced.isError, groupReplaced.text).toBe(false);
+    expect(groupReplaced.data!.group.id).toBe(groupId);
+    const groups = await callTool<{ groups: Array<{ id: number; name: string }> }>(
+      user,
+      "list_consumption_groups",
+      {},
+    );
+    expect(groups.data!.groups.find((g) => g.id === groupId)?.name).toBe("グループB");
+  });
+});
+
 
 
 

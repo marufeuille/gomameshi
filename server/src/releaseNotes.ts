@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-23-6",
+    title: "既存データを置き換えられる MCP ツールの破壊的操作ヒントを動作に合わせました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "fixed",
+        text: "id を渡すと既存データを置き換えられる create_blend_food と save_consumption_group のツール注釈（annotations.destructiveHint）を false から true に修正しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-23-5",
     title: "同じ食品の重複登録と、短時間の同じ食事記録の二重登録を防ぐようにしました",
     scope: "all",

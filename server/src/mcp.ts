@@ -1446,7 +1446,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         "マスタの食品を部品にして配合食品（例: もち麦50%ご飯）を登録する。部品×グラムから100gあたりの値をサーバーが計算する。id を渡すと既存の配合食品を置き換える。",
       inputSchema: Actions.saveBlendFood.request,
-      annotations: additive,
+      annotations: changing,
     },
     (raw) => {
       const args = sanitize(raw) as typeof raw;
@@ -1644,7 +1644,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       title: "摂取グループを保存",
       description: "消費ペースをまとめて見る食品のグループを作る。id を渡すと置き換える。",
       inputSchema: Actions.saveConsumptionGroup.request,
-      annotations: additive,
+      annotations: changing,
     },
     (raw) => {
       const args = sanitize(raw) as typeof raw;
