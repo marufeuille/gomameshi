@@ -66,6 +66,10 @@ export const httpUrl = (max: number) =>
 // overflow nutrient calculations to Infinity or NaN.
 export const MIN_UNIT_GRAMS = 0.01;
 
+// Window (ms) within which an identical meal log insert is treated as a retry
+// duplicate and returns the existing row instead of creating another row.
+export const LOG_MEAL_DEDUP_WINDOW_MS = 10_000;
+
 // ---------------------------------------------------------------------------
 // Micronutrients （微量栄養素） — the nullable nutrient fields that ride
 // alongside PFC + salt everywhere (food master, meal-log snapshots,
@@ -2645,14 +2649,39 @@ export const Actions = {
         ctx.invalidateQueries();
         return { id: args.id };
       }
-      const inserted = await db
-        .insert(schema.foods)
-        .values(values)
-        .returning({ id: schema.foods.id });
-      const row = inserted[0];
-      if (!row) throw new Error("upsertFood: insert returned no rows");
-      ctx.invalidateQueries();
-      return { id: row.id };
+      const targetName = normName(args.name);
+      const result = db.transaction((tx) => {
+        if (targetName.length > 0) {
+          const candidates = tx
+            .select({ id: schema.foods.id, name: schema.foods.name })
+            .from(schema.foods)
+            .where(
+              and(
+                isNull(schema.foods.deletedAt),
+                eq(schema.foods.basisType, args.basisType),
+                eq(schema.foods.kcal, args.kcal),
+                eq(schema.foods.proteinG, args.proteinG),
+                eq(schema.foods.fatG, args.fatG),
+                eq(schema.foods.carbsG, args.carbsG),
+              ),
+            )
+            .orderBy(asc(schema.foods.id))
+            .all();
+          const existing = candidates.find((c) => normName(c.name) === targetName);
+          if (existing) {
+            return { id: existing.id, created: false as const };
+          }
+        }
+        const row = tx
+          .insert(schema.foods)
+          .values(values)
+          .returning({ id: schema.foods.id })
+          .get();
+        if (!row) throw new Error("upsertFood: insert returned no rows");
+        return { id: row.id, created: true as const };
+      });
+      if (result.created) ctx.invalidateQueries();
+      return { id: result.id };
     },
   }),
 
@@ -3010,7 +3039,7 @@ export const Actions = {
 
   logMeal: defineAction({
     description:
-      "Logs one meal item (food + quantity) for a date and meal slot, snapshotting its nutrients. Pass eatingOut=true when the meal was eaten out. For AIアシスト記録， pass assistNote (original input text, base food name — must equal the logged food's name, conversion factor, rationale); the snapshot is computed from the food's master values exactly as usual, and the note is stored on the entry. When the food lacks some salt / micronutrient values, a decomposition (the item split into composition-table foods with grams for the amount eaten) fills only the missing ones; without one, the newest decomposition logged for the same food is carried over (rescaled) unless inheritDecomposition is false. The snapshot's sources are stored as the entry's basis. Also bumps the food's use count so frequent foods surface first.",
+      "Logs one meal item (food + quantity) for a date and meal slot, snapshotting its nutrients. Pass eatingOut=true when the meal was eaten out. For AIアシスト記録， pass assistNote (original input text, base food name — must equal the logged food's name, conversion factor, rationale); the snapshot is computed from the food's master values exactly as usual, and the note is stored on the entry. When the food lacks some salt / micronutrient values, a decomposition (the item split into composition-table foods with grams for the amount eaten) fills only the missing ones; without one, the newest decomposition logged for the same food is carried over (rescaled) unless inheritDecomposition is false. The snapshot's sources are stored as the entry's basis. If an undeleted log with the same (date, slot, foodId, quantity, unit) was created within the last 10 seconds, returns that existing entry with deduped: true without inserting a duplicate or bumping use count. Also bumps the food's use count so frequent foods surface first.",
     request: z.object({
       date: dateStr,
       slot: z.enum(["breakfast", "lunch", "dinner", "snack"]),
@@ -3029,7 +3058,7 @@ export const Actions = {
       decomposition: decompositionIn.optional(),
       inheritDecomposition: z.boolean().optional(),
     }),
-    response: z.object({ entry: logOut }),
+    response: z.object({ entry: logOut, deduped: z.boolean().optional() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const food = (await loadFoodsByIds(db, [args.foodId])).find(
@@ -3041,6 +3070,31 @@ export const Actions = {
       // than the snapshot was computed from.
       if (args.assistNote && args.assistNote.baseFoodName !== food.name) {
         throw new Error("換算メモの基準食品が、記録する食品と一致しません");
+      }
+      const findRecentLog = (q: Pick<Db, "select">, cutoff: Date) =>
+        q
+          .select()
+          .from(schema.mealLogs)
+          .where(
+            and(
+              eq(schema.mealLogs.date, args.date),
+              eq(schema.mealLogs.slot, args.slot),
+              eq(schema.mealLogs.foodId, food.id),
+              eq(schema.mealLogs.quantity, args.quantity),
+              eq(schema.mealLogs.unit, args.unit),
+              isNull(schema.mealLogs.deletedAt),
+              gte(schema.mealLogs.createdAt, cutoff),
+            ),
+          )
+          .orderBy(desc(schema.mealLogs.createdAt), desc(schema.mealLogs.id))
+          .limit(1)
+          .get();
+      const recentBefore = findRecentLog(
+        db,
+        new Date(Date.now() - LOG_MEAL_DEDUP_WINDOW_MS),
+      );
+      if (recentBefore) {
+        return { entry: toLogOut(recentBefore), deduped: true };
       }
       const rawOwnBase = rawValuesOfFood(food);
       const rawScale = rawScaleForFood(food, args.quantity, args.unit);
@@ -3092,28 +3146,43 @@ export const Actions = {
         values: encodeRawValues(rawOwnBase),
         ...(rawDecomposition ? { decomposition: rawDecomposition } : {}),
       };
-      const inserted = await db
-        .insert(schema.mealLogs)
-        .values({
-          date: args.date,
-          slot: args.slot,
-          foodId: food.id,
-          foodName: food.name,
-          quantity: args.quantity,
-          unit: args.unit,
-          eatingOut: args.eatingOut ? 1 : 0,
-          assistNote: args.assistNote
-            ? stringifyStoredJson(args.assistNote)
-            : null,
-          nutrientBasis: basisJson(basis, raw),
-          ...snapshot,
-        })
-        .returning();
-      const row = inserted[0];
-      if (!row) throw new Error("logMeal: insert returned no rows");
+      const result = db.transaction((tx) => {
+        const now = new Date();
+        const recent = findRecentLog(
+          tx,
+          new Date(now.getTime() - LOG_MEAL_DEDUP_WINDOW_MS),
+        );
+        if (recent) {
+          return { row: recent, deduped: true as const };
+        }
+        const row = tx
+          .insert(schema.mealLogs)
+          .values({
+            date: args.date,
+            slot: args.slot,
+            foodId: food.id,
+            foodName: food.name,
+            quantity: args.quantity,
+            unit: args.unit,
+            eatingOut: args.eatingOut ? 1 : 0,
+            assistNote: args.assistNote
+              ? stringifyStoredJson(args.assistNote)
+              : null,
+            nutrientBasis: basisJson(basis, raw),
+            createdAt: now,
+            ...snapshot,
+          })
+          .returning()
+          .get();
+        if (!row) throw new Error("logMeal: insert returned no rows");
+        return { row, deduped: false as const };
+      });
+      if (result.deduped) {
+        return { entry: toLogOut(result.row), deduped: true };
+      }
       await bumpFoodUse(db, food);
       ctx.invalidateQueries();
-      return { entry: toLogOut(row) };
+      return { entry: toLogOut(result.row) };
     },
   }),
 

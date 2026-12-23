@@ -1283,7 +1283,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         for (const [index, item] of args.items.entries()) {
           try {
             if (item.type === "food") {
-              const { entry } = await call("logMeal", {
+              const { entry, deduped } = await call("logMeal", {
                 ...base,
                 foodId: item.foodId,
                 quantity: item.quantity,
@@ -1291,7 +1291,9 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
                 decomposition: item.decomposition,
                 inheritDecomposition: item.inheritDecomposition,
               });
-              entries.push(entry);
+              if (!deduped || !entries.some((e) => e.id === entry.id)) {
+                entries.push(entry);
+              }
             } else if (item.type === "recipe") {
               const { entry } = await call("logRecipe", {
                 ...base,
@@ -1384,7 +1386,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "食品マスタに食品を登録する。値は basisType の基準（100gあたり／1単位あたり）で、ラベルに無い項目は null のまま。source: label（ラベルの印刷値）／ai（AI がウェブで調べた値。sourceName・sourceUrl・sourceKind 必須）／manual（手入力）。",
-          "あくまで成分表（resolve_foods / search_foods や一般料理の log_meal の dish 分解、decomposition）が優先。分解しにくい市販品・外食チェーン・総菜（コンビニ商品・プロテインなど）では、栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録し（source は label。1個あたりの表示なら basisType は serving。範囲で書かれた値、例: 食物繊維 0〜1.4g は null にする）、食べた量も分かっているときは確認を挟まずそのまま log_meal で記録してから登録内容と未記載・範囲項目を報告する。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。",
+          "あくまで成分表（resolve_foods / search_foods や一般料理の log_meal の dish 分解、decomposition）が優先。市販品を登録する前に、必ず search_foods / resolve_foods で既存の登録食品を探し、同じ食品が既にあれば新規登録せずその id を使う（正規化名・基準・エネルギー・PFC が同じ未削除の利用者食品は新規作成せず既存 id を返す）。分解しにくい市販品・外食チェーン・総菜（コンビニ商品・プロテインなど）では、栄養成分表示（ラベル）の印刷値が第一の根拠。写真のラベルが読めるなら印刷値のまま登録し（source は label。1個あたりの表示なら basisType は serving。範囲で書かれた値、例: 食物繊維 0〜1.4g は null にする）、食べた量も分かっているときは確認を挟まずそのまま log_meal で記録してから登録内容と未記載・範囲項目を報告する。パッケージは見えるがラベルが読めないときは、ラベルの写真を頼み、その品目は「ラベル確認待ち」として残りの食事だけ先に記録する。",
           "ラベルが手に入らない（外食・廃棄済み・口頭申告など）ときは、次点としてウェブで探し source=ai で登録する。参照先はメーカー公式・外食チェーン公式・公的DB（文科省・国立健康・栄養研究所 FRDB 等）の公表値（sourceKind: official）、無ければ同カテゴリのメーカーや大手コンビニ・スーパー公式の類似品公表値（sourceKind: similar、sourceName にその商品名やページ名、sourceUrl に URL）に絞る。個人ブログ・まとめ記事・出典不明の推定カロリー記事は使わない。1つの食品で公式値と類似品の値は混ぜない。類似品の値は確信度の低い推定値として記録され、返答では公表値か類似品か・出典名と URL・類似品なら確信度が低めであることを利用者に伝える。あとからラベルや公式ページが見つかれば update_food で差し替える。",
           "登録する値は、ラベルか出典のある値だけ。根拠のない推測では埋めない。ラベルに無い微量栄養素は null のまま登録してよい。記録するときに log_meal の decomposition（成分表への分解）で補える。少し調べても妥当な値が無い項目も null でよい。",
         ].join("\n"),

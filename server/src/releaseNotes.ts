@@ -51,6 +51,26 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-23-5",
+    title: "同じ食品の重複登録と、短時間の同じ食事記録の二重登録を防ぐようにしました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "食品を新規登録するときに、正規化した名前・基準（100gあたり／1単位あたり）・エネルギー・PFC が同じ未削除の登録食品が既にある場合は、新しく作らず既存の食品 ID を返すようにしました。",
+      },
+      {
+        kind: "improved",
+        text: "食事記録（log_meal）で、直前10秒以内に同じ日付・食事区分・食品・量・単位の未削除の記録が既にある場合は、二重に登録せず既存の記録を返すようにしました（10秒を超えた記録はこれまでどおり新規に登録されます）。",
+      },
+      {
+        kind: "improved",
+        text: "create_food の説明に、市販品を登録する前に search_foods / resolve_foods で既存の登録食品を探す案内を追記しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-23-4",
     title: "週次の読み取り（get_weekly_summary）と、日ごとのエネルギー比カバー率を追加しました",
     scope: "all",

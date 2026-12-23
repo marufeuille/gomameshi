@@ -426,6 +426,12 @@ describe("daily coverage", () => {
       items: [
         { type: "food", foodId: RICE_ID, quantity: 150, unit: "g" },
         { type: "food", foodId: onigiri, quantity: 1, unit: "個", inheritDecomposition: false },
+      ],
+    });
+    await tool(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [
         {
           type: "food",
           foodId: onigiri,
@@ -822,7 +828,7 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
 
     const afterOfficialLog = await tool<{ entries: Entry[] }>(user, "log_meal", {
       date,
-      slot: "snack",
+      slot: "dinner",
       items: [{ type: "food", foodId: created.data.id, quantity: 1, unit: "本" }],
     });
     expect(afterOfficialLog.data.entries[0]!.basis!.citation?.kind).toBe("official");
@@ -1164,6 +1170,12 @@ describe("MCP read nutrient filtering (GOMA-288)", () => {
       slot: "lunch",
       items: [
         { type: "food", foodId: onigiri, quantity: 1, unit: "個", inheritDecomposition: false },
+      ],
+    });
+    await tool(user, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [
         {
           type: "food",
           foodId: onigiri,
