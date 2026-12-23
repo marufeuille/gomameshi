@@ -51,6 +51,22 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-23-3",
+    title: "update_meal_log で量を直したとき、記録時の丸める前の基準値から計算し直すようにしました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "fixed",
+        text: "update_meal_log で量を修正したときに、丸め済みの保存値ではなく記録時の丸める前の基準値（食品・レシピ・料理・分解）から計算し直して最後に丸めるようにしました。少ない量で一度記録してから大きい量に直しても栄養値がずれにくく、何度直しても誤差がたまりません。",
+      },
+      {
+        kind: "fixed",
+        text: "記録後に食品マスタやレシピを修正しても、過去の記録の量を直すときは記録時の基準値を使い続けます（基準値を持たない過去の記録はこれまでどおり保存値からの比で計算します）。",
+      },
+    ],
+  },
+  {
     id: "2026-12-23-2",
     title: "未来日の目標を登録していても、get_profile と get_targets が今日有効な目標を返すようにしました",
     scope: "all",

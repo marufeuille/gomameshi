@@ -1876,3 +1876,461 @@ describe("dish and recipe missing-nutrient propagation and incomplete flag (GOMA
   });
 });
 
+describe("update_meal_log unrounded basis recalculation", () => {
+  it("matches direct logging when rescaling a food from 1.5g to 150g and across repeated edits", async () => {
+    const user = "rescale-food";
+    const date = todayJst();
+    const direct = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    expect(direct.isError, direct.text).toBe(false);
+    const expected = direct.data.entries[0]!;
+
+    const tiny = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 1.5, unit: "g" }],
+    });
+    expect(tiny.isError, tiny.text).toBe(false);
+    const logId = tiny.data.entries[0]!.id;
+    expect("raw" in (tiny.data.entries[0]!.basis ?? {})).toBe(false);
+
+    // Confirm raw is persisted inside SQLite while never exposed via API responses.
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    const storedBasis = await runInDurableObject(stub, async (_instance, state) =>
+      state.storage.sql
+        .exec<{ nutrient_basis: string | null }>(
+          "SELECT nutrient_basis FROM meal_logs WHERE id = ?",
+          logId,
+        )
+        .one().nutrient_basis,
+    );
+    const parsedStored = JSON.parse(storedBasis!) as { v: number; data: Record<string, unknown> };
+    expect(parsedStored.v).toBe(1);
+    expect(parsedStored.data.raw).toBeTruthy();
+
+    let latest: Entry | null = null;
+    for (const qty of [150, 15, 0.5, 300, 1.5, 150]) {
+      const updated = await tool<{ entry: Entry }>(user, "update_meal_log", {
+        id: logId,
+        quantity: qty,
+      });
+      expect(updated.isError, updated.text).toBe(false);
+      latest = updated.data.entry;
+      expect("raw" in (latest.basis ?? {})).toBe(false);
+    }
+
+    expect(latest!.kcal).toBe(expected.kcal);
+    expect(latest!.proteinG).toBe(expected.proteinG);
+    expect(latest!.fatG).toBe(expected.fatG);
+    expect(latest!.carbsG).toBe(expected.carbsG);
+    expect(latest!.saltG).toBe(expected.saltG);
+    for (const key of MICRO_KEYS) {
+      expect(latest![key]).toBe(expected[key]);
+    }
+
+    const listed = await tool<{ entries: Entry[] }>(user, "list_meal_logs", {
+      startDate: date,
+      endDate: date,
+      nutrients: "all",
+    });
+    expect(listed.isError, listed.text).toBe(false);
+    for (const entry of listed.data.entries) {
+      expect("raw" in (entry.basis ?? {})).toBe(false);
+    }
+  });
+
+  it("handles per100g non-gram units and serving foods logged in grams without rounding drift", async () => {
+    const user = "rescale-units";
+    const date = todayJst();
+    const per100 = await tool<{ id: number }>(user, "create_food", {
+      name: "換算テスト飯",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 157,
+      proteinG: 5.5,
+      fatG: 0.7,
+      carbsG: 31.3,
+      saltG: 0.3,
+      potassiumMg: 41,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "杯",
+      unitGrams: 150,
+    });
+    expect(per100.isError, per100.text).toBe(false);
+    const serving = await tool<{ id: number }>(user, "create_food", {
+      name: "換算テスト菓子",
+      basisType: "serving",
+      basisLabel: "1個あたり",
+      kcal: 205,
+      proteinG: 4.7,
+      fatG: 7.5,
+      carbsG: 29.1,
+      saltG: 0.25,
+      ironMg: 0.4,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "個",
+      unitGrams: 60,
+    });
+    expect(serving.isError, serving.text).toBe(false);
+
+    const directCup = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "breakfast",
+      items: [{ type: "food", foodId: per100.data.id, quantity: 1, unit: "杯" }],
+    });
+    const tinyCup = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [{ type: "food", foodId: per100.data.id, quantity: 0.01, unit: "杯" }],
+    });
+    const fixedCup = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: tinyCup.data.entries[0]!.id,
+      quantity: 1,
+    });
+    expect(fixedCup.data.entry.kcal).toBe(directCup.data.entries[0]!.kcal);
+    expect(fixedCup.data.entry.proteinG).toBe(directCup.data.entries[0]!.proteinG);
+    expect(fixedCup.data.entry.fatG).toBe(directCup.data.entries[0]!.fatG);
+    expect(fixedCup.data.entry.carbsG).toBe(directCup.data.entries[0]!.carbsG);
+    expect(fixedCup.data.entry.saltG).toBe(directCup.data.entries[0]!.saltG);
+    expect(fixedCup.data.entry.potassiumMg).toBe(directCup.data.entries[0]!.potassiumMg);
+
+    const directGram = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "snack",
+      items: [{ type: "food", foodId: serving.data.id, quantity: 60, unit: "g" }],
+    });
+    const tinyGram = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [{ type: "food", foodId: serving.data.id, quantity: 0.6, unit: "g" }],
+    });
+    const fixedGram = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: tinyGram.data.entries[0]!.id,
+      quantity: 60,
+    });
+    expect(fixedGram.data.entry.kcal).toBe(directGram.data.entries[0]!.kcal);
+    expect(fixedGram.data.entry.proteinG).toBe(directGram.data.entries[0]!.proteinG);
+    expect(fixedGram.data.entry.fatG).toBe(directGram.data.entries[0]!.fatG);
+    expect(fixedGram.data.entry.carbsG).toBe(directGram.data.entries[0]!.carbsG);
+    expect(fixedGram.data.entry.saltG).toBe(directGram.data.entries[0]!.saltG);
+    expect(fixedGram.data.entry.ironMg).toBe(directGram.data.entries[0]!.ironMg);
+  });
+
+  it("keeps unrounded basis for recipe, dish, and decomposition including replacement", async () => {
+    const user = "rescale-composite";
+    const date = todayJst();
+
+    // 1. Recipe: 0.01 -> 0.5 -> 3 -> 1 matches direct 1 serving.
+    const recipe = await tool<{ id: number }>(user, "create_recipe", {
+      title: "換算テストレシピ",
+      servings: 1,
+      ingredients: [{ name: "ご飯", foodId: RICE_ID, grams: 150 }],
+    });
+    const directRecipe = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "breakfast",
+      items: [{ type: "recipe", recipeId: recipe.data.id, servings: 1 }],
+    });
+    const tinyRecipe = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [{ type: "recipe", recipeId: recipe.data.id, servings: 0.01 }],
+    });
+    let fixedRecipe: Entry | null = null;
+    for (const qty of [0.5, 3, 0.01, 1]) {
+      const res = await tool<{ entry: Entry }>(user, "update_meal_log", {
+        id: tinyRecipe.data.entries[0]!.id,
+        quantity: qty,
+      });
+      expect(res.isError, res.text).toBe(false);
+      fixedRecipe = res.data.entry;
+    }
+    expect(fixedRecipe!.kcal).toBe(directRecipe.data.entries[0]!.kcal);
+    expect(fixedRecipe!.proteinG).toBe(directRecipe.data.entries[0]!.proteinG);
+    expect(fixedRecipe!.fatG).toBe(directRecipe.data.entries[0]!.fatG);
+    expect(fixedRecipe!.carbsG).toBe(directRecipe.data.entries[0]!.carbsG);
+    expect(fixedRecipe!.potassiumMg).toBe(directRecipe.data.entries[0]!.potassiumMg);
+
+    // Edit recipe after logging; scaling the earlier entry must keep the logged basis.
+    await tool(user, "update_recipe", {
+      id: recipe.data.id,
+      servings: 1,
+      ingredients: [{ name: "ご飯", foodId: RICE_ID, grams: 300 }],
+    });
+    const scaledAfterRecipeEdit = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: tinyRecipe.data.entries[0]!.id,
+      quantity: 2,
+    });
+    expect(scaledAfterRecipeEdit.data.entry.kcal).toBe(directRecipe.data.entries[0]!.kcal * 2);
+
+    // 2. Dish (logAssistParts): 1.5g -> 150g matches direct 150g, and fractional totalGrams stays exact.
+    const directDish = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [
+        {
+          type: "dish",
+          dishName: "ご飯だけ",
+          originalText: "ご飯150g",
+          rationale: "テスト",
+          parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 150, rationale: "計上", status: "counted" }],
+        },
+      ],
+    });
+    const tinyDish = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "snack",
+      items: [
+        {
+          type: "dish",
+          dishName: "ご飯だけ",
+          originalText: "ご飯1.5g",
+          rationale: "テスト",
+          parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 1.5, rationale: "計上", status: "counted" }],
+        },
+      ],
+    });
+    const fixedDish = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: tinyDish.data.entries[0]!.id,
+      quantity: 150,
+    });
+    expect(fixedDish.isError, fixedDish.text).toBe(false);
+    expect(fixedDish.data.entry.kcal).toBe(directDish.data.entries[0]!.kcal);
+    expect(fixedDish.data.entry.proteinG).toBe(directDish.data.entries[0]!.proteinG);
+    expect(fixedDish.data.entry.fatG).toBe(directDish.data.entries[0]!.fatG);
+    expect(fixedDish.data.entry.carbsG).toBe(directDish.data.entries[0]!.carbsG);
+    expect(fixedDish.data.entry.potassiumMg).toBe(directDish.data.entries[0]!.potassiumMg);
+
+    const directFractional = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [
+        {
+          type: "dish",
+          dishName: "端数ご飯",
+          originalText: "ご飯154g",
+          rationale: "テスト",
+          parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 154, rationale: "計上", status: "counted" }],
+        },
+      ],
+    });
+    const fractionalDish = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "snack",
+      items: [
+        {
+          type: "dish",
+          dishName: "端数ご飯",
+          originalText: "ご飯1.54g",
+          rationale: "テスト",
+          parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 1.54, rationale: "計上", status: "counted" }],
+        },
+      ],
+    });
+    expect(fractionalDish.data.entries[0]!.quantity).toBe(1.5);
+    const fixedFractional = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: fractionalDish.data.entries[0]!.id,
+      quantity: 154,
+    });
+    expect(fixedFractional.data.entry.kcal).toBe(directFractional.data.entries[0]!.kcal);
+    expect(fixedFractional.data.entry.proteinG).toBe(directFractional.data.entries[0]!.proteinG);
+    expect(fixedFractional.data.entry.fatG).toBe(directFractional.data.entries[0]!.fatG);
+    expect(fixedFractional.data.entry.carbsG).toBe(directFractional.data.entries[0]!.carbsG);
+    expect(fixedFractional.data.entry.potassiumMg).toBe(directFractional.data.entries[0]!.potassiumMg);
+
+    // 3. Decomposition: tiny 0.01個 with nori 0.01g (rounded to 0 publicly) -> 1個 restores values and grams.
+    const onigiri = await createOnigiri(user);
+    const directDecomp = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [
+        {
+          type: "food",
+          foodId: onigiri,
+          quantity: 1,
+          unit: "個",
+          decomposition: { rationale: "1個の内訳", parts: ONIGIRI_PARTS },
+        },
+      ],
+    });
+    const tinyDecomp = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "dinner",
+      items: [
+        {
+          type: "food",
+          foodId: onigiri,
+          quantity: 0.01,
+          unit: "個",
+          decomposition: {
+            rationale: "0.01個の内訳",
+            parts: ONIGIRI_PARTS.map((p) => ({ ...p, grams: p.grams! * 0.01 })),
+          },
+        },
+      ],
+    });
+    expect(tinyDecomp.data.entries[0]!.basis!.decomposition!.parts.find((p) => p.foodId === NORI_ID)!.grams).toBe(0);
+    const fixedDecomp = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: tinyDecomp.data.entries[0]!.id,
+      quantity: 1,
+    });
+    expect(fixedDecomp.isError, fixedDecomp.text).toBe(false);
+    expect(fixedDecomp.data.entry.potassiumMg).toBe(directDecomp.data.entries[0]!.potassiumMg);
+    expect(fixedDecomp.data.entry.fiberG).toBe(directDecomp.data.entries[0]!.fiberG);
+    expect(fixedDecomp.data.entry.basis!.decomposition!.parts.find((p) => p.foodId === NORI_ID)!.grams).toBe(1);
+    expect(fixedDecomp.data.entry.basis!.decomposition!.check.kcal).toEqual(
+      directDecomp.data.entries[0]!.basis!.decomposition!.check.kcal,
+    );
+
+    // Replacing decomposition after scaling keeps the food's own unrounded basis and updates raw.decomposition.
+    await tool(user, "update_food", {
+      id: onigiri,
+      name: "鮭おにぎり（テスト）",
+      basisType: "serving",
+      basisLabel: "1個あたり",
+      kcal: 999,
+      proteinG: 50,
+      fatG: 50,
+      carbsG: 50,
+      saltG: 9.9,
+      defaultAmount: 1,
+      defaultUnit: "個",
+      unitGrams: 110,
+    });
+    const replacedDecomp = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: tinyDecomp.data.entries[0]!.id,
+      decomposition: {
+        rationale: "鮭を多めに差し替え",
+        parts: [
+          { partName: "ご飯", foodId: RICE_ID, grams: 90, rationale: "調整", status: "counted" },
+          { partName: "海苔", foodId: NORI_ID, grams: 1, rationale: "同じ", status: "counted" },
+          { partName: "鮭", foodId: SALMON_ID, grams: 19, rationale: "調整", status: "counted" },
+        ],
+      },
+    });
+    expect(replacedDecomp.isError, replacedDecomp.text).toBe(false);
+    expect(replacedDecomp.data.entry.kcal).toBe(180);
+    expect(replacedDecomp.data.entry.saltG).toBe(1.1);
+    const scaledNewDecomp = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: tinyDecomp.data.entries[0]!.id,
+      quantity: 2,
+    });
+    expect(scaledNewDecomp.data.entry.kcal).toBe(360);
+    expect(scaledNewDecomp.data.entry.saltG).toBe(2.2);
+    expect(scaledNewDecomp.data.entry.potassiumMg).toBeGreaterThan(directDecomp.data.entries[0]!.potassiumMg! * 2);
+    expect(scaledNewDecomp.data.entry.basis!.decomposition!.parts.find((p) => p.foodId === SALMON_ID)!.grams).toBe(38);
+  });
+
+  it("keeps the logged basis after food master edits and falls back safely for legacy or corrupt raw entries", async () => {
+    const user = "rescale-isolation";
+    const date = todayJst();
+    const food = await tool<{ id: number }>(user, "create_food", {
+      name: "マスタ変更テスト",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 156,
+      proteinG: 2.5,
+      fatG: 0.3,
+      carbsG: 37.1,
+      saltG: 0,
+      source: "manual",
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+    expect(food.isError, food.text).toBe(false);
+    const logged = await tool<{ entries: Entry[] }>(user, "log_meal", {
+      date,
+      slot: "lunch",
+      items: [{ type: "food", foodId: food.data.id, quantity: 1.5, unit: "g" }],
+    });
+    const logId = logged.data.entries[0]!.id;
+
+    // Master edit after logging must not affect rescaling the past log.
+    await tool(user, "update_food", {
+      id: food.data.id,
+      name: "マスタ変更テスト",
+      basisType: "per100g",
+      basisLabel: "100gあたり",
+      kcal: 900,
+      proteinG: 90,
+      fatG: 90,
+      carbsG: 90,
+      saltG: 9,
+      defaultAmount: 100,
+      defaultUnit: "g",
+    });
+    const rescaled = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: logId,
+      quantity: 150,
+    });
+    expect(rescaled.data.entry.kcal).toBe(234);
+    expect(rescaled.data.entry.proteinG).toBe(3.8);
+    expect(rescaled.data.entry.fatG).toBe(0.5);
+    expect(rescaled.data.entry.carbsG).toBe(55.7);
+    expect(rescaled.data.entry.saltG).toBe(0);
+
+    // Legacy log without `raw` and log with corrupt `raw` fall back to stored-value ratio scaling.
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(user));
+    let legacyId = 0;
+    let corruptId = 0;
+    await runInDurableObject(stub, async (_instance, state) => {
+      const now = Date.now();
+      state.storage.sql.exec(
+        `INSERT INTO meal_logs
+          (date, slot, food_id, food_name, quantity, unit, kcal, protein_g, fat_g, carbs_g, salt_g, nutrient_basis, created_at)
+         VALUES (?, 'dinner', ?, '旧ログ', 1.5, 'g', 2, 0, 0, 0.6, 0, ?, ?)`,
+        date,
+        food.data.id,
+        JSON.stringify({ v: 1, data: { source: "manual", estimated: [], decomposed: [], decomposition: null } }),
+        now,
+      );
+      legacyId = state.storage.sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").one().id;
+
+      state.storage.sql.exec(
+        `INSERT INTO meal_logs
+          (date, slot, food_id, food_name, quantity, unit, kcal, protein_g, fat_g, carbs_g, salt_g, nutrient_basis, created_at)
+         VALUES (?, 'snack', ?, '破損rawログ', 1.5, 'g', 2, 0, 0, 0.6, 0, ?, ?)`,
+        date,
+        food.data.id,
+        JSON.stringify({
+          v: 1,
+          data: {
+            source: "manual",
+            estimated: [],
+            decomposed: ["potassiumMg"],
+            decomposition: null,
+            raw: { quantity: -1, values: "broken" },
+          },
+        }),
+        now,
+      );
+      corruptId = state.storage.sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").one().id;
+    });
+
+    const legacyScaled = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: legacyId,
+      quantity: 150,
+    });
+    expect(legacyScaled.isError, legacyScaled.text).toBe(false);
+    expect(legacyScaled.data.entry.kcal).toBe(200);
+    expect(legacyScaled.data.entry.proteinG).toBe(0);
+    expect(legacyScaled.data.entry.fatG).toBe(0);
+    expect(legacyScaled.data.entry.carbsG).toBe(60);
+
+    const corruptScaled = await tool<{ entry: Entry }>(user, "update_meal_log", {
+      id: corruptId,
+      quantity: 150,
+    });
+    expect(corruptScaled.isError, corruptScaled.text).toBe(false);
+    expect(corruptScaled.data.entry.kcal).toBe(200);
+    expect(corruptScaled.data.entry.basis?.source).toBe("manual");
+    expect(corruptScaled.data.entry.basis?.decomposed).toEqual(["potassiumMg"]);
+  });
+});
+
+
