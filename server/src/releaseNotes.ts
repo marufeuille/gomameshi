@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-24-3",
+    title: "料理記録（log_meal）のつゆ・調味料ステータス（seasoningStatus）の判定基準を明確にしました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "log_meal の dish で指定する seasoningStatus の説明を整え、麺類・汁物・煮物などで具材やルウ等の一部調味料だけ申告され、めんつゆ・しょうゆ等の有無や量が不明で材料に含めていない場合は included ではなく unknown を選ぶ基準を明確にしました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-24-2",
     title: "似た食品の候補を探すツール（suggest_related_foods）を追加し、消費ペースの案内を整えました",
     scope: "all",

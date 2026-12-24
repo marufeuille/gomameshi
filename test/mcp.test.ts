@@ -3223,6 +3223,53 @@ describe("pre-save seasoning confirmation and meal salt totals (GOMA-329)", () =
     expect(res.data!.meal.saltMissingCount).toBe(1);
     expect(res.data!.meal.hasUnknownSeasoning).toBeUndefined();
   });
+
+  it("documents that partial seasoning without undeclared broth (e.g. curry soba roux without mentsuyu) requires seasoningStatus unknown", async () => {
+    type Listed = { name: string; description?: string; inputSchema?: unknown };
+    const stub = env.USER_DB.get(env.USER_DB.idFromName("goma329-tool-guidance"));
+    const tools = await runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "goma329-test",
+          audience: "https://test.example/mcp",
+          scope: ["read", "write"],
+        },
+        { userId: "goma329-tool-guidance" },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const json = res.headers.get("content-type")?.includes("text/event-stream")
+        ? body
+            .split("\n")
+            .filter((l: string) => l.startsWith("data:"))
+            .map((l: string) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+            .find((m: Record<string, unknown>) => "result" in m || "error" in m)
+        : (JSON.parse(body) as Record<string, unknown>);
+      return (json as { result: { tools: Listed[] } }).result.tools;
+    });
+    const logMealTool = tools.find((t: Listed) => t.name === "log_meal");
+    expect(logMealTool).toBeDefined();
+    expect(logMealTool!.description).toContain("すべて counted に含めた");
+    expect(logMealTool!.description).toContain("'included' にせず 'unknown' にする");
+    const schemaJson = JSON.stringify(logMealTool!.inputSchema);
+    expect(schemaJson).toContain("すべて counted に含めた");
+    expect(schemaJson).toContain('\\"included\\" にせず \\"unknown\\" にする');
+  });
 });
 
 describe("suggest_related_foods and consumption pace guidance (GOMA-328)", () => {
