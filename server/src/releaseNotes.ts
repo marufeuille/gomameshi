@@ -51,6 +51,26 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-24-2",
+    title: "似た食品の候補を探すツール（suggest_related_foods）を追加し、消費ペースの案内を整えました",
+    scope: "all",
+    announce: true,
+    items: [
+      {
+        kind: "added",
+        text: "基準の食品に似た食品の候補を返す読み取り専用ツール suggest_related_foods を追加しました。scope で「記録したことのある食品（used、既定）」と「食品マスタ全体（all）」を選べ、100g あたりの比較用栄養値（per100g、nutrients 指定対応）とスコア内訳（nutrientScore / nameScore）、グラム換算できず除外した食品一覧（skipped）を返します。",
+      },
+      {
+        kind: "improved",
+        text: "似た食品のスコア計算でエネルギー密度の違いも考慮するようにし、濃縮された粉類や高カロリーな揚げ物が牛乳などの日常食品より上位に出にくくなりました。",
+      },
+      {
+        kind: "fixed",
+        text: "get_consumption の説明文を実挙動（合計グラム・週／月／年あたりのペース）に合わせて修正し、消費量の集計（例: 牛乳を月にどれだけ飲むか）や置き換え候補探しで保存済みグループ・suggest_related_foods と組み合わせる手順、体積への換算は目安として案内する旨を追記しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-24",
     title: "料理記録でつゆ・調味料の抜けを保存前に確認し、1食の食塩合計を返すようにしました",
     scope: "all",

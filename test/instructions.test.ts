@@ -9,8 +9,9 @@ describe("meal-logging rules", () => {
 
   it("keeps the instructions short, since every MCP session sends them", () => {
     // 1,546 characters before GitHub #22; raised from 900 to 1,050 in GOMA-285
-    // for user-chosen target & no-saved-demographics rules.
-    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(1050);
+    // for user-chosen target & no-saved-demographics rules, and to 1,150 in
+    // GOMA-328 for consumption pace & related-food suggestion routing.
+    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(1150);
   });
 
   it("says when to record at once and when to confirm first (GitHub #20)", () => {
@@ -42,5 +43,10 @@ describe("meal-logging rules", () => {
   it("allows immediate logging for readable labels with explicit quantity", () => {
     expect(INSTRUCTIONS).toMatch(/すぐ記録: .*ラベル読取＋量明示/);
     expect(INSTRUCTIONS).toContain("Web調査の新規登録");
+  });
+
+  it("routes consumption pace and related-food replacement queries (GOMA-328)", () => {
+    expect(INSTRUCTIONS).toContain("list_consumption_groups / get_consumption");
+    expect(INSTRUCTIONS).toContain("suggest_related_foods");
   });
 });

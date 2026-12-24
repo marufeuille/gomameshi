@@ -3225,6 +3225,426 @@ describe("pre-save seasoning confirmation and meal salt totals (GOMA-329)", () =
   });
 });
 
+describe("suggest_related_foods and consumption pace guidance (GOMA-328)", () => {
+  const MILK_ID = 1_013_003;
+  const RAW_MILK_ID = 1_013_002;
+  const RICH_PROCESSED_MILK_ID = 1_013_004;
+  const COFFEE_MILK_ID = 1_013_007;
+  const WHOLE_MILK_POWDER_ID = 1_013_009;
+  const FRIED_SQUID_ID = 1_018_019;
+  const CHICKEN_BREAST_ID = 1_011_220;
+  const today = todayJst();
 
+  interface ListedTool {
+    name: string;
+    description?: string;
+    annotations?: {
+      readOnlyHint?: boolean;
+      destructiveHint?: boolean;
+      openWorldHint?: boolean;
+    };
+  }
 
+  interface RelatedResponse {
+    scope: "used" | "all";
+    suggestions: Array<{
+      food: Record<string, unknown> & { id: number; name: string };
+      per100g: Record<string, unknown>;
+      score: number;
+      nutrientScore: number;
+      nameScore: number;
+      similarTo: string;
+    }>;
+    skipped: {
+      count: number;
+      foods: Array<{
+        id: number;
+        name: string;
+        role: "base" | "candidate";
+        reason: "no_unit_grams";
+      }>;
+    };
+  }
 
+  async function mcpRpc<T>(userName: string, method: string, params: unknown = {}): Promise<T> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "goma328-test",
+          audience: "https://test.example/mcp",
+          scope: ["read", "write"],
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const json = res.headers.get("content-type")?.includes("text/event-stream")
+        ? body
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+            .find((m) => "result" in m || "error" in m)
+        : (JSON.parse(body) as Record<string, unknown>);
+      return (json as { result: T }).result;
+    });
+  }
+
+  async function callTool<T = Record<string, unknown>>(
+    userName: string,
+    name: string,
+    args: unknown,
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const result = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      userName,
+      "tools/call",
+      { name, arguments: args },
+    );
+    const text = result.content[0]!.text;
+    return {
+      isError: result.isError === true,
+      text,
+      data: (result.isError ? null : JSON.parse(text)) as T | null,
+    };
+  }
+
+  it("registers suggest_related_foods as read-only and aligns get_consumption description", async () => {
+    const { tools } = await mcpRpc<{ tools: ListedTool[] }>("goma328-tools", "tools/list");
+    const suggestTool = tools.find((t) => t.name === "suggest_related_foods");
+    const getConsumptionTool = tools.find((t) => t.name === "get_consumption");
+
+    expect(suggestTool?.annotations).toMatchObject({
+      readOnlyHint: true,
+      openWorldHint: false,
+    });
+    expect(suggestTool?.description).toContain('"used"');
+    expect(suggestTool?.description).toContain('"all"');
+    expect(suggestTool?.description).toContain("per100g");
+    expect(suggestTool?.description).toContain("skipped");
+
+    expect(getConsumptionTool?.description).toContain("perWeek / perMonth / perYear");
+    expect(getConsumptionTool?.description).not.toContain("1日・1週あたり");
+    expect(getConsumptionTool?.description).toContain("牛乳を月にどれくらい飲む");
+    expect(getConsumptionTool?.description).toContain("suggest_related_foods");
+    expect(getConsumptionTool?.description).toContain("1000g ≒ 約 1L");
+  });
+
+  it("suggests non-牛乳 milk drinks in used/all scopes, returns per100g comparison nutrients, and reports skipped unconverted foods", async () => {
+    const user = "goma328-milk-suggestions";
+
+    // High-protein fat-free milk drink registered per serving WITH unitGrams (no "牛乳" in name).
+    const savas = await callTool<{ id: number }>(user, "create_food", {
+      name: "ザバス ミルクプロテイン 脂肪0 ココア",
+      basisType: "serving",
+      basisLabel: "1本",
+      kcal: 100,
+      proteinG: 15,
+      fatG: 0,
+      carbsG: 10,
+      saltG: 0.3,
+      calciumMg: 400,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "本",
+      unitGrams: 200,
+    });
+    expect(savas.isError, savas.text).toBe(false);
+    const savasId = savas.data!.id;
+
+    // High-protein fat-free drink registered per 100 g (no "牛乳" in name).
+    const highProtein = await callTool<{ id: number }>(user, "create_food", {
+      name: "高たんぱく無脂肪ドリンク",
+      basisType: "per100g",
+      basisLabel: "100g",
+      kcal: 48,
+      proteinG: 8,
+      fatG: 0,
+      carbsG: 4,
+      saltG: 0.1,
+      source: "manual",
+      defaultAmount: 200,
+      defaultUnit: "g",
+    });
+    expect(highProtein.isError, highProtein.text).toBe(false);
+    const highProteinId = highProtein.data!.id;
+
+    // Unadjusted soy milk (no "牛乳" in name).
+    const soyMilk = await callTool<{ id: number }>(user, "create_food", {
+      name: "おいしい無調整豆乳",
+      basisType: "per100g",
+      basisLabel: "100g",
+      kcal: 46,
+      proteinG: 3.6,
+      fatG: 2.0,
+      carbsG: 3.1,
+      saltG: 0,
+      fiberG: 0.2,
+      source: "manual",
+      defaultAmount: 200,
+      defaultUnit: "g",
+    });
+    expect(soyMilk.isError, soyMilk.text).toBe(false);
+    const soyMilkId = soyMilk.data!.id;
+
+    // Serving-basis drink WITHOUT unitGrams (must appear in skipped when in scope).
+    const unconvertedUsed = await callTool<{ id: number }>(user, "create_food", {
+      name: "プロテイン1本（換算なし）",
+      basisType: "serving",
+      basisLabel: "1本",
+      kcal: 110,
+      proteinG: 15,
+      fatG: 0.5,
+      carbsG: 10,
+      saltG: 0.2,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(unconvertedUsed.isError, unconvertedUsed.text).toBe(false);
+    const unconvertedUsedId = unconvertedUsed.data!.id;
+
+    // Unused custom milk drink (should appear in scope: "all", not in scope: "used").
+    const unusedMilkDrink = await callTool<{ id: number }>(user, "create_food", {
+      name: "未記録の特濃乳飲料",
+      basisType: "per100g",
+      basisLabel: "100g",
+      kcal: 74,
+      proteinG: 3.4,
+      fatG: 4.4,
+      carbsG: 5.2,
+      saltG: 0.1,
+      source: "manual",
+      defaultAmount: 200,
+      defaultUnit: "g",
+    });
+    expect(unusedMilkDrink.isError, unusedMilkDrink.text).toBe(false);
+    const unusedMilkDrinkId = unusedMilkDrink.data!.id;
+
+    // Unused unconverted food (should appear in skipped only for scope: "all").
+    const unconvertedUnused = await callTool<{ id: number }>(user, "create_food", {
+      name: "未記録の換算なしドリンク",
+      basisType: "serving",
+      basisLabel: "1本",
+      kcal: 90,
+      proteinG: 10,
+      fatG: 0,
+      carbsG: 12,
+      saltG: 0.1,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(unconvertedUnused.isError, unconvertedUnused.text).toBe(false);
+
+    // Log used foods (including unrelated rice and chicken breast).
+    const logRes = await callTool(user, "log_meal", {
+      date: today,
+      slot: "breakfast",
+      separateFoods: true,
+      items: [
+        { type: "food", foodId: MILK_ID, quantity: 200, unit: "g" },
+        { type: "food", foodId: savasId, quantity: 1, unit: "本" },
+        { type: "food", foodId: highProteinId, quantity: 200, unit: "g" },
+        { type: "food", foodId: soyMilkId, quantity: 200, unit: "g" },
+        { type: "food", foodId: unconvertedUsedId, quantity: 1, unit: "本" },
+        { type: "food", foodId: RICE_ID, quantity: 150, unit: "g" },
+        { type: "food", foodId: CHICKEN_BREAST_ID, quantity: 100, unit: "g" },
+      ],
+    });
+    expect(logRes.isError, logRes.text).toBe(false);
+
+    // 1. Default scope ("used"): finds logged non-牛乳 milk drinks, skips unused & unrelated.
+    const usedRes = await callTool<RelatedResponse>(user, "suggest_related_foods", {
+      foodIds: [MILK_ID],
+    });
+    expect(usedRes.isError, usedRes.text).toBe(false);
+    expect(usedRes.data!.scope).toBe("used");
+    const usedIds = usedRes.data!.suggestions.map((s) => s.food.id);
+    expect(usedIds).toContain(savasId);
+    expect(usedIds).toContain(highProteinId);
+    expect(usedIds).toContain(soyMilkId);
+    expect(usedIds).not.toContain(MILK_ID);
+    expect(usedIds).not.toContain(unusedMilkDrinkId);
+    expect(usedIds).not.toContain(RICE_ID);
+    expect(usedIds).not.toContain(CHICKEN_BREAST_ID);
+
+    // Normalized per100g comparison values match 100 / 200 scaling for serving-basis food.
+    const savasItem = usedRes.data!.suggestions.find((s) => s.food.id === savasId)!;
+    expect(savasItem.food.kcal).toBe(100);
+    expect(savasItem.per100g).toMatchObject({
+      kcal: 50,
+      proteinG: 7.5,
+      fatG: 0,
+      carbsG: 5,
+      saltG: 0.15,
+    });
+    expect(savasItem.nutrientScore).toBeGreaterThan(0.7);
+    expect(savasItem.nameScore).toBe(0);
+    expect(savasItem.similarTo).toBe("牛乳");
+
+    // Only in-scope unconverted food is reported in skipped.
+    expect(usedRes.data!.skipped).toEqual({
+      count: 1,
+      foods: [
+        {
+          id: unconvertedUsedId,
+          name: "プロテイン1本（換算なし）",
+          role: "candidate",
+          reason: "no_unit_grams",
+        },
+      ],
+    });
+
+    // 2. nutrients selection applies to both food and per100g.
+    const filteredRes = await callTool<RelatedResponse>(user, "suggest_related_foods", {
+      foodIds: [MILK_ID],
+      nutrients: ["proteinG", "fatG", "calciumMg"],
+    });
+    expect(filteredRes.isError, filteredRes.text).toBe(false);
+    const filteredSavas = filteredRes.data!.suggestions.find((s) => s.food.id === savasId)!;
+    expect(filteredSavas.food.proteinG).toBe(15);
+    expect(filteredSavas.food.calciumMg).toBe(400);
+    expect(filteredSavas.food.kcal).toBeUndefined();
+    expect(filteredSavas.per100g).toEqual({ proteinG: 7.5, fatG: 0, calciumMg: 200 });
+
+    // 3. scope: "all" searches the entire master (including unused milk drinks)
+    // and keeps concentrated powders / fried foods out of the top 15.
+    const allRes = await callTool<RelatedResponse>(user, "suggest_related_foods", {
+      foodIds: [MILK_ID],
+      scope: "all",
+      limit: 15,
+    });
+    expect(allRes.isError, allRes.text).toBe(false);
+    expect(allRes.data!.scope).toBe("all");
+    const allIds = allRes.data!.suggestions.map((s) => s.food.id);
+    expect(allIds).toContain(RAW_MILK_ID);
+    expect(allIds).toContain(RICH_PROCESSED_MILK_ID);
+    expect(allIds).toContain(COFFEE_MILK_ID);
+    expect(allIds).toContain(unusedMilkDrinkId);
+    expect(allIds).not.toContain(WHOLE_MILK_POWDER_ID);
+    expect(allIds).not.toContain(FRIED_SQUID_ID);
+    expect(allRes.data!.skipped.count).toBe(2);
+
+    // 4. Base food lacking unitGrams returns empty suggestions with role: "base" in skipped.
+    const badBaseRes = await callTool<RelatedResponse>(user, "suggest_related_foods", {
+      foodIds: [unconvertedUsedId],
+    });
+    expect(badBaseRes.isError, badBaseRes.text).toBe(false);
+    expect(badBaseRes.data!.suggestions).toEqual([]);
+    expect(badBaseRes.data!.skipped).toEqual({
+      count: 1,
+      foods: [
+        {
+          id: unconvertedUsedId,
+          name: "プロテイン1本（換算なし）",
+          role: "base",
+          reason: "no_unit_grams",
+        },
+      ],
+    });
+
+    // 5. End-to-end flow: save confirmed candidates as a group and query consumption pace.
+    const saved = await callTool<{
+      group: { id: number; name: string; foods: Array<{ id: number; name: string }> };
+    }>(user, "save_consumption_group", {
+      name: "牛乳・乳飲料",
+      foodIds: [MILK_ID, savasId],
+    });
+    expect(saved.isError, saved.text).toBe(false);
+    const groups = await callTool<{ groups: Array<{ id: number; name: string; foods: Array<{ id: number }> }> }>(
+      user,
+      "list_consumption_groups",
+      {},
+    );
+    expect(groups.isError, groups.text).toBe(false);
+    const milkGroup = groups.data!.groups.find((g) => g.name === "牛乳・乳飲料")!;
+    expect(milkGroup.foods.map((f) => f.id)).toEqual([MILK_ID, savasId]);
+
+    const consumption = await callTool<{
+      observationDays: number;
+      total: {
+        grams: number | null;
+        perWeek: number | null;
+        perMonth: number | null;
+        perYear: number | null;
+        entries: number;
+      };
+      foods: Array<{ foodId: number; grams: number | null }>;
+    }>(user, "get_consumption", {
+      foodIds: milkGroup.foods.map((f) => f.id),
+      days: 30,
+    });
+    expect(consumption.isError, consumption.text).toBe(false);
+    expect(consumption.data!.observationDays).toBe(1);
+    expect(consumption.data!.total.grams).toBe(400);
+    expect(consumption.data!.total.entries).toBe(2);
+    expect(consumption.data!.total.perWeek).toBe(2800);
+    expect(consumption.data!.total.perMonth).toBeCloseTo(12175, 0);
+    expect(consumption.data!.total.perYear).toBe(146100);
+    expect(consumption.data!.foods).toEqual([
+      expect.objectContaining({ foodId: MILK_ID, grams: 200 }),
+      expect.objectContaining({ foodId: savasId, grams: 200 }),
+    ]);
+  });
+
+  it("handles small serving unitGrams whose scaled per100g micronutrient exceeds MICRO_MAX", async () => {
+    const user = "goma328-small-serving";
+    const base = await callTool<{ id: number }>(user, "create_food", {
+      name: "比較ベース粉末",
+      basisType: "per100g",
+      basisLabel: "100g",
+      kcal: 400,
+      proteinG: 20,
+      fatG: 10,
+      carbsG: 60,
+      saltG: 1,
+      source: "manual",
+      defaultAmount: 10,
+      defaultUnit: "g",
+    });
+    const smallServing = await callTool<{ id: number }>(user, "create_food", {
+      name: "比較ベース小袋",
+      basisType: "serving",
+      basisLabel: "1包",
+      kcal: 2,
+      proteinG: 0.1,
+      fatG: 0.05,
+      carbsG: 0.3,
+      saltG: 0.005,
+      vitaminCMg: 100,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "包",
+      unitGrams: 0.5,
+    });
+    expect(smallServing.isError, smallServing.text).toBe(false);
+    await callTool(user, "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: smallServing.data!.id, quantity: 1, unit: "包" }],
+    });
+    const res = await callTool<RelatedResponse>(user, "suggest_related_foods", {
+      foodIds: [base.data!.id],
+      nutrients: "all",
+    });
+    expect(res.isError, res.text).toBe(false);
+    const match = res.data!.suggestions.find((s) => s.food.id === smallServing.data!.id);
+    expect(match).toBeDefined();
+    expect(match!.per100g.vitaminCMg).toBe(20000);
+  });
+});

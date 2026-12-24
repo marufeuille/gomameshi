@@ -1675,7 +1675,13 @@ async function computeConsumption(
 function nutrientVector(food: FoodRow): number[] | null {
   let k = 1;
   if (food.basisType === "serving") {
-    if (food.unitGrams == null || food.unitGrams <= 0) return null;
+    if (
+      food.unitGrams == null ||
+      !Number.isFinite(food.unitGrams) ||
+      food.unitGrams < MIN_UNIT_GRAMS
+    ) {
+      return null;
+    }
     k = 100 / food.unitGrams;
   }
   return [
@@ -1687,6 +1693,76 @@ function nutrientVector(food: FoodRow): number[] | null {
     (food.fiberG ?? 0) * k,
   ];
 }
+
+/**
+ * Nutrient similarity in [0, 1], blending cosine direction (macro/energy
+ * ratio) with vector magnitude ratio so concentrated powders or fried foods
+ * with similar PFC ratios do not outrank comparable everyday foods.
+ */
+function nutrientSimilarity(a: number[], b: number[]): number {
+  let dot = 0,
+    na = 0,
+    nb = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const va = a[i] ?? 0;
+    const vb = b[i] ?? 0;
+    dot += va * vb;
+    na += va * va;
+    nb += vb * vb;
+  }
+  if (na <= 0 || nb <= 0) return 0;
+  const normA = Math.sqrt(na);
+  const normB = Math.sqrt(nb);
+  const cos = Math.min(1, Math.max(0, dot / (normA * normB)));
+  const mag = Math.min(normA, normB) / Math.max(normA, normB);
+  return cos * (0.5 + 0.5 * mag);
+}
+
+// Per-100 g comparison values can exceed per-entry MICRO_MAX when a serving
+// food has a small unitGrams (e.g. a 1 g serving scaled to 100 g).
+const per100gMicroZod = Object.fromEntries(
+  MICRO_KEYS.map((k) => [k, z.number().min(0).nullable()]),
+) as MicroZodShape;
+
+const per100gOut = z.object({
+  kcal: z.number().min(0),
+  proteinG: z.number().min(0),
+  fatG: z.number().min(0),
+  carbsG: z.number().min(0),
+  saltG: z.number().min(0).nullable(),
+  ...per100gMicroZod,
+  sugarG: z.number().min(0).nullable(),
+});
+
+function toPer100gOut(food: FoodRow): z.infer<typeof per100gOut> | null {
+  if (food.basisType === "per100g") {
+    return {
+      kcal: food.kcal,
+      proteinG: food.proteinG,
+      fatG: food.fatG,
+      carbsG: food.carbsG,
+      saltG: food.saltG,
+      ...microsOf(food),
+      sugarG: sugarOf(food.carbsG, food.fiberG),
+    };
+  }
+  if (
+    food.unitGrams == null ||
+    !Number.isFinite(food.unitGrams) ||
+    food.unitGrams < MIN_UNIT_GRAMS
+  ) {
+    return null;
+  }
+  const scaled = roundSnapshot(
+    scaleRawSnapshot(rawValuesOfFood(food), 100 / food.unitGrams),
+  );
+  return {
+    ...scaled,
+    sugarG: sugarOf(scaled.carbsG, scaled.fiberG),
+  };
+}
+
+const RELATED_SKIPPED_LIST_LIMIT = 50;
 
 /** Character bigrams of the folded core name, for name similarity. */
 function nameBigrams(name: string): Set<string> {
@@ -4329,80 +4405,178 @@ export const Actions = {
 
   suggestRelatedFoods: defineAction({
     description:
-      "Suggests foods worth adding to a consumption selection: candidates ranked by nutrient-profile cosine similarity (per-100 g P/F/C/kcal/salt/fiber vectors) blended with name similarity (character bigrams of the folded core name), each tagged with the selected food it most resembles. Foods already selected are excluded; foods whose per-100 g vector cannot be derived (serving basis without unit grams) are skipped. Suggestions only — nothing is grouped automatically.",
+      "Suggests foods worth adding to a consumption selection or considering as replacements: candidates ranked by magnitude-aware nutrient-profile similarity (per-100 g P/F/C/kcal/salt/fiber vectors) blended with name similarity (character bigrams of the folded core name), each tagged with the selected food it most resembles and normalized per-100 g nutrients for comparison. `scope` selects already-logged foods (`used`, default) or the whole master (`all`). Foods already selected are excluded; foods whose per-100 g vector cannot be derived (serving basis without valid unit grams) are skipped and reported in `skipped`. Suggestions only — nothing is grouped automatically.",
     request: z.object({
       foodIds: z.array(z.number().int().positive()).min(1).max(30),
+      scope: z
+        .enum(["used", "all"])
+        .optional()
+        .describe(
+          '候補を探す範囲。"used"（既定）は記録したことのある食品のみ（消費量の集計向け）、"all" は食品マスタ全体（置き換え候補探し向け）。',
+        ),
+      limit: z
+        .number()
+        .int()
+        .positive()
+        .max(30)
+        .optional()
+        .describe("返す候補の最大件数（既定10・最大30）。"),
     }),
     response: z.object({
+      scope: z.enum(["used", "all"]),
       suggestions: z.array(
         z.object({
           food: foodOut,
+          per100g: per100gOut,
           score: z.number(),
+          nutrientScore: z.number(),
+          nameScore: z.number(),
           similarTo: z.string(),
         }),
       ),
+      skipped: z.object({
+        count: z.number(),
+        foods: z.array(
+          z.object({
+            id: z.number(),
+            name: z.string(),
+            role: z.enum(["base", "candidate"]),
+            reason: z.literal("no_unit_grams"),
+          }),
+        ),
+      }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const selected = new Set(args.foodIds);
+      const scope = args.scope ?? "used";
+      const limit = args.limit ?? 10;
+      const uniqueFoodIds = [...new Set(args.foodIds)];
+      const selected = new Set(uniqueFoodIds);
       const rows = (await loadAllFoods(db)).filter((f) => f.deletedAt == null);
       const byId = new Map(rows.map((f) => [f.id, f]));
-      const bases = args.foodIds
-        .map((id) => byId.get(id))
-        .filter((f): f is FoodRow => f != null)
-        .map((f) => ({
-          name: f.name,
-          vec: nutrientVector(f),
-          grams: nameBigrams(f.name),
-        }))
-        .filter(
-          (b): b is { name: string; vec: number[]; grams: Set<string> } =>
-            b.vec != null,
-        );
-      if (bases.length === 0) return { suggestions: [] };
+
+      const bases: Array<{ name: string; vec: number[]; grams: Set<string> }> = [];
+      const skippedBases: Array<{
+        id: number;
+        name: string;
+        role: "base";
+        reason: "no_unit_grams";
+      }> = [];
+      for (const id of uniqueFoodIds) {
+        const f = byId.get(id);
+        if (!f) continue;
+        const vec = nutrientVector(f);
+        if (vec == null) {
+          skippedBases.push({
+            id: f.id,
+            name: f.name,
+            role: "base",
+            reason: "no_unit_grams",
+          });
+          continue;
+        }
+        bases.push({ name: f.name, vec, grams: nameBigrams(f.name) });
+      }
+      if (bases.length === 0) {
+        return {
+          scope,
+          suggestions: [],
+          skipped: {
+            count: skippedBases.length,
+            foods: skippedBases.slice(0, RELATED_SKIPPED_LIST_LIMIT),
+          },
+        };
+      }
+
+      const skippedCandidates: Array<{
+        id: number;
+        name: string;
+        useCount: number;
+        role: "candidate";
+        reason: "no_unit_grams";
+      }> = [];
       const scored: Array<{
         food: FoodRow;
+        per100g: z.infer<typeof per100gOut>;
         score: number;
+        nutrientScore: number;
+        nameScore: number;
         similarTo: string;
       }> = [];
       for (const cand of rows) {
         if (selected.has(cand.id)) continue;
+        if (scope === "used" && cand.useCount <= 0) continue;
         const vec = nutrientVector(cand);
-        if (vec == null) continue;
+        const per100g = vec == null ? null : toPer100gOut(cand);
+        if (vec == null || per100g == null) {
+          skippedCandidates.push({
+            id: cand.id,
+            name: cand.name,
+            useCount: cand.useCount,
+            role: "candidate",
+            reason: "no_unit_grams",
+          });
+          continue;
+        }
         const candGrams = nameBigrams(cand.name);
-        let best = 0;
+        let bestScore = 0;
+        let bestNutrientScore = 0;
+        let bestNameScore = 0;
         let bestName = "";
         for (const base of bases) {
-          let dot = 0,
-            na = 0,
-            nb = 0;
-          for (let i = 0; i < vec.length; i += 1) {
-            const a = vec[i] ?? 0;
-            const b = base.vec[i] ?? 0;
-            dot += a * b;
-            na += a * a;
-            nb += b * b;
-          }
-          const cos = na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
-          const score = cos * 0.7 + jaccard(candGrams, base.grams) * 0.3;
-          if (score > best) {
-            best = score;
+          const ns = nutrientSimilarity(vec, base.vec);
+          const js = jaccard(candGrams, base.grams);
+          const score = ns * 0.7 + js * 0.3;
+          if (score > bestScore) {
+            bestScore = score;
+            bestNutrientScore = ns;
+            bestNameScore = js;
             bestName = base.name;
           }
         }
-        if (best >= 0.35) {
-          scored.push({ food: cand, score: best, similarTo: bestName });
+        if (bestScore >= 0.35) {
+          scored.push({
+            food: cand,
+            per100g,
+            score: bestScore,
+            nutrientScore: bestNutrientScore,
+            nameScore: bestNameScore,
+            similarTo: bestName,
+          });
         }
       }
       scored.sort(
-        (a, b) => b.score - a.score || b.food.useCount - a.food.useCount,
+        (a, b) =>
+          b.score - a.score ||
+          b.food.useCount - a.food.useCount ||
+          a.food.id - b.food.id,
       );
+      skippedCandidates.sort(
+        (a, b) => b.useCount - a.useCount || a.id - b.id,
+      );
+      const skippedFoods = [
+        ...skippedBases,
+        ...skippedCandidates.map(({ id, name, role, reason }) => ({
+          id,
+          name,
+          role,
+          reason,
+        })),
+      ];
       return {
-        suggestions: scored.slice(0, 10).map((s) => ({
+        scope,
+        suggestions: scored.slice(0, limit).map((s) => ({
           food: toFoodOut(s.food),
+          per100g: s.per100g,
           score: Math.round(s.score * 100) / 100,
+          nutrientScore: Math.round(s.nutrientScore * 100) / 100,
+          nameScore: Math.round(s.nameScore * 100) / 100,
           similarTo: s.similarTo,
         })),
+        skipped: {
+          count: skippedFoods.length,
+          foods: skippedFoods.slice(0, RELATED_SKIPPED_LIST_LIMIT),
+        },
       };
     },
   }),
