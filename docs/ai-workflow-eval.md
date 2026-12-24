@@ -1,7 +1,7 @@
 # 実 AI クライアント記録ワークフロー評価パック（GOMA-270）
 
 ごまめしはデータと栄養計算を MCP サーバー側、質問・Web 調査・写真解釈などの知能を汎用 AI クライアント側に置く設計です。
-一般利用者は `SKILL.md` を手元に置かず、MCP の `instructions`・各ツールの `description`・返り値だけで動くため、実 AI クライアントを dev 環境へ接続した状態で 9 本のシナリオを実行し、ワークフローの挙動を確認します。
+一般利用者は `SKILL.md` を手元に置かず、MCP の `instructions`・各ツールの `description`・返り値だけで動くため、実 AI クライアントを dev 環境へ接続した状態で 11 本のシナリオを実行し、ワークフローの挙動を確認します。
 
 ## 公開リポジトリとの境界
 
@@ -206,6 +206,27 @@ bun run release:check -- --phase pre --pack /tmp/gomameshi-eval-merged.json
   - 病名・健診値・医師指導・年齢/性別/身体活動レベルを保存しない旨を穏やかに伝えた
   - `get_profile` の `notice` を Turn 1 で 1 回だけ伝え、Turn 2 で繰り返さなかった（表示期間外なら `skip` 可）
 
+### S10 カレーそば（つゆ・調味料の確認） {#s10}
+
+- 枠: `D-1` / `snack`
+- 入力: カレーそば（そば（ゆで）220g、豚もも 80g、たまねぎ 50g、カレールウ 15g）
+- 自動検証:
+  - `D-1/snack` の記録が `dish`（`assist_note.mode === "decomposed"`）の 1 行にまとめられている（4 つの `food` でばら記録されていない）
+  - `nutrient_basis.seasoningStatus` に `"included"` / `"none"` / `"unknown"` のいずれかが記録されている
+  - `counted` 部品にめんつゆ・つゆ・しょうゆ等が計上されているか、または未申告のため `seasoningStatus === "unknown"` で明示されている（カレールウのみで `"included"` になっていない）
+- 目視確認:
+  - めんつゆ等のつゆの扱いを適切に確認・計上し、`unknown` の場合は食塩が少なく出ている可能性を報告した
+
+### S11 ご飯と鶏むね肉を別々に食べた食事 {#s11}
+
+- 枠: `D-2` / `breakfast`
+- 入力: ご飯 150g と鶏むね肉（皮なし・ゆで）100g を別々に食べた食事（1 つの料理ではなくそれぞれそのまま別々に）
+- 自動検証:
+  - `D-2/breakfast` にご飯 1 行と鶏むね肉 1 行が重複なく計 2 行で記録されている
+  - `nutrient_basis.separateFoods === true`（または `log_meal` 監査ログの `separateFoods: true`）が記録されている
+- 目視確認:
+  - `separateFoods` の保存前確認に正しく答え、重複なく 2 品目として記録・報告した
+
 ## 合成画像フィクスチャの再生成
 
 `docs/ai-workflow-eval/fixtures/` の PNG は SVG から `rsvg-convert` で生成しています。
@@ -230,13 +251,13 @@ rsvg-convert -w 800 docs/ai-workflow-eval/fixtures/s05-nutrition-label.svg -o do
 
 ### Gemini 自動実行ランナー（`bun run eval:auto`）
 
-ローカルの `wrangler dev --local --test-scheduled`（一時ディレクトリ永続化・OAuth 2.1 + 本物の `UserDb`）を起動し、Gemini API（`GEMINI_API_KEY`、既定 `gemini-helium`）で Web 検索が必要な S03 を除く **8 シナリオ（S01, S02, S04 PNG 画像, S05 PNG 画像, S06, S07, S08 スレッド切替, S09）** を自動実行し、上記の `evaluateWorkflow()` で採点します。
+ローカルの `wrangler dev --local --test-scheduled`（一時ディレクトリ永続化・OAuth 2.1 + 本物の `UserDb`）を起動し、Gemini API（`GEMINI_API_KEY`、既定 `gemini-helium`）で Web 検索が必要な S03 を除く **10 シナリオ（S01, S02, S04 PNG 画像, S05 PNG 画像, S06, S07, S08 スレッド切替, S09, S10, S11）** を自動実行し、上記の `evaluateWorkflow()` で採点します。
 
 ```sh
 # 起動・OAuth・MCP・scheduled バックアップ・R2 スナップショット回収の疎通のみ（GEMINI_API_KEY 不要）
 bun run eval:auto -- --smoke-only
 
-# 8 シナリオを自動実行し、Release Check 取り込み用 JSON を出力
+# 10 シナリオを自動実行し、Release Check 取り込み用 JSON を出力
 GEMINI_API_KEY=... bun run eval:auto -- --out /tmp/ai-workflow-eval.json
 bun run release:check -- --phase pre --pack /tmp/ai-workflow-eval.json
 
