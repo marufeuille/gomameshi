@@ -401,6 +401,7 @@ describe("filling label gaps by decomposition", () => {
           dishName: "テスト丼",
           originalText: "鮭丼",
           rationale: "テスト",
+          seasoningStatus: "included",
           parts: ONIGIRI_PARTS,
         },
       ],
@@ -943,6 +944,7 @@ describe("web lookup sources and confidence (GOMA-287)", () => {
           dishName: "卵と類似パウダー料理",
           originalText: "卵と類似パウダーを混ぜたもの",
           rationale: "テスト",
+          seasoningStatus: "none",
           parts: [
             { partName: "卵", foodId: EGG_ID, grams: 50, rationale: "テスト", status: "counted" },
             { partName: "類似パウダー", foodId: similar.data.id, grams: 30, rationale: "テスト", status: "counted" },
@@ -1601,6 +1603,7 @@ describe("dish and recipe missing-nutrient propagation and incomplete flag (GOMA
           dishName: "ソースご飯プレート",
           originalText: "ご飯とprobe sauceと未知の具",
           rationale: "再現テスト",
+          seasoningStatus: "included",
           parts: [
             { partName: "ご飯", foodId: RICE_ID, grams: 200, rationale: "計上", status: "counted" },
             {
@@ -1672,6 +1675,7 @@ describe("dish and recipe missing-nutrient propagation and incomplete flag (GOMA
           dishName: "お茶漬け風",
           originalText: "ご飯に水",
           rationale: "excluded は欠けにしない",
+          seasoningStatus: "none",
           parts: [
             { partName: "ご飯", foodId: RICE_ID, grams: 150, rationale: "計上", status: "counted" },
             { partName: "水", foodId: null, grams: 150, rationale: "計算外", status: "excluded" },
@@ -1723,6 +1727,7 @@ describe("dish and recipe missing-nutrient propagation and incomplete flag (GOMA
           dishName: "換算不可部品つき",
           originalText: "ご飯と換算不可食品",
           rationale: "unmatched に落ちるケース",
+          seasoningStatus: "none",
           parts: [
             { partName: "ご飯", foodId: RICE_ID, grams: 100, rationale: "計上", status: "counted" },
             {
@@ -2090,6 +2095,7 @@ describe("update_meal_log unrounded basis recalculation", () => {
           dishName: "ご飯だけ",
           originalText: "ご飯150g",
           rationale: "テスト",
+          seasoningStatus: "none",
           parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 150, rationale: "計上", status: "counted" }],
         },
       ],
@@ -2103,6 +2109,7 @@ describe("update_meal_log unrounded basis recalculation", () => {
           dishName: "ご飯だけ",
           originalText: "ご飯1.5g",
           rationale: "テスト",
+          seasoningStatus: "none",
           parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 1.5, rationale: "計上", status: "counted" }],
         },
       ],
@@ -2127,6 +2134,7 @@ describe("update_meal_log unrounded basis recalculation", () => {
           dishName: "端数ご飯",
           originalText: "ご飯154g",
           rationale: "テスト",
+          seasoningStatus: "none",
           parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 154, rationale: "計上", status: "counted" }],
         },
       ],
@@ -2140,6 +2148,7 @@ describe("update_meal_log unrounded basis recalculation", () => {
           dishName: "端数ご飯",
           originalText: "ご飯1.54g",
           rationale: "テスト",
+          seasoningStatus: "none",
           parts: [{ partName: "ご飯", foodId: RICE_ID, grams: 1.54, rationale: "計上", status: "counted" }],
         },
       ],
@@ -2668,6 +2677,7 @@ describe("daily energy coverage ratios and weekly summary (GOMA-293)", () => {
           dishName: "不明込み料理",
           originalText: "不明込み料理",
           rationale: "テスト",
+          seasoningStatus: "none",
           parts: [
             { partName: "ご飯", foodId: RICE_ID, grams: 64, rationale: "ok", status: "counted" },
             { partName: "未知の具", foodId: null, grams: 50, rationale: "unknown", status: "unmatched" },

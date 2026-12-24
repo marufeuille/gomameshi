@@ -39,6 +39,21 @@ export function isCatalogFoodId(id: number): boolean {
   return id >= CATALOG_ID_MIN;
 }
 
+/**
+ * Whether a food ID belongs to a composition-table ingredient group
+ * (MEXT 2023 groups 01xxx–14xxx and 17xxx; excludes 15xxx 菓子類,
+ * 16xxx し好飲料類, 18xxx 調理済み流通食品類, and user-registered foods).
+ */
+export function isCatalogIngredientFoodId(id: number): boolean {
+  if (!isCatalogFoodId(id)) return false;
+  const food = FoodCatalog.getById(id);
+  if (food?.dataset !== "mext2023" || !food.tableNo || !/^\d{5}$/.test(food.tableNo)) {
+    return false;
+  }
+  const group = Number.parseInt(food.tableNo.slice(0, 2), 10);
+  return (group >= 1 && group <= 14) || group === 17;
+}
+
 export interface CatalogFood extends FoodRow {
   /** Dataset-qualified key, e.g. "mext2023:06153". */
   catalogKey: string;

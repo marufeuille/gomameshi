@@ -467,6 +467,12 @@ function parseAssistNote(json: string | null): AssistNote | null {
 //   value actually came from a similar-product food.
 // hasUnmatchedParts: true when a dish or recipe entry had at least one
 //   unmatched / unknown part or ingredient excluded from energy/PFC totals.
+// seasoningStatus: for source = 'dish', records whether broth/seasoning was
+//   included in counted parts ('included'), not used ('none'), or unknown
+//   ('unknown' — saltG remains numeric while warnings flag possible
+//   underestimation).
+// separateFoods: true when the caller explicitly confirmed multiple
+//   composition-table ingredient foods were eaten separately.
 //
 // Label values always win: decomposition only fills what the food lacks.
 // ---------------------------------------------------------------------------
@@ -480,6 +486,8 @@ const basisSourceEnum = z.enum([
   "recipe",
   "dish",
 ]);
+
+const seasoningStatusEnum = z.enum(["included", "none", "unknown"]);
 
 const decompositionPartOut = z.object({
   partName: z.string(),
@@ -526,6 +534,8 @@ const nutrientBasisOut = z.object({
   confidence: z.enum(["low"]).optional(),
   lowConfidence: z.array(trackedKeyZod).optional(),
   hasUnmatchedParts: z.boolean().optional(),
+  seasoningStatus: seasoningStatusEnum.optional(),
+  separateFoods: z.boolean().optional(),
 });
 
 type NutrientBasis = z.infer<typeof nutrientBasisOut>;
@@ -1084,6 +1094,10 @@ const daySummaryOut = z.object({
   // 未対応・不明な部品／材料を含むため合計が不完全な記録の有無と件数。
   hasIncomplete: z.boolean(),
   incompleteCount: z.number(),
+  // つゆ・調味料の扱いが不明な料理を含むため食塩が少なく出ている可能性のある記録の有無と件数。
+  hasUnknownSeasoning: z.boolean(),
+  unknownSeasoningCount: z.number(),
+  seasoningWarning: z.string().optional(),
 });
 
 type DaySummary = z.infer<typeof daySummaryOut>;
@@ -1161,7 +1175,8 @@ function accumulateDay(date: string, rows: LogRow[]): DayAccumulated {
     hasSugar = false,
     eatingOutCount = 0,
     lowConfidenceCount = 0,
-    incompleteCount = 0;
+    incompleteCount = 0,
+    unknownSeasoningCount = 0;
   const missing: Record<string, number> = {};
   const estimated: Record<string, number> = {};
   const lowConfidence: Record<string, number> = {};
@@ -1207,6 +1222,7 @@ function accumulateDay(date: string, rows: LogRow[]): DayAccumulated {
     }
     if (basis?.confidence === "low") lowConfidenceCount += 1;
     if (basis?.hasUnmatchedParts) incompleteCount += 1;
+    if (basis?.seasoningStatus === "unknown") unknownSeasoningCount += 1;
     for (const k of basis?.lowConfidence ? knownTracked(basis.lowConfidence, r) : []) {
       lowConfidence[k] = (lowConfidence[k] ?? 0) + 1;
       lowConfidenceKcal[k] += rKcal;
@@ -1256,6 +1272,13 @@ function accumulateDay(date: string, rows: LogRow[]): DayAccumulated {
       lowConfidenceCount,
       hasIncomplete: incompleteCount > 0,
       incompleteCount,
+      hasUnknownSeasoning: unknownSeasoningCount > 0,
+      unknownSeasoningCount,
+      ...(unknownSeasoningCount > 0
+        ? {
+            seasoningWarning: `つゆ・調味料が不明な料理が ${unknownSeasoningCount} 件あるため、食塩が少なく出ている可能性があります。`,
+          }
+        : {}),
     },
     kcalRaw: kcal,
     proteinRaw: p,
@@ -3057,6 +3080,7 @@ export const Actions = {
         .optional(),
       decomposition: decompositionIn.optional(),
       inheritDecomposition: z.boolean().optional(),
+      separateFoods: z.boolean().optional(),
     }),
     response: z.object({ entry: logOut, deduped: z.boolean().optional() }),
     async handler(ctx, args) {
@@ -3140,6 +3164,7 @@ export const Actions = {
         decomposition,
         ...(citation ? { citation } : {}),
         ...confidenceMeta([food], ownSnapshot),
+        ...(args.separateFoods ? { separateFoods: true } : {}),
       };
       const raw: RawNutrientBasis = {
         ...rawScale,
@@ -3188,7 +3213,7 @@ export const Actions = {
 
   logAssistParts: defineAction({
     description:
-      "AIアシストの分解モードで確認された部品リストを、1件の食事記録として保存する。各部品の栄養値はサーバがマスタ値×グラムで再計算し（クライアントの数値は信用しない）、合計をスナップショットとして meal_logs に1行で残す。食品マスタには一切追加しない。分解の内容（元の入力・料理名・部品一覧と各グラム・根拠・計算対象外/未マッチの別）は換算メモ（assist_note）に mode 'decomposed' で保存される。counted 部品のうち1つでも値が欠ける食塩・微量栄養素は null とし、unmatched 部品があるときは basis.hasUnmatchedParts を true にする（excluded 部品は数えない）。計算できる部品が1つも無い場合はエラー。",
+      "AIアシストの分解モードで確認された部品リストを、1件の食事記録として保存する。各部品の栄養値はサーバがマスタ値×グラムで再計算し（クライアントの数値は信用しない）、合計をスナップショットとして meal_logs に1行で残す。食品マスタには一切追加しない。分解の内容（元の入力・料理名・部品一覧と各グラム・根拠・計算対象外/未マッチの別）は換算メモ（assist_note）に mode 'decomposed' で保存される。counted 部品のうち1つでも値が欠ける食塩・微量栄養素は null とし、unmatched 部品があるときは basis.hasUnmatchedParts を true にする（excluded 部品は数えない）。seasoningStatus が 'unknown' のときは計算できた saltG を残しつつ basis.seasoningStatus に永続化し、日別集計等で食塩過少の可能性を警告する。計算できる部品が1つも無い場合はエラー。",
     request: z.object({
       date: dateStr,
       slot: z.enum(["breakfast", "lunch", "dinner", "snack"]),
@@ -3196,6 +3221,7 @@ export const Actions = {
       dishName: z.string().min(1).max(100),
       originalText: z.string().min(1).max(200),
       rationale: z.string().max(500),
+      seasoningStatus: seasoningStatusEnum.optional(),
       parts: z
         .array(
           z.object({
@@ -3306,6 +3332,7 @@ export const Actions = {
         decomposition: null,
         ...confidenceMeta(usedList, snapshot),
         ...(hasUnmatchedParts ? { hasUnmatchedParts: true } : {}),
+        ...(args.seasoningStatus ? { seasoningStatus: args.seasoningStatus } : {}),
       };
       const raw: RawNutrientBasis = {
         quantity: totalGrams,
@@ -3661,7 +3688,7 @@ export const Actions = {
 
   getDailySummaries: defineAction({
     description:
-      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, hasIncomplete / incompleteCount for entries containing unmatched/unknown parts or ingredients, and per-nutrient coverage (item counts missing/estimated/lowConfidence plus energy-weighted coverageRatio/estimatedRatio/lowConfidenceRatio). Days without logs return zeros with logged=false.",
+      "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, hasIncomplete / incompleteCount for entries containing unmatched/unknown parts or ingredients, hasUnknownSeasoning / unknownSeasoningCount (plus seasoningWarning when > 0) for dishes whose broth/seasoning status is unknown so saltG may be underestimated, and per-nutrient coverage (item counts missing/estimated/lowConfidence plus energy-weighted coverageRatio/estimatedRatio/lowConfidenceRatio). Days without logs return zeros with logged=false.",
     request: z.object({ startDate: dateStr, endDate: dateStr }),
     response: z.object({ summaries: z.array(daySummaryOut) }),
     async handler(ctx, args) {
