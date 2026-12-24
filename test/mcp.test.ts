@@ -532,6 +532,7 @@ describe("OAuth + MCP", () => {
             dishName: "味噌汁",
             originalText: "わかめの味噌汁",
             rationale: "標準的な1杯",
+            seasoningStatus: "included",
             parts: [
               { partName: "白米（代用テスト）", foodId: rice.id, grams: 10, rationale: "テスト", status: "counted" },
               { partName: "だし", foodId: null, grams: 150, rationale: "計算外", status: "excluded" },
@@ -617,6 +618,7 @@ describe("OAuth + MCP", () => {
           dishName: "だし除外テスト汁",
           originalText: "だし除外テスト汁",
           rationale: "excluded/unmatched が集計に含まれないことを確認",
+          seasoningStatus: "included",
           parts: [
             { partName: "ご飯", foodId: RICE_ID, grams: 10, rationale: "計上", status: "counted" },
             { partName: "かつおだし", foodId: DASHI_ID, grams: 180, rationale: "だしは除外", status: "excluded" },
@@ -648,6 +650,7 @@ describe("OAuth + MCP", () => {
           dishName: "だしのみ",
           originalText: "だしのみ",
           rationale: "全件除外はエラー",
+          seasoningStatus: "none",
           parts: [
             { partName: "かつおだし", foodId: DASHI_ID, grams: 180, rationale: "除外", status: "excluded" },
           ],
@@ -2830,6 +2833,395 @@ describe("MCP tool annotations", () => {
       {},
     );
     expect(groups.data!.groups.find((g) => g.id === groupId)?.name).toBe("グループB");
+  });
+});
+
+describe("pre-save seasoning confirmation and meal salt totals (GOMA-329)", () => {
+  const today = todayJst();
+  const SOBA_ID = 1_001_128; // 01128 そば ゆで
+  const PORK_ID = 1_011_131; // 11131 ぶた もも 皮下脂肪なし 生
+  const ONION_ID = 1_006_153; // 06153 たまねぎ りん茎 生
+  const CURRY_ROUX_ID = 1_017_051; // 17051 カレールウ
+  const CHICKEN_ID = 1_011_220; // 11220 鶏むね肉（皮なし）
+  const SWEETS_ID = 1_015_001; // 15001 甘納豆（菓子類）
+  const DRINK_ID = 1_016_001; // 16001 清酒（し好飲料類）
+  const READY_MADE_ID = 1_018_024; // 18024 調理済み流通食品類
+
+  async function callScoped<T = Record<string, unknown>>(
+    userName: string,
+    scopes: string[],
+    name: string,
+    args: unknown,
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: `t-${userName}`,
+          clientId: `c-${userName}`,
+          audience: "https://gomameshi.app/mcp",
+          scope: scopes,
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const msg = (
+        res.headers.get("content-type")?.includes("text/event-stream")
+          ? body
+              .split("\n")
+              .filter((l: string) => l.startsWith("data:"))
+              .map((l: string) => JSON.parse(l.slice(5)))
+              .find((m: Record<string, unknown>) => "result" in m || "error" in m)
+          : JSON.parse(body)
+      ) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+      const text = msg.result.content[0]!.text;
+      if (msg.result.isError) return { isError: true, text, data: null };
+      return { isError: false, text, data: JSON.parse(text) as T };
+    });
+  }
+
+  async function sqlIn<T>(userName: string, query: string, ...params: unknown[]): Promise<T[]> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) =>
+      state.storage.sql.exec(query, ...params).toArray() as T[],
+    );
+  }
+
+  type ConfirmationRes = {
+    ok: boolean;
+    saved: boolean;
+    status: string;
+    loggedCount: number;
+    entries: unknown[];
+    reasons: Array<{ code: string; itemIndices: number[]; ingredientCount?: number; message: string }>;
+    howToResend: string[];
+    message: string;
+  };
+
+  it("blocks dish without seasoningStatus before saving, including mixed calls and write-only tokens", async () => {
+    const user = "goma329-dish-missing";
+    const product = await callScoped<{ id: number }>(user, ["read", "write"], "create_food", {
+      name: "市販プロテインバーX",
+      basisType: "serving",
+      basisLabel: "1本",
+      kcal: 200,
+      proteinG: 15,
+      fatG: 8,
+      carbsG: 17,
+      saltG: 0.3,
+      source: "label",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    expect(product.isError, product.text).toBe(false);
+
+    const res = await callScoped<ConfirmationRes>(user, ["write"], "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: product.data!.id, quantity: 1, unit: "本" },
+        {
+          type: "dish",
+          dishName: "秘密のカレーそば",
+          originalText: "カレーそば",
+          rationale: "テスト",
+          parts: [{ partName: "そば", foodId: SOBA_ID, grams: 220, rationale: "麺", status: "counted" }],
+        },
+      ],
+    });
+    expect(res.isError, res.text).toBe(false);
+    expect(res.data!.saved).toBe(false);
+    expect(res.data!.status).toBe("confirmation_required");
+    expect(res.data!.loggedCount).toBe(0);
+    expect(res.data!.reasons.map((r) => r.code)).toEqual(["missing_seasoning_status"]);
+    expect(res.data!.reasons[0]!.itemIndices).toEqual([1]);
+    expect(res.text).not.toContain("市販プロテインバーX");
+    expect(res.text).not.toContain("秘密のカレーそば");
+
+    const rows = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE deleted_at IS NULL",
+    );
+    expect(rows[0]!.n).toBe(0);
+
+    const audits = await sqlIn<{ ok: number }>(
+      user,
+      "SELECT ok FROM audit_logs WHERE tool = 'log_meal' ORDER BY id DESC LIMIT 1",
+    );
+    expect(audits[0]!.ok).toBe(0);
+  });
+
+  it("blocks the 4 curry soba catalog ingredient foods without saving and allows separateFoods resend without duplicates", async () => {
+    const user = "goma329-curry-soba";
+    const blocked = await callScoped<ConfirmationRes>(user, ["read", "write"], "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: SOBA_ID, quantity: 220, unit: "g" },
+        { type: "food", foodId: PORK_ID, quantity: 80, unit: "g" },
+        { type: "food", foodId: ONION_ID, quantity: 50, unit: "g" },
+        { type: "food", foodId: CURRY_ROUX_ID, quantity: 15, unit: "g" },
+      ],
+    });
+    expect(blocked.isError, blocked.text).toBe(false);
+    expect(blocked.data!.saved).toBe(false);
+    expect(blocked.data!.status).toBe("confirmation_required");
+    expect(blocked.data!.loggedCount).toBe(0);
+    expect(blocked.data!.reasons[0]!.code).toBe("multiple_catalog_ingredients");
+    expect(blocked.data!.reasons[0]!.ingredientCount).toBe(4);
+    expect(blocked.data!.howToResend.join(" ")).toContain("dish");
+    expect(blocked.data!.howToResend.join(" ")).toContain("separateFoods: true");
+
+    const countBefore = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE deleted_at IS NULL",
+    );
+    expect(countBefore[0]!.n).toBe(0);
+
+    // Mixed call: 2 catalog ingredients + 1 commercial food -> nothing saved.
+    const snackFood = await callScoped<{ id: number }>(user, ["read", "write"], "create_food", {
+      name: "市販チョコバー",
+      basisType: "serving",
+      basisLabel: "1本",
+      kcal: 180,
+      proteinG: 2,
+      fatG: 10,
+      carbsG: 20,
+      saltG: 0.1,
+      source: "label",
+      defaultAmount: 1,
+      defaultUnit: "本",
+    });
+    const mixedBlocked = await callScoped<ConfirmationRes>(user, ["read", "write"], "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        { type: "food", foodId: snackFood.data!.id, quantity: 1, unit: "本" },
+        { type: "food", foodId: RICE_ID, quantity: 150, unit: "g" },
+        { type: "food", foodId: CHICKEN_ID, quantity: 100, unit: "g" },
+      ],
+    });
+    expect(mixedBlocked.data!.saved).toBe(false);
+    expect(mixedBlocked.data!.loggedCount).toBe(0);
+    const countAfterMixed = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE deleted_at IS NULL",
+    );
+    expect(countAfterMixed[0]!.n).toBe(0);
+
+    // Resend with separateFoods: true -> saves exactly 2 rows without duplicates and persists basis.separateFoods.
+    const resent = await callScoped<{
+      entries: Array<{ id: number; basis: { separateFoods?: boolean } | null }>;
+      meal: { saltG: number | null; saltMissingCount: number };
+    }>(user, ["read", "write"], "log_meal", {
+      date: today,
+      slot: "breakfast",
+      separateFoods: true,
+      items: [
+        { type: "food", foodId: RICE_ID, quantity: 150, unit: "g" },
+        { type: "food", foodId: CHICKEN_ID, quantity: 100, unit: "g" },
+      ],
+    });
+    expect(resent.isError, resent.text).toBe(false);
+    expect(resent.data!.entries).toHaveLength(2);
+    expect(resent.data!.entries.every((e) => e.basis?.separateFoods === true)).toBe(true);
+    expect(resent.data!.meal.saltG).toBe(0.1);
+    expect(resent.data!.meal.saltMissingCount).toBe(0);
+
+    const breakfastRows = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE date = ? AND slot = 'breakfast' AND deleted_at IS NULL",
+      today,
+    );
+    expect(breakfastRows[0]!.n).toBe(2);
+
+    const audit = await callScoped<{ logs: Array<{ tool: string; ok: boolean; input: { separateFoods?: boolean } }> }>(
+      user,
+      ["read", "write"],
+      "list_audit_logs",
+      {},
+    );
+    expect(audit.data!.logs.some((l) => l.tool === "log_meal" && l.ok && l.input.separateFoods === true)).toBe(true);
+  });
+
+  it("does not ask confirmation for ready-to-eat products, MEXT 15xxx/16xxx/18xxx, or recipes", async () => {
+    const user = "goma329-ready-to-eat";
+    const prod = await callScoped<{ id: number }>(user, ["read", "write"], "create_food", {
+      name: "市販弁当",
+      basisType: "serving",
+      basisLabel: "1食",
+      kcal: 550,
+      proteinG: 20,
+      fatG: 18,
+      carbsG: 75,
+      saltG: null,
+      source: "label",
+      defaultAmount: 1,
+      defaultUnit: "食",
+    });
+    const recipe = await callScoped<{ id: number }>(user, ["read", "write"], "create_recipe", {
+      title: "定番ボウル",
+      servings: 1,
+      ingredients: [
+        { name: "ご飯", foodId: RICE_ID, grams: 150 },
+        { name: "鶏むね肉", foodId: CHICKEN_ID, grams: 100 },
+      ],
+    });
+    expect(recipe.isError, recipe.text).toBe(false);
+
+    const res = await callScoped<{
+      entries: Array<{ id: number }>;
+      meal: { saltG: number | null; saltMissingCount: number };
+    }>(user, ["read", "write"], "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [
+        { type: "food", foodId: prod.data!.id, quantity: 1, unit: "食" },
+        { type: "food", foodId: SWEETS_ID, quantity: 30, unit: "g" },
+        { type: "food", foodId: DRINK_ID, quantity: 100, unit: "g" },
+        { type: "food", foodId: READY_MADE_ID, quantity: 80, unit: "g" },
+        { type: "recipe", recipeId: recipe.data!.id, servings: 1 },
+      ],
+    });
+    expect(res.isError, res.text).toBe(false);
+    expect(res.data!.entries).toHaveLength(5);
+    expect(res.data!.meal.saltMissingCount).toBe(1);
+    expect(res.data!.meal.saltG).toBeGreaterThan(0);
+  });
+
+  it("keeps numeric saltG and warns on meal, day, and get_daily_summaries when seasoningStatus is unknown", async () => {
+    const user = "goma329-unknown-seasoning";
+    const logged = await callScoped<{
+      entries: Array<{
+        id: number;
+        saltG: number | null;
+        basis: { seasoningStatus?: string; hasUnmatchedParts?: boolean } | null;
+      }>;
+      meal: {
+        saltG: number | null;
+        saltMissingCount: number;
+        hasUnknownSeasoning?: boolean;
+        unknownSeasoningCount?: number;
+        seasoningWarning?: string;
+      };
+      day: {
+        saltG: number | null;
+        hasIncomplete?: boolean;
+        hasUnknownSeasoning?: boolean;
+        unknownSeasoningCount?: number;
+        seasoningWarning?: string;
+      };
+    }>(user, ["read", "write"], "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        {
+          type: "dish",
+          dishName: "カレーそば",
+          originalText: "そば・豚もも・たまねぎ・カレールウ（つゆ不明）",
+          rationale: "つゆ量が不明",
+          seasoningStatus: "unknown",
+          parts: [
+            { partName: "そば（ゆで）", foodId: SOBA_ID, grams: 220, rationale: "申告", status: "counted" },
+            { partName: "豚もも", foodId: PORK_ID, grams: 80, rationale: "申告", status: "counted" },
+            { partName: "たまねぎ", foodId: ONION_ID, grams: 50, rationale: "申告", status: "counted" },
+            { partName: "カレールウ", foodId: CURRY_ROUX_ID, grams: 15, rationale: "申告", status: "counted" },
+          ],
+        },
+      ],
+    });
+    expect(logged.isError, logged.text).toBe(false);
+    const entry = logged.data!.entries[0]!;
+    expect(entry.saltG).toBeCloseTo(1.67, 2);
+    expect(entry.basis?.seasoningStatus).toBe("unknown");
+    expect(entry.basis?.hasUnmatchedParts).toBeUndefined();
+    expect(logged.data!.meal.saltG).toBeCloseTo(1.67, 2);
+    expect(logged.data!.meal.saltMissingCount).toBe(0);
+    expect(logged.data!.meal.hasUnknownSeasoning).toBe(true);
+    expect(logged.data!.meal.unknownSeasoningCount).toBe(1);
+    expect(logged.data!.meal.seasoningWarning).toContain("食塩が少なく出ている可能性");
+    expect(logged.data!.day.saltG).toBeCloseTo(1.67, 2);
+    expect(logged.data!.day.hasIncomplete).toBeUndefined();
+    expect(logged.data!.day.hasUnknownSeasoning).toBe(true);
+    expect(logged.data!.day.unknownSeasoningCount).toBe(1);
+    expect(logged.data!.day.seasoningWarning).toContain("食塩が少なく出ている可能性");
+
+    // Scaling preserves seasoningStatus: "unknown".
+    const scaled = await callScoped<{ entry: { basis: { seasoningStatus?: string } | null } }>(
+      user,
+      ["read", "write"],
+      "update_meal_log",
+      { id: entry.id, quantity: 365 },
+    );
+    expect(scaled.isError, scaled.text).toBe(false);
+    expect(scaled.data!.entry.basis?.seasoningStatus).toBe("unknown");
+
+    const summaries = await callScoped<{
+      summaries: Array<{
+        saltG: number | null;
+        hasUnknownSeasoning: boolean;
+        unknownSeasoningCount: number;
+        seasoningWarning?: string;
+        coverage: { missing: Record<string, number> };
+      }>;
+    }>(user, ["read", "write"], "get_daily_summaries", {
+      startDate: today,
+      endDate: today,
+    });
+    const s = summaries.data!.summaries[0]!;
+    expect(s.saltG).toBeCloseTo(1.67, 2);
+    expect(s.coverage.missing.saltG).toBeUndefined();
+    expect(s.hasUnknownSeasoning).toBe(true);
+    expect(s.unknownSeasoningCount).toBe(1);
+    expect(s.seasoningWarning).toContain("食塩が少なく出ている可能性");
+  });
+
+  it("reports null meal.saltG and saltMissingCount when every item in the meal lacks saltG", async () => {
+    const user = "goma329-meal-salt-null";
+    const noSalt = await callScoped<{ id: number }>(user, ["read", "write"], "create_food", {
+      name: "食塩未記載食品",
+      basisType: "serving",
+      basisLabel: "1食",
+      kcal: 100,
+      proteinG: 5,
+      fatG: 2,
+      carbsG: 15,
+      saltG: null,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "食",
+    });
+    const res = await callScoped<{
+      meal: { saltG: number | null; saltMissingCount: number; hasUnknownSeasoning?: boolean };
+    }>(user, ["read", "write"], "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [{ type: "food", foodId: noSalt.data!.id, quantity: 1, unit: "食" }],
+    });
+    expect(res.isError, res.text).toBe(false);
+    expect(res.data!.meal.saltG).toBeNull();
+    expect(res.data!.meal.saltMissingCount).toBe(1);
+    expect(res.data!.meal.hasUnknownSeasoning).toBeUndefined();
   });
 });
 

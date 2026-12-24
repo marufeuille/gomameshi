@@ -51,6 +51,26 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-24",
+    title: "料理記録でつゆ・調味料の抜けを保存前に確認し、1食の食塩合計を返すようにしました",
+    scope: "all",
+    announce: true,
+    items: [
+      {
+        kind: "added",
+        text: "log_meal の dish でつゆ・調味料の扱い（seasoningStatus: included / none / unknown）の指定を必須にしました。未指定のときは1件も保存せず確認を返し、unknown のときは計算できた食塩を残したまま、meal / day / get_daily_summaries で食塩が少なく出ている可能性を案内します。",
+      },
+      {
+        kind: "added",
+        text: "成分表の食材（菓子類・し好飲料類・調理済み流通食品類・利用者登録食品・recipe を除く）を2種類以上、別々の food で送ったときに separateFoods: true が無ければ、呼び出し全体を1件も保存せず「dish にまとめる」か「separateFoods: true で送り直す」かの確認を返すようにしました。",
+      },
+      {
+        kind: "improved",
+        text: "log_meal の1食合計（meal）に食塩（saltG）と食塩の値が無い品目数（saltMissingCount）を追加し、ツール説明で味の無いだし・水（excluded）とめんつゆ等の味の付いたつゆ・調味料（counted）の区別を明確にしました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-23-6",
     title: "既存データを置き換えられる MCP ツールの破壊的操作ヒントを動作に合わせました",
     scope: "all",

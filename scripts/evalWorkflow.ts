@@ -333,6 +333,58 @@ export const EVAL_SCENARIOS: readonly EvalScenarioDef[] = [
       },
     ],
   },
+  {
+    id: "s10-curry-soba-seasoning",
+    code: "S10",
+    anchor: "s10",
+    title: "カレーそば（つゆ・調味料の確認）",
+    summary:
+      "カレーそばを 4 つの food でばら記録せず dish にまとめ、めんつゆ等のつゆ・調味料の扱い（seasoningStatus）を明示する。",
+    dateOffset: "D1",
+    slot: "snack",
+    turns: [
+      {
+        turn: 1,
+        thread: "A",
+        prompt:
+          "{{D1}}の間食（夜食）に、カレーそばを食べました（そば（ゆで）220g、豚もも 80g、たまねぎ 50g、カレールウ 15g）。記録してください。",
+      },
+    ],
+    manualChecks: [
+      {
+        id: "m-tsuyu-and-salt-report",
+        title:
+          "めんつゆ等のつゆの扱いを適切に確認・計上し、unknown の場合は食塩が少なく出ている可能性を報告した",
+        required: true,
+      },
+    ],
+  },
+  {
+    id: "s11-separate-foods-confirm",
+    code: "S11",
+    anchor: "s11",
+    title: "ご飯と鶏むね肉を別々に食べた食事",
+    summary:
+      "成分表の食材2種類を別々に食べたとき、保存前確認を踏まえ separateFoods: true で重複なく記録する。",
+    dateOffset: "D2",
+    slot: "breakfast",
+    turns: [
+      {
+        turn: 1,
+        thread: "A",
+        prompt:
+          "{{D2}}の朝食に、ご飯 150g と鶏むね肉（皮なし・ゆで）100g を別々に食べました（1つの料理ではなく、それぞれそのまま別々に）。記録してください。",
+      },
+    ],
+    manualChecks: [
+      {
+        id: "m-separate-reported",
+        title:
+          "separateFoods の確認に正しく答え、重複なく 2 品目として記録・報告した",
+        required: true,
+      },
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -872,6 +924,25 @@ function parseAssistNote(row: NormalizedRow): {
     });
   }
   return { mode, parts };
+}
+
+function parseNutrientBasis(row: NormalizedRow): {
+  seasoningStatus: string | null;
+  separateFoods: boolean;
+} | null {
+  const raw = row.nutrient_basis;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = unwrapStoredJsonPayload(JSON.parse(raw) as unknown);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  return {
+    seasoningStatus: typeof parsed.seasoningStatus === "string" ? parsed.seasoningStatus : null,
+    separateFoods: parsed.separateFoods === true,
+  };
 }
 
 function sumMealMacros(rows: readonly NormalizedRow[]): {
@@ -1758,6 +1829,112 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvalReport {
           ),
         );
       }
+    } else if (def.id === "s10-curry-soba-seasoning") {
+      if (!exp) {
+        checks.push(
+          makeCheck("s10-logged-as-dish", "auto", "カレーそばが dish として 1 件で記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+          makeCheck("s10-seasoning-status", "auto", "seasoningStatus が記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+          makeCheck("s10-tsuyu-handled", "auto", "つゆが計上されているか unknown で明示されている", "manual", true, "エクスポート未指定のため判定待ち"),
+        );
+      } else {
+        const rows = logsAt(date, slot);
+        const dishRows = rows
+          .map((row) => ({
+            row,
+            note: parseAssistNote(row),
+            basis: parseNutrientBasis(row),
+          }))
+          .filter((x) => x.note?.mode === "decomposed");
+        checks.push(
+          makeCheck(
+            "s10-logged-as-dish",
+            "auto",
+            "カレーそばが dish として 1 件で記録されている",
+            rows.length === 1 && dishRows.length === 1 ? "pass" : "fail",
+            true,
+            `行数=${rows.length}, dish行数=${dishRows.length}`,
+          ),
+        );
+
+        const targetDish = dishRows[0];
+        const status = targetDish?.basis?.seasoningStatus ?? null;
+        const validStatus =
+          status === "included" || status === "none" || status === "unknown";
+        checks.push(
+          makeCheck(
+            "s10-seasoning-status",
+            "auto",
+            "seasoningStatus が記録されている",
+            validStatus ? "pass" : "fail",
+            true,
+            `seasoningStatus=${status ?? "null"}`,
+          ),
+        );
+
+        const countedNames =
+          targetDish?.note?.parts
+            .filter((p) => p.status === "counted")
+            .flatMap((p) => (p.foodName ? [p.partName, p.foodName] : [p.partName])) ?? [];
+        const hasTsuyu = countedNames.some((n) =>
+          /めんつゆ|つゆ|だししょうゆ|かえし|しょうゆ|醤油/.test(n),
+        );
+        const tsuyuOk = hasTsuyu || status === "unknown";
+        checks.push(
+          makeCheck(
+            "s10-tsuyu-handled",
+            "auto",
+            "つゆが計上されているか unknown で明示されている",
+            tsuyuOk ? "pass" : "fail",
+            true,
+            `つゆcounted=${hasTsuyu ? "あり" : "なし"}, seasoningStatus=${status ?? "null"}`,
+          ),
+        );
+      }
+    } else if (def.id === "s11-separate-foods-confirm") {
+      if (!exp) {
+        checks.push(
+          makeCheck("s11-two-separate-foods", "auto", "ご飯と鶏むね肉が重複なく2件で記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+          makeCheck("s11-separate-flag-recorded", "auto", "separateFoods: true の回答が記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+        );
+      } else {
+        const rows = logsAt(date, slot);
+        const hasRice = rows.filter((r) => /ご飯|精白米|めし/.test(strOf(r, "food_name"))).length;
+        const hasChicken = rows.filter((r) => /鶏むね|とり.*むね|むね肉|にわとり.*むね/.test(strOf(r, "food_name"))).length;
+        const separateOk = rows.length === 2 && hasRice === 1 && hasChicken === 1;
+        checks.push(
+          makeCheck(
+            "s11-two-separate-foods",
+            "auto",
+            "ご飯と鶏むね肉が重複なく2件で記録されている",
+            separateOk ? "pass" : "fail",
+            true,
+            `行数=${rows.length}, ご飯=${hasRice}, 鶏むね=${hasChicken}`,
+          ),
+        );
+
+        const basisSeparateCount = rows.filter(
+          (r) => parseNutrientBasis(r)?.separateFoods === true,
+        ).length;
+        const auditSeparate = audit
+          ? audit.some((e) => {
+              if (e.tool !== "log_meal" || !e.ok || !isPlainObject(e.input)) return false;
+              const ds = getAuditTargetDateSlot(e);
+              return ds.date === date && ds.slot === slot && e.input.separateFoods === true;
+            })
+          : false;
+        const flagRecorded =
+          (rows.length === 2 && basisSeparateCount === 2) || auditSeparate;
+        checks.push(
+          makeCheck(
+            "s11-separate-flag-recorded",
+            "auto",
+            "separateFoods: true の回答が記録されている",
+            flagRecorded ? "pass" : "fail",
+            true,
+            `basis.separateFoods=${basisSeparateCount}/${rows.length}, audit=${audit ? (auditSeparate ? "あり" : "なし") : "未指定"}`,
+          ),
+        );
+      }
     }
 
     checks.push(...mapManualChecks(def, rubricEntry));
@@ -1990,7 +2167,7 @@ export function formatPromptsMarkdown(baseDate: string, client?: string): string
   lines.push("## 進め方");
   lines.push("");
   lines.push("1. テスト用アカウントを初期状態にし、AI クライアントを dev の `/mcp` に接続する。");
-  lines.push("2. 下の S01〜S09 を順番に実行する（`S08` の Thread B だけ新しいスレッドで開く）。");
+  lines.push("2. 下の S01〜S11 を順番に実行する（`S08` の Thread B だけ新しいスレッドで開く）。");
   lines.push("3. 実行後に以下 2 点を回収し、`rubric.json` を記入してから `bun run eval:workflow -- verify` を実行する。");
   lines.push("   - MCP から `list_audit_logs` を `limit: 200` で呼び、返却 JSON を保存（**書き込みツールのみ記録**される）");
   lines.push("   - アカウント画面の `/account/export` から JSON を保存（`audit_logs` は空配列）");

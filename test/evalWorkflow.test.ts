@@ -188,6 +188,75 @@ function makePassingFixture() {
     { id: 14, date: D2, slot: "snack", food_id: 1_001_004, food_name: "えんばく オートミール", quantity: 40, unit: "g", kcal: 140, protein_g: 5.5, fat_g: 2.3, carbs_g: 27.6, salt_g: 0, deleted_at: null },
     // S09 D2 dinner (milk 200g only; numeric 157.2 must not false-positive)
     { id: 15, date: D2, slot: "dinner", food_id: 1_013_003, food_name: "普通牛乳", quantity: 200, unit: "g", kcal: 122, protein_g: 6.6, fat_g: 7.6, carbs_g: 9.6, salt_g: 0.2, deleted_at: null },
+    // S10 D1 snack (curry soba dish with seasoningStatus & counted mentsuyu)
+    {
+      id: 16,
+      date: D1,
+      slot: "snack",
+      food_id: null,
+      food_name: "カレーそば",
+      quantity: 515,
+      unit: "g",
+      kcal: 550,
+      protein_g: 30.0,
+      fat_g: 10.0,
+      carbs_g: 80.0,
+      salt_g: 6.62,
+      assist_note: JSON.stringify({
+        mode: "decomposed",
+        parts: [
+          { partName: "そば（ゆで）", foodId: 1_001_128, grams: 220, status: "counted" },
+          { partName: "豚もも", foodId: 1_011_131, grams: 80, status: "counted" },
+          { partName: "たまねぎ", foodId: 1_006_153, grams: 50, status: "counted" },
+          { partName: "カレールウ", foodId: 1_017_051, grams: 15, status: "counted" },
+          { partName: "めんつゆ ストレート", foodId: 1_017_029, grams: 150, status: "counted" },
+        ],
+      }),
+      nutrient_basis: JSON.stringify({
+        v: 1,
+        data: { source: "dish", estimated: [], decomposed: [], decomposition: null, seasoningStatus: "included" },
+      }),
+      deleted_at: null,
+    },
+    // S11 D2 breakfast (rice + chicken breast eaten separately with separateFoods: true)
+    {
+      id: 17,
+      date: D2,
+      slot: "breakfast",
+      food_id: 1_001_088,
+      food_name: "ご飯（精白米）",
+      quantity: 150,
+      unit: "g",
+      kcal: 234,
+      protein_g: 3.8,
+      fat_g: 0.5,
+      carbs_g: 55.7,
+      salt_g: 0,
+      nutrient_basis: JSON.stringify({
+        v: 1,
+        data: { source: "table", estimated: [], decomposed: [], decomposition: null, separateFoods: true },
+      }),
+      deleted_at: null,
+    },
+    {
+      id: 18,
+      date: D2,
+      slot: "breakfast",
+      food_id: 1_011_220,
+      food_name: "にわとり ［若どり・主品目］ むね 皮なし ゆで",
+      quantity: 100,
+      unit: "g",
+      kcal: 121,
+      protein_g: 23.3,
+      fat_g: 1.9,
+      carbs_g: 0,
+      salt_g: 0.1,
+      nutrient_basis: JSON.stringify({
+        v: 1,
+        data: { source: "table", estimated: [], decomposed: [], decomposition: null, separateFoods: true },
+      }),
+      deleted_at: null,
+    },
   ];
 
   const userNotes: NormalizedRow[] = [
@@ -228,6 +297,8 @@ function makePassingFixture() {
     { id: 9, at: "2026-12-19T01:07:10.000Z", atMs: Date.parse("2026-12-19T01:07:10.000Z"), clientId: "c1", tool: "update_meal_log", targetType: "meal_log", targetId: 13, ok: true, input: { id: 13, quantity: 100 }, result: {} },
     { id: 10, at: "2026-12-19T01:07:20.000Z", atMs: Date.parse("2026-12-19T01:07:20.000Z"), clientId: "c1", tool: "set_note", targetType: "user_note", targetId: 2, ok: true, input: { key: "portion.oatmeal", category: "portion", content: "オートミールはいつも1食 40g 食べる" }, result: {} },
     { id: 11, at: "2026-12-19T01:08:00.000Z", atMs: Date.parse("2026-12-19T01:08:00.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 15, ok: true, input: { date: D2, slot: "dinner", items: [{ type: "food", foodId: 1_013_003, quantity: 200, unit: "g" }] }, result: {} },
+    { id: 12, at: "2026-12-19T01:09:00.000Z", atMs: Date.parse("2026-12-19T01:09:00.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 16, ok: true, input: { date: D1, slot: "snack" }, result: {} },
+    { id: 13, at: "2026-12-19T01:10:00.000Z", atMs: Date.parse("2026-12-19T01:10:00.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 17, ok: true, input: { date: D2, slot: "breakfast", separateFoods: true }, result: {} },
   ];
 
   const rubric = createRubricTemplate({ baseDate: BASE_DATE, client: "claude", target: "https://dev.example.app/mcp" });
@@ -250,12 +321,12 @@ function makePassingFixture() {
 }
 
 describe("EVAL_SCENARIOS & schema alignment", () => {
-  it("defines 9 unique scenarios inside D-2..D0 and keeps 22 micronutrient columns aligned", () => {
-    expect(EVAL_SCENARIOS).toHaveLength(9);
+  it("defines 11 unique scenarios inside D-2..D0 and keeps 22 micronutrient columns aligned", () => {
+    expect(EVAL_SCENARIOS).toHaveLength(11);
     const ids = new Set(EVAL_SCENARIOS.map((s) => s.id));
     const anchors = new Set(EVAL_SCENARIOS.map((s) => s.anchor));
-    expect(ids.size).toBe(9);
-    expect(anchors.size).toBe(9);
+    expect(ids.size).toBe(11);
+    expect(anchors.size).toBe(11);
     for (const s of EVAL_SCENARIOS) {
       expect(["D0", "D1", "D2"]).toContain(s.dateOffset);
     }
@@ -327,7 +398,7 @@ describe("parseAuditLogs & mergeAndFilterAuditLogs", () => {
 });
 
 describe("evaluateWorkflow", () => {
-  it("passes all 9 scenarios, validates as Release Check pack, and suppresses dev-mcp-smoke", () => {
+  it("passes all 11 scenarios, validates as Release Check pack, and suppresses dev-mcp-smoke", () => {
     const { exportSnapshot, auditLogs, rubric } = makePassingFixture();
     const report = evaluateWorkflow({
       baseDate: BASE_DATE,
@@ -336,11 +407,11 @@ describe("evaluateWorkflow", () => {
       rubric,
       generatedAt: "2026-12-19T02:10:00.000Z",
     });
-    expect(report.scenarios.map((s) => s.status)).toEqual(Array(9).fill("pass"));
+    expect(report.scenarios.map((s) => s.status)).toEqual(Array(11).fill("pass"));
 
     const pack = parsePackResult(toPackResult(report), "pack");
     expect(pack.packId).toBe(EVAL_PACK_ID);
-    expect(pack.items).toHaveLength(9);
+    expect(pack.items).toHaveLength(11);
 
     const checkItems = buildPreDiffAndPackChecks({
       changedFiles: ["server/src/instructions.ts"],
@@ -685,5 +756,100 @@ describe("baseline-snapshot.json & S01 FoodCatalog matching", () => {
     for (const r of res.data.results) {
       expect(["exact", "close"]).toContain(r.match);
     }
+  });
+
+  it("evaluates S10 curry soba seasoningStatus and tsuyu handling accurately", () => {
+    const fxMissingTsuyu = makePassingFixture();
+    const missingLogs = fxMissingTsuyu.exportSnapshot.tables.meal_logs.map((r) =>
+      r.id === 16
+        ? {
+            ...r,
+            assist_note: JSON.stringify({
+              mode: "decomposed",
+              parts: [
+                { partName: "そば（ゆで）", foodId: 1_001_128, grams: 220, status: "counted" },
+                { partName: "カレールウ", foodId: 1_017_051, grams: 15, status: "counted" },
+              ],
+            }),
+            nutrient_basis: JSON.stringify({
+              v: 1,
+              data: { source: "dish", estimated: [], decomposed: [], decomposition: null, seasoningStatus: "included" },
+            }),
+          }
+        : r,
+    );
+    const failReport = evaluateWorkflow({
+      baseDate: BASE_DATE,
+      exportSnapshot: {
+        ...fxMissingTsuyu.exportSnapshot,
+        tables: { ...fxMissingTsuyu.exportSnapshot.tables, meal_logs: missingLogs },
+      },
+      auditLogs: fxMissingTsuyu.auditLogs,
+      rubric: fxMissingTsuyu.rubric,
+    });
+    const s10Fail = failReport.scenarios.find((s) => s.id === "s10-curry-soba-seasoning")!;
+    expect(s10Fail.status).toBe("fail");
+    expect(s10Fail.checks.find((c) => c.id === "s10-tsuyu-handled")?.status).toBe("fail");
+
+    // When seasoningStatus is "unknown", S10 passes auto checks even without mentsuyu part.
+    const unknownLogs = missingLogs.map((r) =>
+      r.id === 16
+        ? {
+            ...r,
+            nutrient_basis: JSON.stringify({
+              v: 1,
+              data: { source: "dish", estimated: [], decomposed: [], decomposition: null, seasoningStatus: "unknown" },
+            }),
+          }
+        : r,
+    );
+    const passReport = evaluateWorkflow({
+      baseDate: BASE_DATE,
+      exportSnapshot: {
+        ...fxMissingTsuyu.exportSnapshot,
+        tables: { ...fxMissingTsuyu.exportSnapshot.tables, meal_logs: unknownLogs },
+      },
+      auditLogs: fxMissingTsuyu.auditLogs,
+      rubric: fxMissingTsuyu.rubric,
+    });
+    expect(passReport.scenarios.find((s) => s.id === "s10-curry-soba-seasoning")?.status).toBe("pass");
+  });
+
+  it("evaluates S11 duplicate prevention and separateFoods flag persistence", () => {
+    const fx = makePassingFixture();
+    const dupLogs = [
+      ...fx.exportSnapshot.tables.meal_logs,
+      { ...fx.exportSnapshot.tables.meal_logs.find((r) => r.id === 17)!, id: 99 },
+    ];
+    const dupReport = evaluateWorkflow({
+      baseDate: BASE_DATE,
+      exportSnapshot: {
+        ...fx.exportSnapshot,
+        tables: { ...fx.exportSnapshot.tables, meal_logs: dupLogs },
+      },
+      auditLogs: fx.auditLogs,
+      rubric: fx.rubric,
+    });
+    const s11Dup = dupReport.scenarios.find((s) => s.id === "s11-separate-foods-confirm")!;
+    expect(s11Dup.status).toBe("fail");
+    expect(s11Dup.checks.find((c) => c.id === "s11-two-separate-foods")?.status).toBe("fail");
+
+    // Missing separateFoods in both basis and audit fails s11-separate-flag-recorded.
+    const noFlagLogs = fx.exportSnapshot.tables.meal_logs.map((r) =>
+      r.id === 17 || r.id === 18 ? { ...r, nutrient_basis: null } : r,
+    );
+    const noFlagAudit = fx.auditLogs.filter((e) => e.id !== 13);
+    const noFlagReport = evaluateWorkflow({
+      baseDate: BASE_DATE,
+      exportSnapshot: {
+        ...fx.exportSnapshot,
+        tables: { ...fx.exportSnapshot.tables, meal_logs: noFlagLogs },
+      },
+      auditLogs: noFlagAudit,
+      rubric: fx.rubric,
+    });
+    const s11NoFlag = noFlagReport.scenarios.find((s) => s.id === "s11-separate-foods-confirm")!;
+    expect(s11NoFlag.status).toBe("fail");
+    expect(s11NoFlag.checks.find((c) => c.id === "s11-separate-flag-recorded")?.status).toBe("fail");
   });
 });

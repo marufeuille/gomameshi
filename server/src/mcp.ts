@@ -19,7 +19,7 @@ import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { Actions, httpUrl, isRealDate } from "./actions";
-import { isCatalogFoodId } from "./catalog";
+import { isCatalogFoodId, isCatalogIngredientFoodId } from "./catalog";
 import { INSTRUCTIONS } from "./instructions";
 import {
   ALL_NUTRIENT_KEYS,
@@ -515,7 +515,12 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     tool: string,
     input: unknown,
     targetType: string,
-    fn: () => Promise<{ result: T; targetId?: number | null; writeOnlyResult?: unknown }>,
+    fn: () => Promise<{
+      result: T;
+      targetId?: number | null;
+      writeOnlyResult?: unknown;
+      auditOk?: boolean;
+    }>,
   ) {
     if (!grant.scopes.includes("write")) {
       return failure("この接続には書き込み権限（write スコープ）がありません");
@@ -536,8 +541,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       return failure("書き込みが多すぎます。1 分ほど待ってから再試行してください");
     }
     try {
-      const { result, targetId, writeOnlyResult } = await fn();
-      await audit(tool, input, true, result, { type: targetType, id: targetId });
+      const { result, targetId, writeOnlyResult, auditOk = true } = await fn();
+      await audit(tool, input, auditOk, result, { type: targetType, id: targetId });
       if (!canRead) {
         return text(
           writeOnlyResult !== undefined
@@ -588,7 +593,17 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
    * what is left of it (negative when over). Target fields are null when
    * unset; nutrient target fields are omitted when no nutrient targets apply.
    */
-  async function mealReport(date: string, entries: Array<{ kcal: number; proteinG: number; fatG: number; carbsG: number }>) {
+  async function mealReport(
+    date: string,
+    entries: Array<{
+      kcal: number;
+      proteinG: number;
+      fatG: number;
+      carbsG: number;
+      saltG: number | null;
+      basis: { seasoningStatus?: "included" | "none" | "unknown" } | null;
+    }>,
+  ) {
     const [{ summaries }, targetFor, nutrientTargetFor] = await Promise.all([
       call("getDailySummaries", { startDate: date, endDate: date }),
       loadTargetResolver(),
@@ -599,6 +614,15 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     const nutrientTargets = nutrientTargetFor(date);
     const nutrientKeys = Object.keys(nutrientTargets) as NutrientTargetKey[];
     const sum = (k: keyof Pfc) => entries.reduce((n, e) => n + (e[k] ?? 0), 0);
+    const saltEntries = entries.filter((e) => e.saltG != null);
+    const mealSaltG =
+      saltEntries.length > 0
+        ? round(saltEntries.reduce((n, e) => n + e.saltG!, 0), 2)
+        : null;
+    const saltMissingCount = entries.length - saltEntries.length;
+    const mealUnknownSeasoningCount = entries.filter(
+      (e) => e.basis?.seasoningStatus === "unknown",
+    ).length;
     const left = (t: number | null | undefined, eaten: number, digits: number) =>
       t == null ? null : round(t - eaten, digits);
     const nutrientRemaining: Partial<
@@ -633,6 +657,15 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         proteinG: round(sum("proteinG"), 1),
         fatG: round(sum("fatG"), 1),
         carbsG: round(sum("carbsG"), 1),
+        saltG: mealSaltG,
+        saltMissingCount,
+        ...(mealUnknownSeasoningCount > 0
+          ? {
+              hasUnknownSeasoning: true,
+              unknownSeasoningCount: mealUnknownSeasoningCount,
+              seasoningWarning: `つゆ・調味料が不明な料理が ${mealUnknownSeasoningCount} 件あるため、食塩が少なく出ている可能性があります。`,
+            }
+          : {}),
       },
       day: {
         date,
@@ -643,6 +676,13 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         saltG: day.saltG,
         ...(day.hasIncomplete
           ? { hasIncomplete: true, incompleteCount: day.incompleteCount }
+          : {}),
+        ...(day.hasUnknownSeasoning
+          ? {
+              hasUnknownSeasoning: true,
+              unknownSeasoningCount: day.unknownSeasoningCount,
+              ...(day.seasoningWarning ? { seasoningWarning: day.seasoningWarning } : {}),
+            }
           : {}),
         target,
         remaining: target
@@ -679,7 +719,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           NUTRIENT_OMISSION_NOTE,
           "目標まわり（target・nutrientTargets・nutrientRemaining・nutrientAverages）は nutrients で絞らずそのまま返す。",
           "食塩・糖質・微量栄養素の目標がある日は nutrientTargets と日ごとの残り（nutrientRemaining: min/max ごとの「目標 − 摂取」。マイナスは超過、値が無いときは null）を返す。期間が7日以上で endDate 時点の栄養素目標があるときは、末尾7日間の「値がそろった日（missing が 0）」だけの平均（nutrientAverages）も返す。",
-          "食塩と微量栄養素の合計は、値が分かる品目だけの合計（ただし dish / recipe で計算対象の部品・材料のうち1つでも値が無い栄養素は部分合計にせず不明 null になり、coverage.missing に数えられる。だし・水などの excluded 部品は数えない）。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。あわせてその日の記録総エネルギーに対する比率（coverage.coverageRatio = 値あり品目の kcal 合計 ÷ その日の総 kcal、総 kcal 0 の日は 0）と、値あり品目のエネルギーに占める推定・類似品由来の割合（coverage.estimatedRatio / coverage.lowConfidenceRatio、0 の項目は省略）を返す。coverage も nutrients で選んだ項目だけ返す（糖質 sugarG の欠損は fiberG を含めて見る）。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。hasIncomplete / incompleteCount は未対応・不明な部品・材料（unmatched / unknown）を含むためエネルギー・PFC を含め合計が不完全な記録の有無と件数。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値・類似品や不完全な記録（hasIncomplete が true のとき）を含むことを添える。",
+          "食塩と微量栄養素の合計は、値が分かる品目だけの合計（ただし dish / recipe で計算対象の部品・材料のうち1つでも値が無い栄養素は部分合計にせず不明 null になり、coverage.missing に数えられる。味の無いだし・水などの excluded 部品は数えない）。coverage.missing はその栄養素の値が無い品目の数、coverage.estimated は推定値（成分表の推定値・分解で埋めた値・類似品の値）を含む品目の数、coverage.lowConfidence はそのうち類似品由来の確信度が低い品目の数で、載っていない栄養素は 0 件。あわせてその日の記録総エネルギーに対する比率（coverage.coverageRatio = 値あり品目の kcal 合計 ÷ その日の総 kcal、総 kcal 0 の日は 0）と、値あり品目のエネルギーに占める推定・類似品由来の割合（coverage.estimatedRatio / coverage.lowConfidenceRatio、0 の項目は省略）を返す。coverage も nutrients で選んだ項目だけ返す（糖質 sugarG の欠損は fiberG を含めて見る）。lowConfidenceCount は類似品由来の記録件数（エネルギー・PFC を含む）。hasIncomplete / incompleteCount は未対応・不明な部品・材料（unmatched / unknown）を含むためエネルギー・PFC を含め合計が不完全な記録の有無と件数。hasUnknownSeasoning / unknownSeasoningCount はつゆ・調味料の扱いが unknown の料理の件数（true のときは saltG が数値で残っていても seasoningWarning で食塩が少なく出ている可能性を返す）。合計を伝えるときは「何品中何品に値があるか」（entryCount − missing）と、推定値・類似品・不完全な記録（hasIncomplete が true のとき）・つゆ/調味料が不明な料理による食塩過少の可能性（hasUnknownSeasoning が true のとき）を添える。",
           "不足かどうかは1日では判断しない。週次の平均と確信度を見るときは get_weekly_summary を使う。本人の目標が食事摂取基準と違っていても、聞かれない限り注意・比較しない。栄養素の定義は get_nutrient_definitions。",
         ].join("\n"),
       inputSchema: z.object({
@@ -1241,6 +1281,9 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       dishName: z.string().min(1).max(100),
       originalText: z.string().min(1).max(200).describe("本人の言葉や写真から読み取った料理の説明"),
       rationale: z.string().max(500),
+      seasoningStatus: Actions.logAssistParts.request.shape.seasoningStatus.describe(
+        '必須。つゆ・調味料の扱い。"included"（材料の counted に含めた）/"none"（使っていない）/"unknown"（不明。食塩が少なく出ている可能性を結果に返す）。未指定なら1件も保存せず確認を返す',
+      ),
       parts: Actions.logAssistParts.request.shape.parts,
     }),
   ]);
@@ -1251,17 +1294,24 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       title: "食事を記録",
       description:
         [
-          "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
-          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。未対応・不明な部品や材料を含む記録がその日にあるときは day.hasIncomplete（true）と day.incompleteCount も入る。報告はこの値をそのまま使い、栄養素目標の残りを伝えるときは missing > 0 のときは値が無い品目があること（missing 件）と推定値を含むことを添え、day.hasIncomplete が true のときは合計が不完全であることを添えて、1日だけで不足とは判断しない。",
-          "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物や、竜田揚げ・照り焼き・炒め物など成分表にその調理法が無い一般料理は、料理単位の食品があれば food の1品で、無ければ別調理法で押し切らず dish で材料ごとのグラムと根拠を渡す（主材に加え衣・吸油分・下味調味料も含め、だし・水は excluded）。材料構成や分量比に迷う場合のみ、食品メーカー公式・公的機関・国立健康・栄養研究所 FRDB・NHK・管理栄養士監修などの標準レシピを参照して比率の根拠にし、栄養計算は成分表からサーバーで行う。本人が残したと言った分は除く。",
+          "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。確認が必要なときは1件も保存せず、確認レスポンス（saved: false, status: 'confirmation_required', reasons, howToResend）を返す。確認を通過した後の実行途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
+          "保存前の確認ルール: (1) dish ではつゆ・調味料の扱い（seasoningStatus: 'included' / 'none' / 'unknown'）が必須。'unknown' のときは計算できた saltG を残しつつ meal / day の両方に hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning を返すので、食塩が少なく出ている可能性を本人に伝える。(2) 成分表の食材（食品番号 01xxx〜14xxx・17xxx。菓子類 15xxx・し好飲料類 16xxx・調理済み流通食品類 18xxx・利用者登録食品・recipe は除く）が2種類以上、別々の food で送られたときは separateFoods: true が無ければ呼び出し全体を1件も保存せず確認を返す（市販品が混在していても同様）。1つの料理なら dish にまとめ、別々に食べたなら separateFoods: true を付けて同じ内容で送り直す。",
+          "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal: kcal・PFC・saltG・saltMissingCount、不明なつゆ/調味料を含むときは hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。未対応・不明な部品や材料を含む記録がその日にあるときは day.hasIncomplete（true）と day.incompleteCount も入る。報告はこの値をそのまま使い、meal.saltMissingCount > 0 や missing > 0 のときは値が無い品目があること（件数）と推定値を含むことを添え、day.hasIncomplete が true のときは合計が不完全であること、hasUnknownSeasoning が true のときは食塩が少なく出ている可能性があることを添えて、1日だけで不足とは判断しない。",
+          "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物や、竜田揚げ・照り焼き・炒め物など成分表にその調理法が無い一般料理は、料理単位の食品があれば food の1品で、無ければ別調理法で押し切らず dish で材料ごとのグラムと根拠を渡す（主材に加え衣・吸油分・めんつゆ/みそ/しょうゆ/ソース/ルウなど味の付いたつゆや調味料も counted に含める。味の無いだし・水だけが excluded）。材料構成や分量比に迷う場合のみ、食品メーカー公式・公的機関・国立健康・栄養研究所 FRDB・NHK・管理栄養士監修などの標準レシピを参照して比率の根拠にし、栄養計算は成分表からサーバーで行う。本人が残したと言った分は除く。",
           "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
-          "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素。source が ai のときは citation に kind（official=メーカー公表値 / similar=類似品）・name・url が入る）。dish / recipe で計算対象の部品・材料のうち1つでも値が無い食塩・微量栄養素は部分合計にせず null となり、coverage.missing や day.nutrientRemaining.*.missing に数えられる（excluded 部品は数えない）。basis.hasUnmatchedParts が true のときは未対応・不明な部品や材料があるため合計（エネルギー・PFC を含む）が不完全であることを利用者に伝える。basis.confidence が low のときは類似品由来の低確信度なので（lowConfidence がその栄養素）、返答で類似品であること・出典名と URL・確信度が低めであることを利用者に伝える。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
+          "結果の entries[].basis に値の出どころがある（estimated は推定値の栄養素、decomposed は分解で埋めた栄養素。source が ai のときは citation に kind（official=メーカー公表値 / similar=類似品）・name・url が入る）。dish / recipe で計算対象の部品・材料のうち1つでも値が無い食塩・微量栄養素は部分合計にせず null となり、coverage.missing や day.nutrientRemaining.*.missing に数えられる（味の無いだし・水などの excluded 部品は数えない）。basis.hasUnmatchedParts が true のときは未対応・不明な部品や材料があるため合計（エネルギー・PFC を含む）が不完全であることを利用者に伝える。basis.seasoningStatus が 'unknown' のときは食塩が少なく出ている可能性を利用者に伝える。basis.confidence が low のときは類似品由来の低確信度なので（lowConfidence がその栄養素）、返答で類似品であること・出典名と URL・確信度が低めであることを利用者に伝える。basis.decomposition.check.warning が true なら、分解の量がラベルの値と合っていないので、その旨（message）を利用者に伝え、量を確かめて直す。",
           "写真から記録したときは、推定品目ごとに1行の根拠表を返答に出す: | 推定品目 | 量 | 量の根拠（申告か写真推定か） | 根拠（使ったマスタ食品の名前と id、その基準値。市販品ならラベル値、またはメーカー公式／類似品の別と URL） | ほかの候補（本当にありえた別の食品だけ） |",
         ].join("\n"),
       inputSchema: z.object({
         date: dateStr,
         slot,
         eatingOut: z.boolean().optional(),
+        separateFoods: z
+          .boolean()
+          .optional()
+          .describe(
+            "成分表の食材（01xxx〜14xxx・17xxx）の food を2種類以上同時に送るとき、1つの料理ではなく別々に食べたなら true。未指定なら呼び出し全体を保存せず確認を返す",
+          ),
         items: z.array(logItem).min(1).max(30),
       }),
       annotations: additive,
@@ -1270,6 +1320,72 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       const args = sanitize(raw) as typeof raw;
       return write("log_meal", args, "meal_log", async () => {
         assertRecentDate(args.date);
+
+        const missingSeasoningIndices = args.items
+          .map((item, index) =>
+            item.type === "dish" && item.seasoningStatus == null ? index : -1,
+          )
+          .filter((i) => i >= 0);
+        const catalogIngredientFoodIds = new Set<number>();
+        const catalogIngredientIndices: number[] = [];
+        for (const [index, item] of args.items.entries()) {
+          if (item.type === "food" && isCatalogIngredientFoodId(item.foodId)) {
+            catalogIngredientFoodIds.add(item.foodId);
+            catalogIngredientIndices.push(index);
+          }
+        }
+        const needsSeparateConfirm =
+          catalogIngredientFoodIds.size >= 2 && args.separateFoods !== true;
+
+        if (missingSeasoningIndices.length > 0 || needsSeparateConfirm) {
+          const reasons: Array<{
+            code: "missing_seasoning_status" | "multiple_catalog_ingredients";
+            itemIndices: number[];
+            ingredientCount?: number;
+            message: string;
+          }> = [];
+          const howToResend: string[] = [];
+          if (missingSeasoningIndices.length > 0) {
+            reasons.push({
+              code: "missing_seasoning_status",
+              itemIndices: missingSeasoningIndices,
+              message:
+                "dish にはつゆ・調味料の扱い（seasoningStatus）の指定が必要です。",
+            });
+            howToResend.push(
+              'dish の各項目に seasoningStatus を付けて送り直す（"included"=材料の counted に含めた / "none"=使っていない / "unknown"=不明）。',
+            );
+          }
+          if (needsSeparateConfirm) {
+            reasons.push({
+              code: "multiple_catalog_ingredients",
+              itemIndices: catalogIngredientIndices,
+              ingredientCount: catalogIngredientFoodIds.size,
+              message: `成分表の食材が ${catalogIngredientFoodIds.size} 種類、別々の food で送られています（${args.items.length} 品目すべて未保存）。`,
+            });
+            howToResend.push(
+              "1つの料理なら dish にまとめ、めんつゆ・みそ・しょうゆ等も counted に含めて seasoningStatus を指定して送り直す。",
+              "別々に食べたなら separateFoods: true を付けて同じ内容で送り直す。",
+            );
+          }
+          const confirmation = {
+            ok: false,
+            saved: false,
+            status: "confirmation_required" as const,
+            loggedCount: 0,
+            entries: [],
+            errors: [],
+            reasons,
+            message: `確認が必要なため1件も保存していません。${howToResend.join(" ")}`,
+            howToResend,
+          };
+          return {
+            result: confirmation,
+            writeOnlyResult: confirmation,
+            auditOk: false,
+          };
+        }
+
         const base = { date: args.date, slot: args.slot, eatingOut: args.eatingOut };
         const entries: Array<{
           id: number;
@@ -1277,6 +1393,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           proteinG: number;
           fatG: number;
           carbsG: number;
+          saltG: number | null;
+          basis: { seasoningStatus?: "included" | "none" | "unknown" } | null;
         }> = [];
         const auditErrors: Array<{ index: number; error: string }> = [];
         const errors: Array<{ index: number; error: string }> = [];
@@ -1290,6 +1408,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
                 unit: item.unit,
                 decomposition: item.decomposition,
                 inheritDecomposition: item.inheritDecomposition,
+                ...(args.separateFoods ? { separateFoods: true } : {}),
               });
               if (!deduped || !entries.some((e) => e.id === entry.id)) {
                 entries.push(entry);
@@ -1307,6 +1426,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
                 dishName: item.dishName,
                 originalText: item.originalText,
                 rationale: item.rationale,
+                seasoningStatus: item.seasoningStatus,
                 parts: item.parts,
               });
               entries.push(entry);

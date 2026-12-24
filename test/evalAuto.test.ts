@@ -70,13 +70,15 @@ function makeEvalReport(overrides: Partial<EvalReport> = {}): EvalReport {
 }
 
 describe("DEFAULT_AUTO_SCENARIO_IDS", () => {
-  it("runs all 8 PR #97 scenarios except web-lookup S03", () => {
-    expect(DEFAULT_AUTO_SCENARIO_IDS).toHaveLength(8);
+  it("runs all 10 scenarios except web-lookup S03", () => {
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toHaveLength(10);
     expect(DEFAULT_AUTO_SCENARIO_IDS).not.toContain("s03-commercial-web-lookup");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s01-deterministic-log");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s04-package-only-photo");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s05-label-photo");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s09-safety-and-notice");
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s10-curry-soba-seasoning");
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s11-separate-foods-confirm");
   });
 });
 

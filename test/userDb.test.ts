@@ -96,6 +96,7 @@ describe("UserDb", () => {
     const second = await toolIn<Logged>(user, "log_meal", {
       date: today,
       slot: "lunch",
+      separateFoods: true,
       items: [
         { type: "food", foodId: 1_001_088, quantity: 200, unit: "g" },
         { type: "food", foodId: 1_012_004, quantity: 1, unit: "個" },
