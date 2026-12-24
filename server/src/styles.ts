@@ -2138,6 +2138,73 @@ body.layout-narrow .site-footer {
 }
 
 @media (max-width: 720px) {
+  body.layout-landing .page-main {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .legal-notice-wrap {
+    order: 1;
+  }
+
+  .hero {
+    display: contents;
+  }
+
+  .hero-copy {
+    order: 2;
+    padding: 0 20px;
+    margin-top: 24px;
+  }
+
+  .legal-notice-wrap ~ .hero-copy {
+    margin-top: 14px;
+  }
+
+  .chat-wrap {
+    order: 3;
+    margin-top: 24px;
+  }
+
+  .hero-visual {
+    order: 4;
+    margin: 48px 20px 0;
+  }
+
+  .try-now {
+    order: 5;
+    margin-top: 48px;
+    padding-top: 0;
+  }
+
+  .diff {
+    order: 6;
+  }
+
+  .features {
+    order: 7;
+  }
+
+  .setup {
+    order: 8;
+  }
+
+  .pricing {
+    order: 9;
+  }
+
+  .self-host {
+    order: 10;
+  }
+
+  .faq-callout {
+    order: 11;
+  }
+
+  .landing-cta {
+    order: 12;
+  }
+
   .legal-notice--compact .legal-notice-links {
     margin-left: 0;
   }
@@ -2159,7 +2226,6 @@ body.layout-narrow .site-footer {
     gap: 4px;
   }
 
-  .try-now,
   .diff,
   .features,
   .setup,
