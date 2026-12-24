@@ -44,7 +44,7 @@ Claude・ChatGPT などの既製のクライアントを使う場合は、何も
 
 | 種類 | ツール |
 |---|---|
-| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_reference_intakes`（食事摂取基準 2025 年版の参考値）、`get_profile`（目標・利用者のメモ・改定のお知らせ・未読の更新）、`get_consumption`、`list_consumption_groups`、`list_audit_logs` |
+| 読む | `get_daily_summaries`（日ごとの合計と目標）、`list_meal_logs`（期間・食事枠・食品で絞る）、`search_foods`、`resolve_foods`（記録する品目を食品マスタへ対応づける）、`get_foods`、`list_frequent_foods`、`list_recipes`、`get_targets`、`get_reference_intakes`（食事摂取基準 2025 年版の参考値）、`get_profile`（目標・利用者のメモ・改定のお知らせ・未読の更新）、`get_consumption`、`suggest_related_foods`、`list_consumption_groups`、`list_audit_logs` |
 | 記録 | `log_meal`（食品×量／レシピ×人前／複合料理の構成要素）、`update_meal_log`、`delete_meal_log` |
 | マスタ | `create_food`、`update_food`、`delete_food`、`create_blend_food`、`create_recipe`、`update_recipe`、`delete_recipe` |
 | 目標など | `set_target`、`delete_target`、`set_nutrient_target`、`delete_nutrient_target`、`set_note`（常用品・量の既定・記録の癖）、`save_consumption_group`、`delete_consumption_group` |

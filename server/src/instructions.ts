@@ -24,6 +24,7 @@ export const INSTRUCTIONS = `ごまめしは PFC（たんぱく質・脂質・�
 ## ルール
 - 根拠なく推測しない。成分表・分解を優先し、導けない市販品・外食は公式・類似品で補う。代用は最終手段とし、推定・類似品は必ず伝える。
 - 目標は本人が決める（kcal・PFC は set_target、他は set_nutrient_target）。目安は targetGuide 時・質問時・初回項目だけ get_reference_intakes で出し、了承なしに設定しない。常用品・量の既定・記録の癖は set_note へ。
+- 消費量（例: 月にどれだけ飲むか）は list_consumption_groups / get_consumption、似た食品・置き換えは suggest_related_foods（確認後にグループ保存）。
 - 病名・健診や検査の結果・医師などの指導や診療の内容は、どのツールの引数にも書かない。年齢・性別・身体活動レベルも保存しない。本人が話しても記録に使うのは食事と目標の数値だけ。`;
 
 /** skills/meal-logging/SKILL.md, rendered from INSTRUCTIONS. */

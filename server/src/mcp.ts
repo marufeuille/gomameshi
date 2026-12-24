@@ -1095,12 +1095,50 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     "get_consumption",
     {
       title: "消費ペース",
-      description:
-        "選んだ食品（最大30件）を直近 days 日（0 なら全期間）にどれだけ消費したかを、グラム換算と1日・1週あたりのペースで返す。レシピや複合料理の構成要素も合算する。",
+      description: [
+        "選んだ食品（最大30件）を直近 days 日（0 なら全期間）にどれだけ消費したかを、合計グラム・週／月／年あたりのペース（perWeek / perMonth / perYear）・記録件数・食品別内訳・週次推移（weekly）で返す。レシピや複合料理の構成要素も合算する。",
+        "ペースの分母は実観測日数（observationDays）で、記録期間が days より短くても過小にならない。単位のグラム換算が無い記録は unconverted に件数だけ数える（推測で換算しない）。",
+        '例: 「牛乳を月にどれくらい飲む？」では、まず list_consumption_groups で保存済みグループを確認し、無ければ suggest_related_foods(scope="used") で記録済みの関連候補を出して本人の確認後に save_consumption_group で保存してから get_consumption に食品IDを渡す。',
+        "食品マスタに比重データは無いため、サーバーはグラムで返す。リットル等の体積が聞かれたときは、牛乳なら 1000g ≒ 約 1L のように目安として換算した旨を添えて答える。",
+      ].join("\n"),
       inputSchema: Actions.getConsumptionStats.request,
       annotations: readOnly,
     },
     (args) => read(() => call("getConsumptionStats", args)),
+  );
+
+  server.registerTool(
+    "suggest_related_foods",
+    {
+      title: "似た食品の候補を探す",
+      description: [
+        "基準の食品（foodIds、最大30件）に似た食品の候補を、100g あたりの栄養の近さ（エネルギー密度も考慮した nutrientScore）と名前の近さ（nameScore）の合計（score）順に返す。自動でグループ化はしない。",
+        'scope で探す範囲を選べる。"used"（既定）は記録したことのある食品だけを対象にし、消費量の集計（例: 牛乳を月にどれだけ飲むかをまとめる）に使う。"all" は食品マスタ全体を対象にし、置き換え候補を探すとき（まず "used" で探し、足りなければ "all" で広げる）に使う。',
+        "1つの基準に決め打ちせず、各候補に food（元の基準値）と per100g（100g あたり換算の比較用栄養値）を返す。AI は商品名や栄養値から同じ仲間か／目的に合うかを判断し、本人の確認後に save_consumption_group で保存する。",
+        "単位が serving（1食・1本など）で unitGrams が無くグラム換算できない食品は計算対象から除外し、skipped（count と foods）で返す。必要に応じて候補漏れが無いか確認し、本人に伝える。",
+        NUTRIENT_OMISSION_NOTE,
+        "estimatedNutrients・blend.parts・per100g の栄養素も nutrients で選んだ項目だけ返す。",
+      ].join("\n"),
+      inputSchema: Actions.suggestRelatedFoods.request.extend({
+        nutrients: nutrientsParam,
+      }),
+      annotations: readOnly,
+    },
+    (args) =>
+      read(async () => {
+        const { nutrients, ...query } = args;
+        const selected = resolveNutrientSelection(nutrients);
+        const res = await call("suggestRelatedFoods", query);
+        return {
+          scope: res.scope,
+          suggestions: res.suggestions.map((item) => ({
+            ...item,
+            food: shapeFood(item.food, selected),
+            per100g: pickNutrients(item.per100g, selected),
+          })),
+          skipped: res.skipped,
+        };
+      }),
   );
 
   server.registerTool(
@@ -1762,7 +1800,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     "save_consumption_group",
     {
       title: "摂取グループを保存",
-      description: "消費ペースをまとめて見る食品のグループを作る。id を渡すと置き換える。",
+      description:
+        "消費ペースをまとめて見る食品のグループを作る。id を渡すと置き換える。似た食品をまとめる場合は suggest_related_foods で候補を出し、本人に確認してから保存する。",
       inputSchema: Actions.saveConsumptionGroup.request,
       annotations: changing,
     },

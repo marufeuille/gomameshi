@@ -248,6 +248,7 @@ describe("UserDb", () => {
       ["resolve_foods", { names: ["米"] }],
       ["get_foods", { ids: [1] }],
       ["get_consumption", { foodIds: [1], days: 30 }],
+      ["suggest_related_foods", { foodIds: [1] }],
       ["get_daily_summaries", { startDate: today, endDate: today }],
     ];
     for (const [tool, args] of reads) {
