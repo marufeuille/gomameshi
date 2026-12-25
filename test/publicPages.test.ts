@@ -7,6 +7,8 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { signInWithGoogle } from "../server/src/accounts";
 import { ARTICLES, type PublishedArticle } from "../server/src/articles";
+import { DEV_FAVICON_SVG, FAVICON_SVG } from "../server/src/heroImageData";
+import { devEnvironmentHost, isDevEnvironment, page } from "../server/src/html";
 import {
   LEGAL_DOCUMENTS,
   LEGAL_NOTICE_POST_EFFECTIVE_DAYS,
@@ -997,6 +999,154 @@ describe("articles page (/articles)", () => {
     const emptyProvider = createProviderWithArticles([]);
     const emptyHtml = await (await callProvider(emptyProvider, "/articles")).text();
     expect(emptyHtml).toContain("まだ記事はありません。");
+  });
+});
+
+describe("dev environment indicator and favicon", () => {
+  const DEV_ORIGIN = "https://dev.example";
+  const DEV_MCP_URL = `${DEV_ORIGIN}/mcp`;
+  const devEnv = {
+    ...saasEnv,
+    MCP_RESOURCE_URL: DEV_MCP_URL,
+    SITE_NOINDEX: "1",
+  } as Env;
+
+  async function callAt(
+    origin: string,
+    path: string,
+    init: RequestInit = {},
+    withEnv: Env = devEnv,
+  ): Promise<Response> {
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${origin}${path}`, { redirect: "manual", ...init }) as Request<unknown, IncomingRequestCfProperties>,
+      withEnv,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    return res;
+  }
+
+  it("classifies dev and loopback hosts from MCP_RESOURCE_URL without matching production", () => {
+    for (const url of [
+      "https://gomameshi.app/mcp",
+      "https://app.example.com/mcp",
+      "https://webdev.example.com/mcp",
+      "https://gomameshi.myteam.workers.dev/mcp",
+      "",
+      "not-a-url",
+    ]) {
+      expect(devEnvironmentHost({ MCP_RESOURCE_URL: url }), url).toBeNull();
+      expect(isDevEnvironment({ MCP_RESOURCE_URL: url }), url).toBe(false);
+    }
+
+    for (const [url, expectedHost] of [
+      ["https://dev.example.com/mcp", "dev.example.com"],
+      ["https://gomameshi-dev.example.com/mcp", "gomameshi-dev.example.com"],
+      ["http://localhost:8787/mcp", "localhost:8787"],
+      ["http://127.0.0.1:8787/mcp", "127.0.0.1:8787"],
+      ["http://[::1]:8787/mcp", "[::1]:8787"],
+    ] as const) {
+      expect(devEnvironmentHost({ MCP_RESOURCE_URL: url }), url).toBe(expectedHost);
+      expect(isDevEnvironment({ MCP_RESOURCE_URL: url }), url).toBe(true);
+    }
+  });
+
+  it("serves FAVICON_SVG on production and DEV_FAVICON_SVG on dev with shorter cache TTL", async () => {
+    const prodFavicon = await call("/favicon.svg", {}, env);
+    expect(prodFavicon.status).toBe(200);
+    expect(prodFavicon.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
+    expect(prodFavicon.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(prodFavicon.headers.get("x-content-type-options")).toBe("nosniff");
+    const prodBody = await prodFavicon.text();
+    expect(prodBody).toBe(FAVICON_SVG);
+    expect(prodBody).not.toBe(DEV_FAVICON_SVG);
+
+    for (const path of ["/favicon.svg", "/favicon.svg?env=dev"]) {
+      const devFavicon = await callAt(DEV_ORIGIN, path, {}, devEnv);
+      expect(devFavicon.status).toBe(200);
+      expect(devFavicon.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
+      expect(devFavicon.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(devFavicon.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await devFavicon.text()).toBe(DEV_FAVICON_SVG);
+    }
+  });
+
+  it("keeps production landing HTML free of dev markers", async () => {
+    const html = await (await call("/")).text();
+    expect(html).toContain("<title>ごまめし — AI から使う PFC 食事ログ MCP サーバー</title>");
+    expect(html).not.toContain("[DEV]");
+    expect(html).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg">');
+    expect(html).not.toContain("/favicon.svg?env=dev");
+    expect(html).toContain('<body class="layout-landing">');
+    expect(html).not.toMatch(/<body[^>]*\bis-dev\b/);
+    expect(html).not.toContain('<div class="dev-env-banner"');
+    expect(html).not.toContain("ここは開発環境です");
+  });
+
+  it("renders dev banner, [DEV] title prefix, cache-busted favicon, and clean OG title on dev LP", async () => {
+    const res = await callAt(DEV_ORIGIN, "/", {}, devEnv);
+    expect(res.status).toBe(200);
+    expectSecurityHeaders(res);
+    expect(res.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const html = await res.text();
+    expect(html).toContain("<title>[DEV] ごまめし — AI から使う PFC 食事ログ MCP サーバー</title>");
+    expect(html).toContain('<meta property="og:title" content="ごまめし — AI から使う PFC 食事ログ MCP サーバー">');
+    expect(html).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg?env=dev">');
+    expect(html).toContain('<body class="layout-landing is-dev">');
+    expect(html).toContain('<div class="dev-env-banner" role="region" aria-label="開発環境の表示">');
+    expect(html).toContain("ここは開発環境です");
+    expect(html).toContain('<code class="dev-env-host">dev.example</code>');
+    expect(html).not.toContain("<script");
+  });
+
+  it("renders dev banner on /authorize consent screen and direct page() / error responses", async () => {
+    const devSelfhostEnv = {
+      ...env,
+      APP_MODE: "selfhost",
+      ACCESS_DEV_BYPASS: "1",
+      MCP_RESOURCE_URL: DEV_MCP_URL,
+      SITE_NOINDEX: "1",
+    } as Env;
+    const query = await authorizeRequestQuery();
+    const consentRes = await callAt(DEV_ORIGIN, `/authorize?${query}`, {}, devSelfhostEnv);
+    expect(consentRes.status).toBe(200);
+    expect(consentRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const consentHtml = await consentRes.text();
+    expect(consentHtml).toContain("<title>[DEV] ごまめしへのアクセス許可</title>");
+    expect(consentHtml).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg?env=dev">');
+    expect(consentHtml).toContain('<body class="layout-narrow is-dev">');
+    expect(consentHtml).toContain('<div class="dev-env-banner"');
+    expect(consentHtml).toContain('<code class="dev-env-host">dev.example</code>');
+
+    const accountRes = page(
+      "アカウント | ごまめし",
+      "<h1>アカウント</h1>",
+      200,
+      undefined,
+      { layout: "wide", env: devEnv },
+    );
+    expect(accountRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const accountHtml = await accountRes.text();
+    expect(accountHtml).toContain("<title>[DEV] アカウント | ごまめし</title>");
+    expect(accountHtml).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg?env=dev">');
+    expect(accountHtml).toContain('<body class="layout-wide is-dev">');
+    expect(accountHtml).toContain('<div class="dev-env-banner"');
+
+    const errRes = page(
+      "ごまめし",
+      '<div class="warn-box"><p class="warn">エラーが発生しました。</p></div>',
+      500,
+      undefined,
+      { env: devEnv },
+    );
+    expect(errRes.status).toBe(500);
+    expect(errRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const errHtml = await errRes.text();
+    expect(errHtml).toContain("<title>[DEV] ごまめし</title>");
+    expect(errHtml).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg?env=dev">');
+    expect(errHtml).toContain('<body class="layout-narrow is-dev">');
+    expect(errHtml).toContain('<div class="dev-env-banner"');
   });
 });
 

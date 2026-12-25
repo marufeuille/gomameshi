@@ -4,21 +4,58 @@ import { env } from "cloudflare:workers";
 import type { AppEnv } from "./config";
 import { SITE_CSS } from "./styles";
 
+/** Minimal env slice consumed by HTML rendering helpers. */
+export interface HtmlEnv {
+  MCP_RESOURCE_URL?: string;
+  SITE_NOINDEX?: string;
+}
+
+/**
+ * Returns the deployment `host` (e.g. `dev.example` or `localhost:8787`) when
+ * `MCP_RESOURCE_URL` points to a dev or local loopback host, or `null` otherwise.
+ */
+export function devEnvironmentHost(e: HtmlEnv = env as AppEnv): string | null {
+  try {
+    const url = new URL(e.MCP_RESOURCE_URL ?? "");
+    const host = url.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "[::1]" ||
+      host.startsWith("dev.") ||
+      host.includes("-dev.")
+    ) {
+      return url.host;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isDevEnvironment(e: HtmlEnv = env as AppEnv): boolean {
+  return devEnvironmentHost(e) !== null;
+}
+
 /**
  * SITE_NOINDEX が非空のあいだは検索エンジンに載せない。
  * wrangler.jsonc では env.dev.vars にだけ置き、本番（トップレベル）には置かない
  * （公開前など一時的に隠したい場合だけ本番にもシークレットで入れる）。
  */
-const siteNoindex = (): boolean => ((env as AppEnv).SITE_NOINDEX ?? "").trim() !== "";
+const siteNoindex = (e: HtmlEnv = env as AppEnv): boolean => (e.SITE_NOINDEX ?? "").trim() !== "";
 
 /**
  * すべてのブラウザ向け応答に付ける安全側のヘッダー。
  * HSTS はホスト単位の設定なので、ブラウザが最初に受け取る応答
  * （ページでも 302 でも）に載っていればよい。
  */
-function commonSecurityHeaders(h: Headers): void {
+function commonSecurityHeaders(h: Headers, activeEnv: HtmlEnv = env as AppEnv): void {
   h.set("strict-transport-security", "max-age=31536000; includeSubDomains; preload");
-  if (siteNoindex()) h.set("x-robots-tag", "noindex, nofollow");
+  if (siteNoindex(activeEnv)) h.set("x-robots-tag", "noindex, nofollow");
+}
+
+function renderDevBanner(host: string): string {
+  return `<div class="dev-env-banner" role="region" aria-label="開発環境の表示"><span class="dev-env-pill">DEV</span><span class="dev-env-text">ここは開発環境です</span><code class="dev-env-host">${escapeHtml(host)}</code></div>`;
 }
 
 export const escapeHtml = (s: string) =>
@@ -60,6 +97,8 @@ export interface PageOptions {
    * allows no script at all.
    */
   csp?: string;
+  /** Overrides the global Worker env (primarily for tests). */
+  env?: HtmlEnv;
 }
 
 function renderOpenGraphTags(title: string, description: string | undefined, og: OpenGraphMeta): string {
@@ -94,6 +133,9 @@ export function page(
   headers?: HeadersInit,
   options: PageOptions = {},
 ): Response {
+  const activeEnv = options.env ?? (env as AppEnv);
+  const devHost = devEnvironmentHost(activeEnv);
+  const isDev = devHost !== null;
   const h = new Headers(headers);
   h.set("content-type", "text/html; charset=utf-8");
   h.set(
@@ -106,7 +148,7 @@ export function page(
   h.set("x-content-type-options", "nosniff");
   h.set("referrer-policy", "strict-origin-when-cross-origin");
   h.set("cache-control", "no-store");
-  commonSecurityHeaders(h);
+  commonSecurityHeaders(h, activeEnv);
 
   const layout: PageLayout = options.layout ?? (options.wide ? "wide" : "narrow");
   const descTag = options.description
@@ -116,10 +158,14 @@ export function page(
     ? `<link rel="canonical" href="${escapeHtml(options.canonical)}">`
     : "";
   const ogTags = options.og ? renderOpenGraphTags(title, options.description, options.og) : "";
+  const pageTitle = isDev && !title.startsWith("[DEV]") ? `[DEV] ${title}` : title;
+  const faviconHref = isDev ? "/favicon.svg?env=dev" : "/favicon.svg";
+  const bodyClass = isDev ? `layout-${layout} is-dev` : `layout-${layout}`;
+  const devBanner = devHost ? renderDevBanner(devHost) : "";
   const content = layout === "landing" ? body : `<div class="page-shell">${body}</div>`;
 
   return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>${descTag}${canonicalTag}${ogTags}<link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>${SITE_CSS}</style></head><body class="layout-${layout}">${options.header ?? ""}<main class="page-main">${content}</main>${options.footer ?? ""}</body></html>`,
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(pageTitle)}</title>${descTag}${canonicalTag}${ogTags}<link rel="icon" type="image/svg+xml" href="${faviconHref}"><style>${SITE_CSS}</style></head><body class="${bodyClass}">${devBanner}${options.header ?? ""}<main class="page-main">${content}</main>${options.footer ?? ""}</body></html>`,
     { status, headers: h },
   );
 }
