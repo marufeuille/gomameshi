@@ -323,8 +323,15 @@ async function findUserRow<T>(db: D1Database, columns: string, sub: StripeSubscr
   return db.prepare(`SELECT ${columns} FROM users WHERE stripe_customer_id = ?`).bind(sub.customer).first<T>();
 }
 
-const findBillingRow = (db: D1Database, sub: StripeSubscription): Promise<AccountRow | null> =>
-  findUserRow<AccountRow>(db, ACCOUNT_COLUMNS, sub);
+interface BillingRowWithBlocked extends AccountRow {
+  blocked: number;
+}
+
+const FIND_BILLING_COLUMNS =
+  `${ACCOUNT_COLUMNS}, EXISTS (SELECT 1 FROM blocked_subjects b WHERE b.sub_hash = users.sub_hash) AS blocked`;
+
+const findBillingRow = (db: D1Database, sub: StripeSubscription): Promise<BillingRowWithBlocked | null> =>
+  findUserRow<BillingRowWithBlocked>(db, FIND_BILLING_COLUMNS, sub);
 
 /**
  * Whether the account this subscription belongs to is closed for good:
@@ -356,7 +363,7 @@ export async function applySubscription(
     const row = await findBillingRow(db, sub);
     if (!row) return "no_account";
     if (row.stripe_customer_id != null && row.stripe_customer_id !== sub.customer) return "customer_mismatch";
-    if (row.billing_status === "deleted" || row.billing_status === "comped") return "account_frozen";
+    if (row.billing_status === "deleted" || row.blocked === 1 || row.billing_status === "comped") return "account_frozen";
     if (sub.status === "incomplete") return "incomplete";
 
     if (row.stripe_subscription_id === sub.id) {
@@ -404,7 +411,9 @@ export async function applySubscription(
         `UPDATE users SET
            billing_status = ?, stripe_customer_id = ?, stripe_subscription_id = ?, stripe_subscription_status = ?,
            current_period_end = ?, cancel_at_period_end = ?, grace_ends_at = ?, updated_at = ?
-         WHERE id = ? AND billing_status = ? AND stripe_subscription_id IS ? AND stripe_subscription_status IS ?`,
+         WHERE id = ? AND billing_status = ? AND stripe_subscription_id IS ? AND stripe_subscription_status IS ?
+           AND billing_status <> 'deleted' AND billing_status <> 'comped'
+           AND NOT EXISTS (SELECT 1 FROM blocked_subjects b WHERE b.sub_hash = users.sub_hash)`,
       )
       .bind(
         status,
@@ -472,7 +481,13 @@ export async function handleStripeEvent(
         outcome = "stopped_closed_account";
       } else {
         outcome = await applySubscription(db, sub, now);
-        if (outcome === "no_account" && !ENDED.has(sub.status)) {
+        if (outcome === "account_frozen" && !ENDED.has(sub.status) && (await accountIsClosed(db, sub))) {
+          await stopBilling(stripe, sub.customer);
+          console.warn(
+            JSON.stringify({ msg: "subscription stopped: account is closed", subscription: sub.id, customer: sub.customer }),
+          );
+          outcome = "stopped_closed_account";
+        } else if (outcome === "no_account" && !ENDED.has(sub.status)) {
           // Someone is paying and no account gets the access: a subscription
           // made outside our Checkout (a Payment Link, or the Stripe
           // dashboard) carries no metadata.user_id, and client_reference_id

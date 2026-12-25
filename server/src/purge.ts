@@ -48,7 +48,7 @@ async function wipeUserState(deps: PurgeDeps, userId: string, now: number): Prom
     await deps.oauth.revokeGrant(grant.id, userId);
   }
   await deps.users.get(deps.users.idFromName(userId)).purgeAll();
-  await deps.db.prepare("UPDATE users SET data_purged_at = ?1, updated_at = ?1 WHERE id = ?2").bind(now, userId).run();
+  await deps.db.prepare("UPDATE users SET data_purged_at = ?1, updated_at = ?1 WHERE id = ?2 AND data_purged_at IS NULL").bind(now, userId).run();
 }
 
 export async function purgeAccount(deps: PurgeDeps, userId: string, now = Date.now()): Promise<void> {
@@ -67,16 +67,24 @@ export async function purgeAccount(deps: PurgeDeps, userId: string, now = Date.n
 
   // sub_hash goes now, not at the end: the same Google account can sign up
   // again (without a trial) even if a later step has to be retried.
-  await db
+  const transitioned = await db
     .prepare(
       `UPDATE users SET billing_status = 'deleted', sub_hash = NULL, grace_ends_at = NULL,
          stripe_subscription_id = NULL, stripe_subscription_status = NULL, current_period_end = NULL,
          cancel_at_period_end = 0, comp_until = NULL, last_active_on = NULL,
          deleted_at = coalesce(deleted_at, ?1), updated_at = ?1
-       WHERE id = ?2`,
+       WHERE id = ?2 AND data_purged_at IS NULL
+       RETURNING stripe_customer_id`,
     )
     .bind(now, userId)
-    .run();
+    .first<{ stripe_customer_id: string | null }>();
+  if (!transitioned) return;
+
+  if (transitioned.stripe_customer_id && transitioned.stripe_customer_id !== row.stripe_customer_id) {
+    if (!deps.stripe) throw new StripeError("Stripe is not configured, so billing cannot be stopped", 0);
+    await stopBilling(deps.stripe, transitioned.stripe_customer_id);
+  }
+
   await wipeUserState(deps, userId, now);
 }
 
@@ -203,6 +211,9 @@ export async function purgeGraceExpiredAccounts(
   return result;
 }
 
+const PENDING_PURGE_WHERE =
+  "data_purged_at IS NULL AND (billing_status = 'deleted' OR EXISTS (SELECT 1 FROM blocked_subjects b WHERE b.sub_hash = users.sub_hash))";
+
 /** Finishes purges that were interrupted (the daily Cron). One failure does not stop the rest. */
 export async function finishPendingPurges(
   deps: PurgeDeps,
@@ -210,7 +221,12 @@ export async function finishPendingPurges(
   now = Date.now(),
 ): Promise<{ done: number; failed: number; ids: string[] }> {
   const rows = await deps.db
-    .prepare("SELECT id FROM users WHERE billing_status = 'deleted' AND data_purged_at IS NULL ORDER BY deleted_at LIMIT ?")
+    .prepare(
+      `SELECT id FROM users
+       WHERE ${PENDING_PURGE_WHERE}
+       ORDER BY coalesce(deleted_at, created_at) ASC, id ASC
+       LIMIT ?`,
+    )
     .bind(limit)
     .all<{ id: string }>();
   const result = { done: 0, failed: 0, ids: [] as string[] };
@@ -266,7 +282,7 @@ export async function previewDailyMaintenance(
     OR (billing_status = 'trialing' AND trial_ends_at <= ?1 AND coalesce(grace_ends_at, trial_ends_at + ?2) <= ?1)
     OR (billing_status = 'comped' AND comp_until IS NOT NULL AND comp_until <= ?1 AND comp_until + ?2 <= ?1)
   )`;
-  const pendingWhere = "billing_status = 'deleted' AND data_purged_at IS NULL";
+  const pendingWhere = PENDING_PURGE_WHERE;
 
   const [
     lapsedCount,
@@ -292,7 +308,7 @@ export async function previewDailyMaintenance(
       .all<{ id: string }>(),
     db.prepare(`SELECT count(*) AS n FROM users WHERE ${pendingWhere}`).first<{ n: number }>(),
     db
-      .prepare(`SELECT id FROM users WHERE ${pendingWhere} ORDER BY deleted_at ASC, id ASC LIMIT ?`)
+      .prepare(`SELECT id FROM users WHERE ${pendingWhere} ORDER BY coalesce(deleted_at, created_at) ASC, id ASC LIMIT ?`)
       .bind(limit)
       .all<{ id: string }>(),
     db.prepare("SELECT count(*) AS n FROM sessions WHERE expires_at <= ?").bind(now).first<{ n: number }>(),

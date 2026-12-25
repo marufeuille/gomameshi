@@ -644,4 +644,71 @@ describe("invitation codes", () => {
     expect(await count("SELECT count(*) AS n FROM invite_codes WHERE code_hash = ? AND used_by = ?", hash, user.account.id)).toBe(1);
     expect(await redeemInviteCode(env.DB, null, other.account.id, code)).toEqual({ kind: "invalid" });
   });
+
+  it("rejects without bypassing Stripe when an account with stripeCustomerId has no Stripe client", async () => {
+    const user = await newUser();
+    const code = await issue(null);
+    const hash = await inviteCodeHash(code);
+    await env.DB.prepare("UPDATE users SET stripe_customer_id = ? WHERE id = ?")
+      .bind(`cus_${user.account.id}`, user.account.id)
+      .run();
+
+    await expect(redeemInviteCode(env.DB, null, user.account.id, code)).rejects.toThrow(StripeError);
+    // The code should be rolled back and remain usable
+    expect(await count("SELECT count(*) AS n FROM invite_codes WHERE code_hash = ? AND used_at IS NULL", hash)).toBe(1);
+  });
+
+  it("re-reads latest stripeCustomerId after claiming invite code", async () => {
+    const user = await newUser();
+    const code = await issue(null);
+
+    let expiredCalled = false;
+    const stripe: StripeClient = {
+      request: async <T>(_method: unknown, path: string): Promise<T> => {
+        if (path.includes("/checkout/sessions")) {
+          expiredCalled = true;
+          return { data: [] } as unknown as T;
+        }
+        return {} as unknown as T;
+      },
+    };
+
+    await env.DB.prepare("UPDATE users SET stripe_customer_id = ? WHERE id = ?")
+      .bind(`cus_fresh_${user.account.id}`, user.account.id)
+      .run();
+
+    const result = await redeemInviteCode(env.DB, stripe, user.account.id, code);
+    expect(result).toEqual({ kind: "redeemed" });
+    expect(expiredCalled).toBe(true);
+  });
+
+  it("does not rollback invite code if users.updated_at advances after comp is applied", async () => {
+    const user = await newUser();
+    const other = await newUser();
+    const code = await issue(null);
+    const hash = await inviteCodeHash(code);
+    const now = Date.now();
+
+    await env.DB.prepare("UPDATE users SET stripe_customer_id = ? WHERE id = ?")
+      .bind(`cus_${user.account.id}`, user.account.id)
+      .run();
+
+    const stripe: StripeClient = {
+      request: async () => {
+        // First apply compAccount
+        await compAccount(env.DB, null, user.account.id, null, now);
+        // Simulate concurrent update advancing updated_at
+        await env.DB.prepare("UPDATE users SET updated_at = ? WHERE id = ?").bind(now + 10000, user.account.id).run();
+        // Then subsequent step fails
+        throw new StripeError("post-comp failure", 500);
+      },
+    };
+
+    await expect(redeemInviteCode(env.DB, stripe, user.account.id, code, now)).rejects.toThrow(StripeError);
+
+    // Code must stay used even though updated_at is now > now
+    expect((await readAccount(env.DB, user.account.id))!.billingStatus).toBe("comped");
+    expect(await count("SELECT count(*) AS n FROM invite_codes WHERE code_hash = ? AND used_by = ?", hash, user.account.id)).toBe(1);
+    expect(await redeemInviteCode(env.DB, null, other.account.id, code)).toEqual({ kind: "invalid" });
+  });
 });
