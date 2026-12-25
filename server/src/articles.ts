@@ -35,6 +35,14 @@ export const ARTICLE_ALLOWED_HOSTS: Record<ArticleSource, readonly string[]> = {
 
 export const ARTICLES: readonly PublishedArticle[] = [
   {
+    id: "note-nfaa97a94984f",
+    source: "note",
+    publishedAt: "2026-12-25",
+    title: "写真と一言だけ。普段の1日の食事をAIに雑に記録するリアルな使い方",
+    summary: "定番は一言、外食は写真、市販品は栄養成分表示、自炊は材料メモなど、「ごまめし」を使った1日のリアルな記録の流れと、記録をもとにAIへ食事を相談する使い方を紹介しています。",
+    url: "https://note.com/marufeuille/n/nfaa97a94984f",
+  },
+  {
     id: "zenn-gomameshi-food-catalog-resolve",
     source: "zenn",
     publishedAt: "2026-12-23",
