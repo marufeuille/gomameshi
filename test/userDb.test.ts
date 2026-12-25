@@ -1,7 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { UserDb } from "../server/src/userDb";
 import { applyUserMigrations, USER_MIGRATIONS } from "../server/src/userMigrations";
 import {
   diffFingerprints,
@@ -225,23 +224,19 @@ describe("UserDb", () => {
     await toolIn("purge-keep", "set_note", { key: "k", category: "other", content: "y" });
     await stubOf("purge-me").purgeAll();
 
-    const counts = await stubOf("purge-me").tableCounts();
-    expect(Object.values(counts).every((n) => n === 0)).toBe(true);
+    const listNonInternalTables = (storage: DurableObjectStorage) =>
+      storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'")
+        .toArray();
 
-    const meta = await runInDurableObject(stubOf("purge-me"), async (_i, state) =>
-      state.storage.sql
-        .exec<{ value: string }>("SELECT value FROM _user_meta WHERE key = 'purged'")
-        .toArray(),
+    // Storage is completely empty immediately after deleteAll().
+    const tablesBefore = await runInDurableObject(stubOf("purge-me"), async (_i, state) =>
+      listNonInternalTables(state.storage),
     );
-    expect(meta).toEqual([{ value: "1" }]);
+    expect(tablesBefore).toEqual([]);
 
-    const kept = await toolIn<{ notes: unknown[] }>("purge-keep", "get_profile", {});
-    expect(kept.data.notes).toHaveLength(1);
-
-    // Recreated Durable Object restores purged flag and guards methods.
-    await runInDurableObject(stubOf("purge-me"), async (_i, state) => {
-      const revived = new UserDb(state, env);
-      await state.blockConcurrencyWhile(async () => {});
+    // In-flight calls on the live purged instance are guarded without recreating SQLite tables.
+    await runInDurableObject(stubOf("purge-me"), async (instance, state) => {
       const req = new Request("https://test.example/mcp", {
         method: "POST",
         headers: {
@@ -251,22 +246,23 @@ describe("UserDb", () => {
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
-      const res = await revived.handleMcp(req, {
+      const res = await instance.handleMcp(req, {
         client: { name: "test", version: "1" },
         scopes: ["read", "write"],
       } as any);
       expect(res.status).toBe(401);
       expect(await res.json()).toEqual({ error: "invalid_token" });
 
-      const exported = await revived.exportAll();
+      const exported = await instance.exportAll();
       expect(Object.values(exported.tables).every((rows) => rows.length === 0)).toBe(true);
+      expect(exported.sequences).toEqual({});
 
-      const counts = await revived.tableCounts();
+      const counts = await instance.tableCounts();
       expect(Object.values(counts).every((n) => n === 0)).toBe(true);
 
-      const stream = await revived.exportJsonStream();
-      const streamed = await new Response(stream).json() as any;
-      expect(Object.values(streamed.tables).every((rows: any) => rows.length === 0)).toBe(true);
+      const stream = await instance.exportJsonStream();
+      const streamed = (await new Response(stream).json()) as UserSnapshot;
+      expect(Object.values(streamed.tables).every((rows) => rows.length === 0)).toBe(true);
 
       const emptySnap: UserSnapshot = {
         format: SNAPSHOT_FORMAT,
@@ -275,9 +271,24 @@ describe("UserDb", () => {
         tables: emptyTables(),
         sequences: {},
       };
-      await expect(revived.importSnapshot(emptySnap)).rejects.toThrow(/purged/);
-      await expect(revived.importSnapshotStream(new ReadableStream())).rejects.toThrow(/purged/);
+      await expect(instance.importSnapshot(emptySnap)).rejects.toThrow(/purged/);
+      await expect(
+        instance.importSnapshotStream(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode("{}"));
+              c.close();
+            },
+          }),
+        ),
+      ).rejects.toThrow(/purged/);
+      await instance.initReleaseCursor("2026-12-25");
+
+      expect(listNonInternalTables(state.storage)).toEqual([]);
     });
+
+    const kept = await toolIn<{ notes: unknown[] }>("purge-keep", "get_profile", {});
+    expect(kept.data.notes).toHaveLength(1);
   });
 
   it("refuses reads without the read scope and writes without the write scope", async () => {

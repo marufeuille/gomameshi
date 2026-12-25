@@ -52,7 +52,14 @@ export interface ImportSummary {
 export class UserDb extends DurableObject<Env> {
   private readonly db: DrizzleSqliteDODatabase<typeof schema>;
   private readonly mcp: ReturnType<typeof createUserMcpHandler>;
-  /** Set once the data is wiped, so a request already on its way cannot write again. */
+  /**
+   * Set in memory once the data is wiped, so an in-flight request on this live
+   * instance cannot read or write again. Intentionally not persisted to SQLite
+   * so `deleteAll()` leaves storage completely empty and Cloudflare Durable
+   * Objects can deallocate it on shutdown (post-eviction access to deleted or
+   * blocked accounts is blocked at the D1 `getAccount()` gate in `worker.ts`,
+   * `accountRoutes.ts`, and `adminImportAccountData`).
+   */
   private purged = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -61,8 +68,7 @@ export class UserDb extends DurableObject<Env> {
     this.mcp = createUserMcpHandler(this.db);
     void ctx.blockConcurrencyWhile(async () => {
       applyUserMigrations(ctx.storage);
-      this.purged = this.meta("purged") === "1";
-      if (!this.purged && isSelfhostObject(ctx.id, env)) {
+      if (isSelfhostObject(ctx.id, env)) {
         await this.importLegacyOnce();
         this.anonymizeOwnerAuditOnce();
       }
@@ -154,7 +160,10 @@ export class UserDb extends DurableObject<Env> {
    * object-to-object copies bypass the DO RPC 32 MiB argument limit.
    */
   async importSnapshotStream(stream: ReadableStream<Uint8Array>): Promise<ImportSummary> {
-    if (this.purged) throw new Error("UserDb has been purged; refusing to import");
+    if (this.purged) {
+      if (!stream.locked) await stream.cancel("purged").catch(() => {});
+      throw new Error("UserDb has been purged; refusing to import");
+    }
     const snapshot = (await new Response(stream).json()) as UserSnapshot;
     return this.importSync(snapshot);
   }
@@ -163,8 +172,6 @@ export class UserDb extends DurableObject<Env> {
   async purgeAll(): Promise<void> {
     this.purged = true;
     await this.ctx.storage.deleteAll();
-    applyUserMigrations(this.ctx.storage);
-    this.setMeta("purged", "1");
   }
 
   /**
