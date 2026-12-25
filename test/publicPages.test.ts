@@ -317,8 +317,10 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("最終利用日");
     expect(html).toContain("日本時間の日付のみ");
     expect(html).toContain("利用状況の集計");
+    expect(html).toContain("ツールの呼び出し結果の件数");
     expect(html).toContain("個人を識別しない集計による利用状況の把握および本サービスの改善");
     expect(html).toContain("最終利用日も消去");
+    expect(html).toContain("個人と結び付かない日別・週別の人数カウンタおよびツール呼び出し結果の件数カウンタは集計値として残ります");
     expectFooterLinks(html);
   });
 
