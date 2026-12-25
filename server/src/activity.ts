@@ -6,6 +6,7 @@
 // UserDb Durable Objects are never read.
 
 import { DAY_MS, type Account } from "./accounts";
+import { getUsageSignals, type UsageSignalsStats } from "./usageSignals";
 
 export const JST_OFFSET_MS = 9 * 3_600_000;
 /** Hide cohort retention when fewer than this many accounts signed up that week. */
@@ -179,6 +180,7 @@ export interface AdminStats {
   };
   daily: DailyActivityPoint[];
   cohorts: CohortRetentionRow[];
+  signals: UsageSignalsStats;
 }
 
 /**
@@ -200,7 +202,7 @@ export async function getAdminStats(
   const since30 = addDays(today, -29);
   const dailySince = addDays(today, -(days - 1));
 
-  const [windowRow, dailyRows, signupRows, cohortRows] = await Promise.all([
+  const [windowRow, dailyRows, signupRows, cohortRows, signalRows] = await Promise.all([
     db
       .prepare(
         `SELECT
@@ -234,6 +236,7 @@ export async function getAdminStats(
       .prepare("SELECT cohort_week, active_week, active FROM activity_cohort WHERE active_week <= ?1")
       .bind(currentWeek)
       .all<{ cohort_week: string; active_week: string; active: number }>(),
+    getUsageSignals(db, dailySince, today),
   ]);
 
   const eligible = windowRow?.eligible ?? 0;
@@ -311,5 +314,10 @@ export async function getAdminStats(
     },
     daily,
     cohorts,
+    signals: {
+      since: dailySince,
+      until: today,
+      daily: signalRows,
+    },
   };
 }

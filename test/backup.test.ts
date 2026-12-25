@@ -149,6 +149,9 @@ describe("control D1 backup and restore", () => {
     await env.DB.prepare("INSERT INTO activity_cohort (cohort_week, active_week, active) VALUES (?, ?, ?)")
       .bind("2026-12-07", "2026-12-07", 5)
       .run();
+    await env.DB.prepare("INSERT INTO usage_signals_daily (day, signal, key, count) VALUES (?, ?, ?, ?)")
+      .bind("2026-12-12", "food_match", "exact", 4)
+      .run();
 
     const now = new Date("2026-12-12T18:00:00Z");
     const result = await backupControlDb(env.DB, env.BACKUPS, now);
@@ -161,6 +164,7 @@ describe("control D1 backup and restore", () => {
     expect(result.tables.admin_audit_logs).toBeGreaterThanOrEqual(1);
     expect(result.tables.activity_daily).toBeGreaterThanOrEqual(1);
     expect(result.tables.activity_cohort).toBeGreaterThanOrEqual(1);
+    expect(result.tables.usage_signals_daily).toBeGreaterThanOrEqual(1);
 
     const obj = await env.BACKUPS.get(result.key);
     const snapshot = (await obj!.json()) as ControlSnapshot;
@@ -169,6 +173,7 @@ describe("control D1 backup and restore", () => {
     // Mutate DB (wipe rows) and restore from rendered SQL.
     const sql = renderControlRestoreSql(snapshot);
     expect(sql).not.toMatch(/^\s*(BEGIN|COMMIT)\b/im);
+    await env.DB.prepare("DELETE FROM usage_signals_daily").run();
     await env.DB.prepare("DELETE FROM activity_cohort").run();
     await env.DB.prepare("DELETE FROM activity_daily").run();
     await env.DB.prepare("DELETE FROM sessions").run();
@@ -184,6 +189,23 @@ describe("control D1 backup and restore", () => {
     expect(restored.tables).toEqual(snapshot.tables);
     const restoredAudit = restored.tables.admin_audit_logs.find((r) => r.target_id === invite.codeHash);
     expect(restoredAudit?.detail_json).toContain("it's a test\\nline 2");
+  });
+
+  it("restores pre-0006 control snapshots that omit usage_signals_daily while rejecting corrupt or missing core tables", async () => {
+    const snapshot = await exportControlDb(env.DB, new Date("2026-12-20T00:00:00Z"));
+    const legacySnapshot = structuredClone(snapshot);
+    delete (legacySnapshot.tables as Partial<ControlSnapshot["tables"]>).usage_signals_daily;
+
+    const sql = renderControlRestoreSql(legacySnapshot);
+    expect(sql).toContain('DELETE FROM "usage_signals_daily";');
+
+    const corruptOptional = structuredClone(snapshot);
+    (corruptOptional.tables as Record<string, unknown>).usage_signals_daily = null;
+    expect(() => renderControlRestoreSql(corruptOptional)).toThrow(/missing table usage_signals_daily/);
+
+    const missingCore = structuredClone(snapshot);
+    delete (missingCore.tables as Partial<ControlSnapshot["tables"]>).users;
+    expect(() => renderControlRestoreSql(missingCore)).toThrow(/missing table users/);
   });
 
   it("writes only control/ in saas mode and only do/selfhost/ in selfhost mode on scheduled Cron", async () => {

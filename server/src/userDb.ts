@@ -25,6 +25,7 @@ import {
   type UserSnapshot,
 } from "./userData";
 import { applyUserMigrations, USER_TABLES, type UserTable } from "./userMigrations";
+import { recordUsageSignal, recordUsageSignalsBatch, type UsageSignalItem } from "./usageSignals";
 
 /** The one object a self-hosted deployment uses for its single user. */
 export const SELFHOST_USER = "selfhost";
@@ -65,7 +66,20 @@ export class UserDb extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.db = drizzle(ctx.storage, { schema });
-    this.mcp = createUserMcpHandler(this.db);
+    const controlDb = env.DB;
+    const isSelfhost = isSelfhostObject(ctx.id, env);
+    const signalRecorder =
+      !isSelfhost && controlDb
+        ? {
+            record: (signal: string, key: string, count = 1) => {
+              ctx.waitUntil(recordUsageSignal(controlDb, signal, key, count));
+            },
+            recordBatch: (items: readonly UsageSignalItem[]) => {
+              ctx.waitUntil(recordUsageSignalsBatch(controlDb, items));
+            },
+          }
+        : undefined;
+    this.mcp = createUserMcpHandler(this.db, { signalRecorder });
     void ctx.blockConcurrencyWhile(async () => {
       applyUserMigrations(ctx.storage);
       if (isSelfhostObject(ctx.id, env)) {

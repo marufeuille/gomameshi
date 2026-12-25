@@ -52,6 +52,11 @@ import {
 } from "./releaseNotes";
 import { createCtx, runAction } from "./runtime";
 import * as schema from "./schema";
+import {
+  isWithinCorrectionWindow,
+  type UsageSignalItem,
+  type UsageSignalRecorder,
+} from "./usageSignals";
 
 type A = typeof Actions;
 type ActionName = keyof A;
@@ -450,6 +455,8 @@ export interface McpServerOptions {
   legalNotice?: LegalRevisionNotice | null;
   /** Override for RELEASE_NOTES (tests). */
   releaseNotes?: readonly ReleaseNote[];
+  /** Usage signals recorder (saas mode only; omit/null in selfhost). */
+  signalRecorder?: UsageSignalRecorder | null;
   /** Clock override in ms since epoch (tests). */
   now?: () => number;
 }
@@ -460,11 +467,28 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     opts && "releaseNotes" in opts && opts.releaseNotes !== undefined
       ? opts.releaseNotes
       : RELEASE_NOTES;
+  const signalRecorder = opts?.signalRecorder ?? null;
   const clock = opts?.now ?? Date.now;
   const siteOrigin = opts?.siteOrigin ?? null;
   const accountCreatedAt = opts?.accountCreatedAt ?? null;
   const mode: ReleaseMode = siteOrigin ? "saas" : "selfhost";
   const ctx = createCtx(db as DrizzleSqliteDODatabase<Record<string, unknown>>);
+
+  function recordSignal(signal: string, key: string, count?: number): void {
+    try {
+      signalRecorder?.record(signal, key, count);
+    } catch (e) {
+      console.warn("signalRecorder error:", e);
+    }
+  }
+
+  function recordSignalBatch(items: readonly UsageSignalItem[]): void {
+    try {
+      signalRecorder?.recordBatch(items);
+    } catch (e) {
+      console.warn("signalRecorder batch error:", e);
+    }
+  }
 
   async function call<K extends ActionName>(
     name: K,
@@ -500,13 +524,15 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
 
   const canRead = grant.scopes.includes("read");
 
-  async function read<T>(fn: () => Promise<T>) {
+  async function read<T>(tool: string, fn: () => Promise<T>) {
     if (!canRead) {
+      recordSignal("tool_error", tool);
       return failure("この接続には読み取り権限（read スコープ）がありません");
     }
     try {
       return text(await fn());
     } catch (e) {
+      recordSignal("tool_error", tool);
       return failure(messageOf(e));
     }
   }
@@ -523,12 +549,14 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     }>,
   ) {
     if (!grant.scopes.includes("write")) {
+      recordSignal("tool_error", tool);
       return failure("この接続には書き込み権限（write スコープ）がありません");
     }
     // Keyed by account for the same reason as MCP_LIMITER (worker.ts):
     // a per-client key is one the account can raise by registering again.
     const { success } = await env.MCP_WRITE_LIMITER.limit({ key: grant.userId });
     if (!success) {
+      recordSignal("rate_limit", "mcp_write");
       console.warn(
         JSON.stringify({
           msg: "rate limited",
@@ -554,6 +582,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       }
       return text(result);
     } catch (e) {
+      recordSignal("tool_error", tool);
       const message = messageOf(e);
       await audit(tool, input, false, { error: message }, { type: targetType });
       return failure(canRead ? message : redactWriteOnlyError(message));
@@ -730,7 +759,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("get_daily_summaries", async () => {
         const { nutrients, ...query } = args;
         const selected = resolveNutrientSelection(nutrients);
         const days =
@@ -826,7 +855,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("get_weekly_summary", async () => {
         const selected = resolveNutrientSelection(args.nutrients);
         const weekly = await call("getWeeklySummary", { startDate: args.startDate });
         const nutrients: Record<string, (typeof weekly.nutrients)[string]> = {};
@@ -852,7 +881,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("list_meal_logs", async () => {
         const { nutrients, ...query } = args;
         const selected = resolveNutrientSelection(nutrients);
         const res = await call("listMealLogsInRange", query);
@@ -882,7 +911,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("search_foods", async () => {
         const { nutrients, ...query } = args;
         const selected = resolveNutrientSelection(nutrients);
         const res = await call("listFoods", { ...query, limit: query.limit ?? 20 });
@@ -903,8 +932,26 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("resolve_foods", async () => {
         const res = await call("resolveFoods", args);
+        if (signalRecorder && res.results.length > 0) {
+          const counts: Record<string, number> = { exact: 0, close: 0, weak: 0, none: 0 };
+          for (const item of res.results) {
+            const current = counts[item.match];
+            if (current !== undefined) {
+              counts[item.match] = current + 1;
+            }
+          }
+          const batch: UsageSignalItem[] = [];
+          for (const [matchType, count] of Object.entries(counts)) {
+            if (count > 0) {
+              batch.push({ signal: "food_match", key: matchType, count });
+            }
+          }
+          if (batch.length > 0) {
+            recordSignalBatch(batch);
+          }
+        }
         const hasWeakOrNone = res.results.some(
           (item) => item.match === "weak" || item.match === "none",
         );
@@ -937,7 +984,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("get_foods", async () => {
         const { nutrients, ...query } = args;
         const selected = resolveNutrientSelection(nutrients);
         const res = await call("getFoodsByIds", query);
@@ -961,7 +1008,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("list_frequent_foods", async () => {
         const { nutrients, ...query } = args;
         const selected = resolveNutrientSelection(nutrients);
         const res = await call("listUsedFoods", { limit: query.limit ?? 30 });
@@ -986,7 +1033,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("list_recipes", async () => {
         const { nutrients, ...query } = args;
         const selected = resolveNutrientSelection(nutrients);
         const { recipes } = await call("listRecipes", {});
@@ -1010,7 +1057,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       inputSchema: z.object({}),
       annotations: readOnly,
     },
-    () => read(async () => ({ nutrients: nutrientDefinitions() })),
+    () => read("get_nutrient_definitions", async () => ({ nutrients: nutrientDefinitions() })),
   );
 
   server.registerTool(
@@ -1023,7 +1070,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     () =>
-      read(async () => {
+      read("get_targets", async () => {
         const [settings, { entries }, { entries: nutrientEntries }] = await Promise.all([
           call("getSettings", {}),
           call("listTargetHistory", {}),
@@ -1088,7 +1135,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       }),
       annotations: readOnly,
     },
-    (args) => read(async () => lookupReferenceIntakes(args)),
+    (args) => read("get_reference_intakes", async () => lookupReferenceIntakes(args)),
   );
 
   server.registerTool(
@@ -1104,7 +1151,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       inputSchema: Actions.getConsumptionStats.request,
       annotations: readOnly,
     },
-    (args) => read(() => call("getConsumptionStats", args)),
+    (args) => read("get_consumption", () => call("getConsumptionStats", args)),
   );
 
   server.registerTool(
@@ -1125,7 +1172,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("suggest_related_foods", async () => {
         const { nutrients, ...query } = args;
         const selected = resolveNutrientSelection(nutrients);
         const res = await call("suggestRelatedFoods", query);
@@ -1149,7 +1196,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       inputSchema: z.object({}),
       annotations: readOnly,
     },
-    () => read(() => call("listConsumptionGroups", {})),
+    () => read("list_consumption_groups", () => call("listConsumptionGroups", {})),
   );
 
   // `get_profile` keeps `readOnlyHint: true` because it runs at the start of every
@@ -1167,7 +1214,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     () =>
-      read(async () => {
+      read("get_profile", async () => {
         const [
           settings,
           { notes },
@@ -1263,7 +1310,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       annotations: readOnly,
     },
     (args) =>
-      read(async () => {
+      read("list_audit_logs", async () => {
         const sinceMs = args.since
           ? Date.parse(`${args.since}T00:00:00+09:00`)
           : null;
@@ -1481,6 +1528,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         if (entries.length === 0) {
           throw new Error(errors.map((e) => `#${e.index}: ${e.error}`).join(" / "));
         }
+        recordSignal("meal_correction", "log_meal");
         if (!canRead) {
           return {
             result: { entries, errors: auditErrors },
@@ -1513,6 +1561,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         assertRecentDate(row.date);
         if (args.date) assertRecentDate(args.date);
         const result = await call("updateMealLog", args);
+        const isWithin = isWithinCorrectionWindow(row.createdAt.getTime(), clock());
+        recordSignal("meal_correction", isWithin ? "update_30m" : "update_after_30m");
         return { result, targetId: args.id };
       });
     },
@@ -1531,6 +1581,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         const row = await loadLiveLog(args.id);
         assertRecentDate(row.date);
         await call("deleteMealLog", args);
+        const isWithin = isWithinCorrectionWindow(row.createdAt.getTime(), clock());
+        recordSignal("meal_correction", isWithin ? "delete_30m" : "delete_after_30m");
         return { result: { ok: true, deleted: row }, targetId: args.id };
       }),
   );
@@ -1556,6 +1608,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       return write("create_food", args, "food", async () => {
         assertWritableFoodSource(args);
         const result = await call("upsertFood", args);
+        recordSignal("create_food", "create_food");
         return { result, targetId: result.id };
       });
     },
@@ -1610,6 +1663,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       const args = sanitize(raw) as typeof raw;
       return write("create_blend_food", args, "food", async () => {
         const result = await call("saveBlendFood", args);
+        recordSignal("create_food", "create_blend_food");
         return { result, targetId: result.id };
       });
     },

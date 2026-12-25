@@ -116,6 +116,7 @@ export const CONTROL_BACKUP_TABLES = [
   "admin_audit_logs",
   "activity_daily",
   "activity_cohort",
+  "usage_signals_daily",
 ] as const;
 
 export type ControlTable = (typeof CONTROL_BACKUP_TABLES)[number];
@@ -189,6 +190,7 @@ function sqlLiteral(value: unknown): string {
 }
 
 const CONTROL_DELETE_ORDER = [
+  "usage_signals_daily",
   "activity_cohort",
   "activity_daily",
   "admin_audit_logs",
@@ -200,6 +202,14 @@ const CONTROL_DELETE_ORDER = [
   "sessions",
   "users",
 ] as const;
+
+/**
+ * Tables added in later control D1 migrations that may be absent from older
+ * R2 `control/YYYY-MM-DD.json` snapshots (within the 90-day retention window).
+ */
+const OPTIONAL_CONTROL_RESTORE_TABLES: ReadonlySet<ControlTable> = new Set([
+  "usage_signals_daily",
+]);
 
 /**
  * Renders SQL statements to restore a `control/YYYY-MM-DD.json` snapshot into D1.
@@ -221,7 +231,11 @@ export function renderControlRestoreSql(snapshot: ControlSnapshot): string {
   ];
 
   for (const table of CONTROL_BACKUP_TABLES) {
-    const rows = snapshot.tables[table];
+    const rawRows = (snapshot.tables as Partial<Record<ControlTable, unknown>>)[table];
+    const rows =
+      rawRows === undefined && OPTIONAL_CONTROL_RESTORE_TABLES.has(table)
+        ? []
+        : rawRows;
     if (!Array.isArray(rows)) throw new Error(`missing table ${table} in control backup`);
     for (const row of rows) {
       if (!row || typeof row !== "object") throw new Error(`${table}: invalid row`);
