@@ -51,6 +51,26 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-25-3",
+    title: "トップページに接続用 MCP サーバー URL と対応プランの案内を追加しました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "トップページに MCP サーバー URL を掲載し、事前にアカウントを作成しなくても AI クライアントへの URL 追加から Google サインイン・14 日間無料トライアル開始・アクセス許可まで続けて進められる手順を案内するようにしました。",
+      },
+      {
+        kind: "improved",
+        text: "トップページ・アカウント画面・FAQ で、Claude（無料プランを含む対応条件・2026年12月時点）および ChatGPT からの接続条件を具体的に案内するようにしました。",
+      },
+      {
+        kind: "improved",
+        text: "Google サインイン前の確認画面から利用規約・プライバシーポリシーを別タブで開けるようにし、接続手続きの途中で規約を確認しても元の画面に戻りやすくしました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-25-2",
     title: "サインアウト時に同一アカウントの全ブラウザセッションを終了するようにしました",
     scope: "saas",

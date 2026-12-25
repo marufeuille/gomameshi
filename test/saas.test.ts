@@ -1184,6 +1184,19 @@ describe("the Turnstile challenge in front of sign-in", () => {
     expect(html).not.toContain(TURNSTILE_SECRET);
   });
 
+  it("opens legal links in a new tab and clarifies no auto-charge or email/name storage on challenge page", async () => {
+    const returnTo = "/authorize?response_type=code&client_id=abc&state=xyz";
+    const res = await call(`/auth/google?${new URLSearchParams({ return_to: returnTo })}`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('href="/terms" target="_blank" rel="noopener"');
+    expect(html).toContain('href="/privacy" target="_blank" rel="noopener"');
+    expect(html).toContain("別タブで開きます");
+    expect(html).toContain("期間終了後に自動で課金されることはありません");
+    expect(html).toContain("メールアドレスや氏名は取得・保存しません");
+    expect(html).toContain(`name="return_to" value="/authorize?response_type=code&amp;client_id=abc&amp;state=xyz"`);
+  });
+
   it("keeps the return_to across the challenge, including the consent page's query", async () => {
     const jar = new Jar();
     const returnTo = "/authorize?response_type=code&client_id=abc&state=xyz";

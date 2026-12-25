@@ -106,11 +106,11 @@ function challengePage(siteKey: string, returnTo: string, ref: string | null, re
     "サインイン — ごまめし",
     `${notice}<div class="box">
 <p>Google アカウントでサインインします。自動化された登録を防ぐため、先に簡単な確認があります。</p>
-<p>はじめてのサインインでごまめしのアカウントが作成され、${TRIAL_DAYS} 日間の無料トライアルが始まります（クレジットカードの登録は不要です）。</p>
+<p>はじめてのサインインでごまめしのアカウントが作成され、${TRIAL_DAYS} 日間の無料トライアルが始まります（クレジットカードの登録は不要で、期間終了後に自動で課金されることはありません。メールアドレスや氏名は取得・保存しません）。</p>
 <form method="post" action="/auth/google">
 <input type="hidden" name="return_to" value="${escapeHtml(returnTo)}">
 ${ref ? `<input type="hidden" name="ref" value="${escapeHtml(ref)}">\n` : ""}${turnstileWidget(siteKey)}
-<p class="muted">サインインすることで、<a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>の内容に同意いただいたものとして取り扱います。</p>
+<p class="muted">サインインすることで、<a href="/terms" target="_blank" rel="noopener">利用規約</a>・<a href="/privacy" target="_blank" rel="noopener">プライバシーポリシー</a>（別タブで開きます）の内容に同意いただいたものとして取り扱います。</p>
 <div class="actions"><button class="btn btn-primary" type="submit">Google でサインインする</button></div>
 </form>
 <noscript><p class="warn">確認には JavaScript が必要です。ブラウザの設定をご確認ください。</p></noscript>
