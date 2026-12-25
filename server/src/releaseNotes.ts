@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-25-4",
+    title: "トップページと OGP のイラストを「ざっくり申告」が伝わるデザインに刷新しました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "トップページのヒーロー画像および SNS シェア時のプレビュー画像（OGP）を、宇宙飛行士の世界観はそのままに「お寿司8貫とビール」のようなざっくりした申告で気軽に PFC 食事ログをつけられることが伝わるイラストへ更新しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-25-3",
     title: "トップページに接続用 MCP サーバー URL と対応プランの案内を追加しました",
     scope: "saas",

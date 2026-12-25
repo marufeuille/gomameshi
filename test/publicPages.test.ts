@@ -7,7 +7,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { signInWithGoogle } from "../server/src/accounts";
 import { ARTICLES, type PublishedArticle } from "../server/src/articles";
-import { DEV_FAVICON_SVG, FAVICON_SVG } from "../server/src/heroImageData";
+import { ACTIVE_HERO_VARIANT, DEV_FAVICON_SVG, FAVICON_SVG, HERO_VARIANTS, activeHeroMeta } from "../server/src/heroImageData";
 import { devEnvironmentHost, isDevEnvironment, page } from "../server/src/html";
 import {
   LEGAL_DOCUMENTS,
@@ -133,7 +133,7 @@ describe("public pages in saas mode", () => {
     expect(html).toContain("導入前によくある質問");
     expect(html).toContain('<a href="/articles" class="topbar-link">記事</a>');
     expect(html).toContain('href="/faq"');
-    expect(html).toContain("/assets/hero.jpg");
+    expect(html).toContain(activeHeroMeta().path);
     expect(html).toContain("/favicon.svg");
     expect(html).toContain(MCP_URL_LABEL);
     expect(html).toContain(env.MCP_RESOURCE_URL);
@@ -159,6 +159,7 @@ describe("public pages in saas mode", () => {
   });
 
   it("includes Open Graph and Twitter Card metadata on / without leaking ref query into og:url", async () => {
+    const hero = activeHeroMeta();
     const html = await (await call("/?ref=note-launch")).text();
     expect(html).toContain('<meta property="og:type" content="website">');
     expect(html).toContain('<meta property="og:site_name" content="ごまめし">');
@@ -168,15 +169,17 @@ describe("public pages in saas mode", () => {
     expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/">`);
     expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/">`);
     expect(html).not.toContain("?ref=note-launch");
-    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
-    expect(html).toContain('<meta property="og:image:width" content="1536">');
-    expect(html).toContain('<meta property="og:image:height" content="861">');
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}${hero.path}">`);
+    expect(html).toContain(`<meta property="og:image:width" content="${hero.width}">`);
+    expect(html).toContain(`<meta property="og:image:height" content="${hero.height}">`);
     expect(html).toContain('<meta property="og:image:type" content="image/jpeg">');
+    expect(html).toContain(`<meta property="og:image:alt" content="${hero.alt}">`);
     expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
-    expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}${hero.path}">`);
   });
 
   it("includes responsive rules and preserves accessibility structure for mobile hero and chat flow", async () => {
+    const hero = activeHeroMeta();
     const res = await call("/");
     expect(res.status).toBe(200);
     const html = await res.text();
@@ -189,14 +192,14 @@ describe("public pages in saas mode", () => {
     expect(html).toContain(".hero-visual {");
 
     // Accessibility and metadata
-    expect(html).toContain('alt="ごまめしのイラスト"');
+    expect(html).toContain(`alt="${hero.alt}"`);
     expect(html).toContain('<h1 class="hero-h1">');
     expect(html).toContain('<h2 class="section-heading">こんな風に話しかけてください</h2>');
     expect(html).toContain('aria-label="AI との会話による食事記録の例"');
 
-    // OG / Twitter images remain hero.jpg
-    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
-    expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}/assets/hero.jpg">`);
+    // OG / Twitter images match the active hero variant
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}${hero.path}">`);
+    expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}${hero.path}">`);
   });
 
   it("shows verified client plan notes on the landing page without ChatGPT plan names and leaves the account-loss warning to /terms", async () => {
@@ -237,22 +240,40 @@ describe("public pages in saas mode", () => {
     expect(html).not.toContain("病名");
   });
 
-  it("serves the self-hosted astronaut SVG favicon and hero JPEG", async () => {
+  it("serves the self-hosted astronaut SVG favicon and hero JPEG variants", async () => {
     const favicon = await call("/favicon.svg", {}, env);
     expect(favicon.status).toBe(200);
     expect(favicon.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
     expect(favicon.headers.get("x-content-type-options")).toBe("nosniff");
     expect(await favicon.text()).toContain("<svg");
 
-    const hero = await call("/assets/hero.jpg");
-    expect(hero.status).toBe(200);
-    expect(hero.headers.get("content-type")).toBe("image/jpeg");
-    expect(hero.headers.get("cache-control")).toContain("immutable");
-    expect(hero.headers.get("x-content-type-options")).toBe("nosniff");
-    const bytes = new Uint8Array(await hero.arrayBuffer());
-    expect(bytes.length).toBeGreaterThan(10000);
-    expect(bytes[0]).toBe(0xff);
-    expect(bytes[1]).toBe(0xd8);
+    expect(ACTIVE_HERO_VARIANT).toBe("default");
+
+    const variantBytes = new Map<string, Uint8Array>();
+    for (const [variant, meta] of Object.entries(HERO_VARIANTS)) {
+      const res = await call(meta.path);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/jpeg");
+      expect(res.headers.get("cache-control")).toContain("immutable");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      expect(bytes.length).toBeGreaterThan(10000);
+      expect(bytes[0]).toBe(0xff);
+      expect(bytes[1]).toBe(0xd8);
+      expect(bytes[bytes.length - 2]).toBe(0xff);
+      expect(bytes[bytes.length - 1]).toBe(0xd9);
+      variantBytes.set(variant, bytes);
+    }
+
+    expect(variantBytes.get("default")).not.toEqual(variantBytes.get("newyear"));
+
+    const compat = await call("/assets/hero.jpg");
+    expect(compat.status).toBe(200);
+    expect(compat.headers.get("content-type")).toBe("image/jpeg");
+    expect(compat.headers.get("cache-control")).toBe("public, max-age=3600");
+    expect(compat.headers.get("x-content-type-options")).toBe("nosniff");
+    const compatBytes = new Uint8Array(await compat.arrayBuffer());
+    expect(compatBytes).toEqual(variantBytes.get(ACTIVE_HERO_VARIANT));
   });
 
   it("serves /terms with disclaimer, retention policy, comps, discounts, suspension and liability cap", async () => {
@@ -717,7 +738,7 @@ describe("release history (/updates and /account summary)", () => {
     expect(html).toContain(RELEASE_NOTES[0]!.title);
     expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/updates">`);
     expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/updates">`);
-    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}${activeHeroMeta().path}">`);
     expect(html).not.toContain("<script");
     expectFooterLinks(html);
   });
@@ -846,7 +867,7 @@ describe("FAQ page (/faq)", () => {
     expect(html).toContain('<meta name="description" content="Claude・ChatGPT などの AI から使う PFC 食事ログ MCP サーバー「ごまめし」のよくある質問。');
     expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/faq">`);
     expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/faq">`);
-    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}${activeHeroMeta().path}">`);
     expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
 
     // Semantic heading structure.
@@ -920,7 +941,7 @@ describe("articles page (/articles)", () => {
     );
     expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/articles">`);
     expect(html).toContain(`<meta property="og:url" content="${ORIGIN}/articles">`);
-    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}${activeHeroMeta().path}">`);
     expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
 
     expect(html).toContain("<h1>記事</h1>");
