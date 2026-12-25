@@ -433,11 +433,31 @@ export function createAuthApp(
     });
   });
 
+  app.get("/assets/hero-default.jpg", () =>
+    new Response(heroImageBytes("default"), {
+      headers: {
+        "content-type": "image/jpeg",
+        "cache-control": "public, max-age=31536000, immutable",
+        "x-content-type-options": "nosniff",
+      },
+    }),
+  );
+
+  app.get("/assets/hero-newyear.jpg", () =>
+    new Response(heroImageBytes("newyear"), {
+      headers: {
+        "content-type": "image/jpeg",
+        "cache-control": "public, max-age=31536000, immutable",
+        "x-content-type-options": "nosniff",
+      },
+    }),
+  );
+
   app.get("/assets/hero.jpg", () =>
     new Response(heroImageBytes(), {
       headers: {
         "content-type": "image/jpeg",
-        "cache-control": "public, max-age=31536000, immutable",
+        "cache-control": "public, max-age=3600",
         "x-content-type-options": "nosniff",
       },
     }),

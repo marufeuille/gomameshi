@@ -12,7 +12,7 @@ import {
   type PublishedArticle,
 } from "./articles";
 import { appMode, publicSiteConfig, siteOrigin, type AppEnv, type PublicSiteConfig } from "./config";
-import { BRAND_MARK_SVG } from "./heroImageData";
+import { BRAND_MARK_SVG, activeHeroMeta } from "./heroImageData";
 import { escapeHtml, page, type HtmlEnv, type OpenGraphMeta, type PageLayout } from "./html";
 import {
   LEGAL_REVISION_NOTICE,
@@ -214,17 +214,18 @@ export function latestUpdateSection(notes: readonly ReleaseNote[] = RELEASE_NOTE
 }
 
 function publicOg(origin: string | null, path: string): OpenGraphMeta {
+  const hero = activeHeroMeta();
   return {
     type: "website",
     siteName: "ごまめし",
     ...(origin
       ? {
           url: `${origin}${path}`,
-          image: `${origin}/assets/hero.jpg`,
-          imageWidth: 1536,
-          imageHeight: 861,
+          image: `${origin}${hero.path}`,
+          imageWidth: hero.width,
+          imageHeight: hero.height,
           imageType: "image/jpeg",
-          imageAlt: "ごまめしのイラスト",
+          imageAlt: hero.alt,
         }
       : {}),
   };
@@ -296,6 +297,7 @@ export function saasLanding(
 ): Response {
   const cfg = publicSiteConfig(env);
   const origin = siteOrigin(env);
+  const hero = activeHeroMeta();
   const signUpQuery = new URLSearchParams({ return_to: "/account" });
   if (channel) signUpQuery.set("ref", channel);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
@@ -332,7 +334,7 @@ export function saasLanding(
     <p class="hero-note">クレジットカードの登録なしで 14 日間お試しいただけます。期間終了後に自動で課金されることはありません。</p>
   </div>
   <div class="hero-visual">
-    <img src="/assets/hero.jpg" width="1536" height="861" alt="ごまめしのイラスト" decoding="async">
+    <img src="${hero.path}" width="${hero.width}" height="${hero.height}" alt="${escapeHtml(hero.alt)}" decoding="async">
   </div>
 </section>
 
