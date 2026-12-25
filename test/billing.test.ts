@@ -988,6 +988,37 @@ describe("Webhook duplicates and order", () => {
     expect((await row(a.id))!.stripe_subscription_id).toBeNull();
   });
 
+  it("never reactivates deleted or blocked accounts via applySubscription", async () => {
+    const a = await newAccount();
+    await checkout(await signedIn(a));
+    const customer = (await readAccount(env.DB, a.id))!.stripeCustomerId!;
+    const sub = makeSubscription(a.id, customer, "active");
+
+    // Case 1: blocked_subjects
+    const subHash = (await env.DB.prepare("SELECT sub_hash FROM users WHERE id = ?").bind(a.id).first<{ sub_hash: string }>())!.sub_hash;
+    await env.DB.prepare("INSERT INTO blocked_subjects (sub_hash, blocked_at) VALUES (?, ?)").bind(subHash, Date.now()).run();
+    expect(await applySubscription(env.DB, sub)).toBe("account_frozen");
+    expect((await row(a.id))!.billing_status).toBe("trialing");
+
+    // Case 2: deleted
+    const b = await newAccount();
+    await checkout(await signedIn(b));
+    const customerB = (await readAccount(env.DB, b.id))!.stripeCustomerId!;
+    const subB = makeSubscription(b.id, customerB, "active");
+    await env.DB.prepare("UPDATE users SET billing_status = 'deleted', sub_hash = NULL WHERE id = ?").bind(b.id).run();
+    expect(await applySubscription(env.DB, subB)).toBe("account_frozen");
+    expect((await row(b.id))!.billing_status).toBe("deleted");
+
+    // Case 3: comped
+    const c = await newAccount();
+    await checkout(await signedIn(c));
+    const customerC = (await readAccount(env.DB, c.id))!.stripeCustomerId!;
+    const subC = makeSubscription(c.id, customerC, "active");
+    await env.DB.prepare("UPDATE users SET billing_status = 'comped' WHERE id = ?").bind(c.id).run();
+    expect(await applySubscription(env.DB, subC)).toBe("account_frozen");
+    expect((await row(c.id))!.billing_status).toBe("comped");
+  });
+
   it("does not let one account's subscription land on another", async () => {
     const a = await newAccount();
     const b = await newAccount();

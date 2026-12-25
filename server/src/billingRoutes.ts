@@ -5,6 +5,7 @@
 // POST /webhooks/stripe    Stripe Webhook (signature checked, each event once)
 
 import type { Context, Hono } from "hono";
+import { getAccount } from "./accounts";
 import {
   checkoutPlan,
   createCheckoutSession,
@@ -91,7 +92,12 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     }
 
     const now = Date.now();
-    const account = await settleAccount(cfg.db, got.session.account, now);
+    const liveAccount = await getAccount(cfg.db, got.session.account.id);
+    if (!liveAccount) return redirect("/account", undefined, 303);
+    const account = await settleAccount(cfg.db, liveAccount, now);
+    if (account.billingStatus === "comped" || account.billingStatus === "deleted") {
+      return redirect("/account", undefined, 303);
+    }
     const plan = checkoutPlan(account, now);
     // Already paying (or comped): nothing to buy; the account page says why.
     if (!plan.ok) return redirect("/account", undefined, 303);
@@ -124,8 +130,10 @@ export function registerBillingRoutes(app: Hono<HonoEnv>): void {
     if (got instanceof Response) return got;
     const limited = await rateLimitAccount(c.env, "billing", got.session.account.id);
     if (limited) return limited;
-    const customerId = got.session.account.stripeCustomerId;
-    if (!customerId || !got.session.account.stripeSubscriptionId) return redirect("/account", undefined, 303);
+    const liveAccount = await getAccount(cfg.db, got.session.account.id);
+    if (!liveAccount) return redirect("/account", undefined, 303);
+    const customerId = liveAccount.stripeCustomerId;
+    if (!customerId || !liveAccount.stripeSubscriptionId) return redirect("/account", undefined, 303);
     try {
       return redirect(await createPortalSession(stripeClient(billing.stripeSecretKey), customerId, cfg.origin), undefined, 303);
     } catch (e) {

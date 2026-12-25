@@ -5,7 +5,7 @@
 
 import { DAY_MS, getAccount } from "./accounts";
 import { compAccount, mcpAccess } from "./billing";
-import { expireOpenCheckouts, type StripeClient } from "./stripe";
+import { expireOpenCheckouts, StripeError, type StripeClient } from "./stripe";
 import { sha256Hex } from "./tokens";
 
 // Crockford's base32 (no I, L, O or U); 16 characters are 80 random bits.
@@ -50,23 +50,52 @@ export async function redeemInviteCode(
     .bind(now, accountId, hash)
     .first<{ comp_days: number | null }>();
   if (!claimed) return { kind: "invalid" };
+
+  // Re-read the latest account row after claiming the code so concurrent status/stripe updates are observed.
+  const current = await getAccount(db, accountId);
+  if (!current) {
+    await db
+      .prepare(
+        "UPDATE invite_codes SET used_at = NULL, used_by = NULL WHERE code_hash = ? AND used_by = ? AND revoked_at IS NULL",
+      )
+      .bind(hash, accountId)
+      .run();
+    return { kind: "invalid" };
+  }
+  if (current.billingStatus === "comped" && mcpAccess(current, now).allowed) {
+    await db
+      .prepare(
+        "UPDATE invite_codes SET used_at = NULL, used_by = NULL WHERE code_hash = ? AND used_by = ? AND revoked_at IS NULL",
+      )
+      .bind(hash, accountId)
+      .run();
+    return { kind: "already_comped" };
+  }
+
+  let compApplied = false;
   try {
-    // A checkout left open in another tab must not start charging afterwards.
-    if (account.stripeCustomerId && stripe) await expireOpenCheckouts(stripe, account.stripeCustomerId);
+    if (current.stripeCustomerId) {
+      if (!stripe) throw new StripeError("Stripe is not configured, so billing cannot be stopped", 0);
+      // A checkout left open in another tab must not start charging afterwards.
+      await expireOpenCheckouts(stripe, current.stripeCustomerId);
+    }
     await compAccount(db, stripe, accountId, claimed.comp_days == null ? null : now + claimed.comp_days * DAY_MS, now);
+    compApplied = true;
   } catch (e) {
     // Give the code back so a Stripe outage does not burn it, but only
     // when that is safe: a code the operator revoked while we held it stays
     // revoked, and a code whose comp was written (the failure came after)
     // stays used, so the same code can never hand out a second comp.
-    await db
-      .prepare(
-        `UPDATE invite_codes SET used_at = NULL, used_by = NULL
-         WHERE code_hash = ?1 AND used_by = ?2 AND revoked_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM users WHERE id = ?2 AND billing_status = 'comped' AND updated_at = ?3)`,
-      )
-      .bind(hash, accountId, now)
-      .run();
+    if (!compApplied) {
+      await db
+        .prepare(
+          `UPDATE invite_codes SET used_at = NULL, used_by = NULL
+           WHERE code_hash = ?1 AND used_by = ?2 AND revoked_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM users WHERE id = ?2 AND billing_status = 'comped' AND updated_at >= ?3)`,
+        )
+        .bind(hash, accountId, now)
+        .run();
+    }
     throw e;
   }
   return { kind: "redeemed" };
