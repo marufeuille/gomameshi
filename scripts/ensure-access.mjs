@@ -30,7 +30,10 @@ import {
   SERVICE_TOKEN_POLICY_NAME,
   buildDevAppPolicies,
   buildServiceTokenPolicyBody,
+  formatApiErrorResponse,
+  formatApiFetchError,
   resolveServiceTokenPolicyInclude,
+  sanitizeSecretValues,
 } from "./ensureAccessPolicy.mjs";
 
 const token = process.env.CLOUDFLARE_API_TOKEN;
@@ -114,34 +117,58 @@ const resource = section.vars?.MCP_RESOURCE_URL;
 if (!resource) throw new Error(`MCP_RESOURCE_URL not found for ${target} in wrangler.jsonc`);
 const host = new URL(resource).host;
 
-async function api(path, init = {}) {
-  const res = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
-    ...init,
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-      ...init.headers,
-    },
-  });
+async function api(accountPath, init = {}) {
+  const normalizedPath = accountPath.startsWith("/") ? accountPath : `/${accountPath}`;
+  const fullUrl = `https://api.cloudflare.com/client/v4/accounts/${account}${normalizedPath}`;
+  const method = init.method ?? "GET";
+
+  let res;
+  try {
+    res = await fetch(fullUrl, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        ...init.headers,
+      },
+    });
+  } catch (err) {
+    const safeMessage = formatApiFetchError({
+      method,
+      accountPath,
+      error: err,
+      account,
+      token,
+    });
+    const error = new Error(safeMessage, { cause: err });
+    throw error;
+  }
+
   const body = await res.json().catch(() => ({}));
   if (!res.ok || body.success === false) {
-    const errors = (body.errors ?? []).map((e) => `${e.code}: ${e.message}`).join("; ");
-    const err = new Error(`${init.method ?? "GET"} ${path.replace(account, "<account>")} → ${res.status} ${errors}`);
+    const safeMessage = formatApiErrorResponse({
+      method,
+      accountPath,
+      status: res.status,
+      errors: body.errors,
+      account,
+      token,
+    });
+    const err = new Error(safeMessage);
     err.status = res.status;
     throw err;
   }
   return body.result;
 }
 
-const base = `/accounts/${account}/access`;
-
 // 1. The Zero Trust organization (team domain).
 let org;
 try {
-  org = await api(`${base}/organizations`);
+  org = await api("/access/organizations");
 } catch (e) {
+  const safeMessage = sanitizeSecretValues(e?.message ?? "", { account, token });
   console.log(
-    `::error::Zero Trust の組織を取得できませんでした（${e.message}）。Zero Trust の初期設定（チーム名の作成）がまだか、API トークンに Access の権限がありません。`,
+    `::error::Zero Trust の組織を取得できませんでした（${safeMessage}）。Zero Trust の初期設定（チーム名の作成）がまだか、API トークンに Access の権限がありません。`,
   );
   process.exit(1);
 }
@@ -153,9 +180,9 @@ if (!teamDomain) {
 
 // 2. A login method, only when the organization has none at all.
 // One-time PIN needs no external identity provider.
-const idps = await api(`${base}/identity_providers`);
+const idps = await api("/access/identity_providers");
 if (idps.length === 0) {
-  await api(`${base}/identity_providers`, {
+  await api("/access/identity_providers", {
     method: "POST",
     body: JSON.stringify({ name: "One-time PIN", type: "onetimepin", config: {} }),
   });
@@ -163,7 +190,7 @@ if (idps.length === 0) {
 }
 
 // 3. Who may sign in: the account's Super Administrators.
-const members = await api(`/accounts/${account}/members?per_page=50`);
+const members = await api("/members?per_page=50");
 const owners = members
   .filter((m) => m.status === "accepted")
   .filter((m) =>
@@ -183,14 +210,14 @@ const policyBody = {
   include: owners.map((email) => ({ email: { email } })),
   session_duration: "24h",
 };
-const policies = await api(`${base}/policies?per_page=100`);
+const policies = await api("/access/policies?per_page=100");
 let policy = policies.find((p) => p.name === POLICY_NAME);
 policy = policy
-  ? await api(`${base}/policies/${policy.id}`, { method: "PUT", body: JSON.stringify(policyBody) })
-  : await api(`${base}/policies`, { method: "POST", body: JSON.stringify(policyBody) });
+  ? await api(`/access/policies/${policy.id}`, { method: "PUT", body: JSON.stringify(policyBody) })
+  : await api("/access/policies", { method: "POST", body: JSON.stringify(policyBody) });
 
 // 4. The applications.
-const apps = await api(`${base}/apps?per_page=100`);
+const apps = await api("/access/apps?per_page=100");
 
 /** Create or update one self-hosted application by name. */
 async function upsertApp(name, destinations, policies) {
@@ -204,8 +231,8 @@ async function upsertApp(name, destinations, policies) {
   };
   const existing = apps.find((a) => a.name === name);
   return existing
-    ? await api(`${base}/apps/${existing.id}`, { method: "PUT", body: JSON.stringify(body) })
-    : await api(`${base}/apps`, { method: "POST", body: JSON.stringify(body) });
+    ? await api(`/access/apps/${existing.id}`, { method: "PUT", body: JSON.stringify(body) })
+    : await api("/access/apps", { method: "POST", body: JSON.stringify(body) });
 }
 
 let app;
@@ -221,8 +248,8 @@ if (target === "dev") {
   };
   const bypassExisting = policies.find((p) => p.name === BYPASS_POLICY_NAME);
   const bypass = bypassExisting
-    ? await api(`${base}/policies/${bypassExisting.id}`, { method: "PUT", body: JSON.stringify(bypassBody) })
-    : await api(`${base}/policies`, { method: "POST", body: JSON.stringify(bypassBody) });
+    ? await api(`/access/policies/${bypassExisting.id}`, { method: "PUT", body: JSON.stringify(bypassBody) })
+    : await api("/access/policies", { method: "POST", body: JSON.stringify(bypassBody) });
 
   // The open endpoints first: an application must exist before a request can
   // match it, and the host-wide one would otherwise briefly cover them.
@@ -240,7 +267,7 @@ if (target === "dev") {
     let serviceTokens = [];
     let listForbidden = false;
     try {
-      serviceTokens = await api(`${base}/service_tokens?per_page=100`);
+      serviceTokens = await api("/access/service_tokens?per_page=100");
     } catch (e) {
       if (e && (e.status === 401 || e.status === 403)) {
         listForbidden = true;
@@ -272,11 +299,11 @@ if (target === "dev") {
       const stBody = buildServiceTokenPolicyBody(resolved.include);
       const stExisting = policies.find((p) => p.name === SERVICE_TOKEN_POLICY_NAME);
       const stPolicy = stExisting
-        ? await api(`${base}/policies/${stExisting.id}`, {
+        ? await api(`/access/policies/${stExisting.id}`, {
             method: "PUT",
             body: JSON.stringify(stBody),
           })
-        : await api(`${base}/policies`, {
+        : await api("/access/policies", {
             method: "POST",
             body: JSON.stringify(stBody),
           });

@@ -111,3 +111,87 @@ export function buildDevAppPolicies({ ownerPolicyId, serviceTokenPolicyId }) {
   }
   return [{ id: ownerPolicyId, precedence: 1 }];
 }
+
+/**
+ * Sanitizes sensitive strings (e.g. account ID and API tokens, as well as their URI-encoded forms)
+ * from log or error messages by replacing all occurrences.
+ * @param {string} text
+ * @param {object} [secrets]
+ * @param {string} [secrets.account]
+ * @param {string} [secrets.token]
+ * @returns {string}
+ */
+export function sanitizeSecretValues(text, { account, token } = {}) {
+  if (typeof text !== "string") {
+    return "";
+  }
+  let sanitized = text;
+  const targets = [];
+  if (typeof token === "string" && token.length > 0) {
+    targets.push({ value: token, replacement: "<redacted>" });
+  }
+  if (typeof account === "string" && account.length > 0) {
+    targets.push({ value: account, replacement: "<account>" });
+  }
+
+  for (const { value, replacement } of targets) {
+    sanitized = sanitized.replaceAll(value, replacement);
+    const encoded = encodeURIComponent(value);
+    if (encoded !== value) {
+      sanitized = sanitized.replaceAll(encoded, replacement);
+    }
+  }
+  return sanitized;
+}
+
+/**
+ * Builds a safe display path for API requests where the account identifier is redacted.
+ * @param {string} accountPath
+ * @returns {string}
+ */
+export function buildSafeDisplayPath(accountPath) {
+  const normalizedPath = typeof accountPath === "string"
+    ? (accountPath.startsWith("/") ? accountPath : `/${accountPath}`)
+    : "";
+  return `/accounts/<account>${normalizedPath}`;
+}
+
+/**
+ * Builds a sanitized error message when Cloudflare API responds with non-OK status or success: false.
+ * @param {object} options
+ * @param {string} [options.method]
+ * @param {string} options.accountPath
+ * @param {number} [options.status]
+ * @param {Array<{ code?: number | string; message?: string } | unknown>} [options.errors]
+ * @param {string} [options.account]
+ * @param {string} [options.token]
+ * @returns {string}
+ */
+export function formatApiErrorResponse({ method = "GET", accountPath, status, errors = [], account, token }) {
+  const displayPath = buildSafeDisplayPath(accountPath);
+  const errorDetails = Array.isArray(errors)
+    ? errors.map((e) => (e && typeof e === "object" ? `${e.code ?? "unknown"}: ${e.message ?? ""}` : String(e))).join("; ")
+    : "";
+  const rawSuffix = errorDetails.length > 0 ? ` ${errorDetails}` : "";
+  const statusPart = status != null ? ` → ${status}` : "";
+  const rawMessage = `${method} ${displayPath}${statusPart}${rawSuffix}`;
+  return sanitizeSecretValues(rawMessage, { account, token });
+}
+
+/**
+ * Builds a sanitized error message when fetch itself throws an exception (e.g. network/URL failure).
+ * @param {object} options
+ * @param {string} [options.method]
+ * @param {string} options.accountPath
+ * @param {unknown} [options.error]
+ * @param {string} [options.account]
+ * @param {string} [options.token]
+ * @returns {string}
+ */
+export function formatApiFetchError({ method = "GET", accountPath, error, account, token }) {
+  const displayPath = buildSafeDisplayPath(accountPath);
+  const rawError = error instanceof Error ? error.message : String(error ?? "unknown error");
+  const rawMessage = `${method} ${displayPath} failed: ${rawError}`;
+  return sanitizeSecretValues(rawMessage, { account, token });
+}
+
