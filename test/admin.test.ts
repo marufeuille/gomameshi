@@ -611,6 +611,39 @@ describe("ban administration", () => {
     expect(retry.status).toBe(200);
     expect(await userTables(user.account.id)).toEqual([]);
   });
+
+  it("finishes partially failed ban during daily maintenance", async () => {
+    const user = await newUser();
+    const conn = await connect(user);
+    await mcpCall(conn.accessToken, "tools/call", {
+      name: "set_note",
+      arguments: { key: "habit.z", category: "habit", content: "temp" },
+    });
+    await makePaying(user);
+    stripeDown = true;
+
+    const first = await adminCall("POST", `/admin/accounts/${user.account.id}/ban`, { reason: "stripe outage" });
+    expect(first.status).toBe(502);
+
+    const preRow = await env.DB.prepare("SELECT billing_status, data_purged_at FROM users WHERE id = ?")
+      .bind(user.account.id)
+      .first<{ billing_status: string; data_purged_at: number | null }>();
+    expect(preRow?.billing_status).toBe("active");
+    expect(preRow?.data_purged_at).toBeNull();
+
+    stripeDown = false;
+
+    const ctx = createExecutionContext();
+    await worker.scheduled(createScheduledController(), saasEnv);
+    await waitOnExecutionContext(ctx);
+
+    const postRow = await env.DB.prepare("SELECT billing_status, data_purged_at FROM users WHERE id = ?")
+      .bind(user.account.id)
+      .first<{ billing_status: string; data_purged_at: number | null }>();
+    expect(postRow?.billing_status).toBe("deleted");
+    expect(postRow?.data_purged_at).not.toBeNull();
+    expect(await userTables(user.account.id)).toEqual([]);
+  });
 });
 
 describe("account data import (selfhost object → saas account)", () => {
