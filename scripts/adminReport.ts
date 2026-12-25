@@ -4,6 +4,10 @@
 // suite (which runs inside Cloudflare Workers) can import and test it directly.
 
 import { addDays, jstDay, weekStartOfDay, type AdminStats } from "../server/src/activity";
+import {
+  aggregateUsageSignalsByWeek,
+  type WeeklyUsageSignals,
+} from "../server/src/usageSignals";
 
 export const DEFAULT_REPORT_WEEKS = 12;
 export const DEFAULT_AE_DATASET = "gomameshi_traffic";
@@ -399,6 +403,11 @@ export interface AdminReport {
   daily: AdminStats["daily"];
   cohorts: AdminStats["cohorts"];
   minCohortSize: number;
+  signals: {
+    since: string;
+    until: string;
+    weeks: WeeklyUsageSignals[];
+  };
 }
 
 export function buildAdminReport(params: {
@@ -435,6 +444,12 @@ export function buildAdminReport(params: {
     };
   }
 
+  const signalWeeks = aggregateUsageSignalsByWeek(
+    stats.signals?.daily ?? [],
+    stats.asOf.week,
+    requestedWeeks,
+  );
+
   return {
     asOf: stats.asOf,
     requestedWeeks,
@@ -443,6 +458,11 @@ export function buildAdminReport(params: {
     daily: stats.daily,
     cohorts: stats.cohorts,
     minCohortSize: stats.minCohortSize,
+    signals: {
+      since: stats.signals?.since ?? stats.asOf.day,
+      until: stats.signals?.until ?? stats.asOf.day,
+      weeks: signalWeeks,
+    },
   };
 }
 
@@ -658,6 +678,74 @@ export function formatAdminReport(report: AdminReport): string {
   lines.push("## 継続率（登録週コホート / 管理用 D1）");
   lines.push(`※ 登録数 ${report.minCohortSize} 人未満の週は非表示（—）`);
   lines.push(...formatCohortsTable(report.cohorts));
+  lines.push("");
+
+  // 5. Usage signals (control D1)
+  lines.push("## 利用中の兆候（管理用 D1）");
+  lines.push(...formatUsageSignalsTable(report.signals.weeks));
 
   return lines.join("\n");
+}
+
+export function formatUsageSignalsTable(weeks: readonly WeeklyUsageSignals[]): string[] {
+  if (weeks.length === 0) return ["データなし"];
+
+  const headers = [
+    "週",
+    "品目数",
+    "none率",
+    "weak率",
+    "新規食品",
+    "食事記録",
+    "直後訂正",
+    "訂正率",
+    "エラー",
+    "レート制限",
+  ];
+  const alignments: ("left" | "right")[] = [
+    "left",
+    "right",
+    "right",
+    "right",
+    "right",
+    "right",
+    "right",
+    "right",
+    "right",
+    "right",
+  ];
+
+  const rows: string[][] = [];
+  const errorDetails: string[] = [];
+
+  for (const w of weeks) {
+    rows.push([
+      w.week,
+      formatCount(w.foodMatch.total),
+      formatRatePercent(w.foodMatch.noneRate),
+      formatRatePercent(w.foodMatch.weakRate),
+      formatCount(w.createdFoods.total),
+      formatCount(w.mealCorrection.logMeal),
+      formatCount(w.mealCorrection.correction30m),
+      formatRatePercent(w.mealCorrection.correctionRate),
+      formatCount(w.toolErrors.total),
+      formatCount(w.rateLimits.total),
+    ]);
+
+    if (w.toolErrors.total > 0) {
+      const breakdown = Object.entries(w.toolErrors.byTool)
+        .sort((a, b) => b[1] - a[1])
+        .map(([tool, count]) => `${tool}: ${count}件`)
+        .join(", ");
+      errorDetails.push(`- ${w.week}: ${breakdown}`);
+    }
+  }
+
+  const lines = formatTable(headers, rows, alignments);
+  if (errorDetails.length > 0) {
+    lines.push("");
+    lines.push("### ツール別エラー内訳");
+    lines.push(...errorDetails);
+  }
+  return lines;
 }

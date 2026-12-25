@@ -641,9 +641,21 @@ bun scripts/admin.ts stats [--days 30] [--weeks 26]
 
 **既知の制約**: 記録開始前の期間の継続率は算出できない（定義を変更して過去分を再集計することもできない）。
 
+### 利用中の困りごと兆候（管理用 D1）
+
+食品マッピングの不一致や記録直後の修正、ツールの失敗など、利用者が困っている兆候を個人と結び付かない日別カウンタ（`usage_signals_daily(day, signal, key, count)`）として管理用 D1 に集計する（`server/src/usageSignals.ts`）。個人ごとの履歴や食品名・入力テキスト・食事 ID は一切記録しない。
+
+- **集計対象の兆候**:
+  - `food_match`: 食品解決（`resolve_foods`）時の結果分類（`exact` / `close` / `weak` / `none`）。検索クエリや食品名は含めず、分類ごとの件数のみを記録。
+  - `create_food`: 食品マスタ新規登録（`create_food` / `create_blend_food`）の実行件数。
+  - `meal_correction`: 食事記録の作成（`log_meal`）および記録後 30 分以内の修正・削除（`update_30m` / `delete_30m`）と 30 分以降の修正・削除（`update_after_30m` / `delete_after_30m`）。直前の食事記録との経過時間のみで判定し、記録内容や食事 ID は保持しない。
+  - `tool_error`: ツール実行時のエラー件数（ツール名ごと）。
+  - `rate_limit`: 書込レート制限の到達件数。
+- **保持データとプライバシー**: `users` テーブルや `UserDb`（DO）の記録とは結び付けず、日別・キー別の件数のみを保持する。`ctx.waitUntil` で非同期に記録し、失敗しても MCP 呼び出しの応答は止めない。
+
 #### 流入元とまとめて確認する（`admin.ts report`）
 
-Workers Analytics Engine（チャネル別の週別・JST 日別の LP 表示数・新規登録数・トライアル開始数）と `/admin/stats`（アクティブ率・日別アクティブ・継続率）を 1 コマンドで突き合わせて表示する（Worker 側に新しいエンドポイントやシークレットは増やさない）。
+Workers Analytics Engine（チャネル別の週別・JST 日別の LP 表示数・新規登録数・トライアル開始数）と `/admin/stats`（アクティブ率・日別アクティブ・継続率・利用中の兆候）を 1 コマンドで突き合わせて表示する（Worker 側に新しいエンドポイントやシークレットは増やさない）。
 
 ```sh
 # 本番（環境変数を設定したうえで実行）
@@ -658,7 +670,7 @@ bun scripts/admin.ts report --weeks 4 --days 30 --json       # 機械可読 JSON
 ```
 
 - **環境変数**: D1 側は既存の `GOMAMESHI_ADMIN_URL` / `GOMAMESHI_ADMIN_TOKEN`、AE 側は `CLOUDFLARE_ACCOUNT_ID` と Account Analytics Read 権限の `ANALYTICS_READ_TOKEN` を使う。AE 側の環境変数が未設定のときは「流入元: 未設定のため省略」と表示し、D1 側だけでも動く。
-- **出力に含まれる指標**: `traffic.weeks` と `traffic.daily` はそれぞれ週別・JST 日別でチャネルごとの `lpViews`・`signups`・`trialStarts`（`blob1 = 'signup' AND blob3 = 'trialing'` の `_sample_interval` 合計）・`signupRate` を返す。`lpViews` にはボット・クローラー・再読み込み・同一人物の複数回表示が含まれ、`signups` / `trialStarts` は LP の「Google で始める」ボタンからそのまま進んだ初回登録のみに `ref` が引き継がれる（その他経路や別端末再訪は `unknown` 等として記録）。また、`users` テーブルに初回 `ref` を保持しないため、登録後の利用（初回記録など）のチャネル別紐付けは行わない。
+- **出力に含まれる指標**: `traffic.weeks` と `traffic.daily` はそれぞれ週別・JST 日別でチャネルごとの `lpViews`・`signups`・`trialStarts`（`blob1 = 'signup' AND blob3 = 'trialing'` の `_sample_interval` 合計）・`signupRate` を返す。また、D1 から取得した週別の利用中の兆候（食品候補の none/weak 率、記録直後30分以内の訂正率、ツール別エラー件数、レート制限件数）が「利用中の兆候」セクションに表示される。`lpViews` にはボット・クローラー・再読み込み・同一人物の複数回表示が含まれ、`signups` / `trialStarts` は LP の「Google で始める」ボタンからそのまま進んだ初回登録のみに `ref` が引き継がれる（その他経路や別端末再訪は `unknown` 等として記録）。また、`users` テーブルに初回 `ref` を保持しないため、登録後の利用（初回記録など）のチャネル別紐付けは行わない。
 - **週・日・保持期間**: 流入元の週別・日別および D1 の日別アクティブ・継続率はすべて日本時間（`Asia/Tokyo`）・月曜始まりでそろえている。Analytics Engine の保持期間（3 か月 / 90 日）に合わせ、12 週を超える `--weeks` は直近 12 週へ、89 日を超える `--days` は直近 89 日へ丸められる（境界の +1 日ぶんの余裕を含む）。
 - **数値の扱い**: このリポジトリは公開リポジトリのため、実際の集計値や `--json` のスナップショットはコミットせず、長期の推移を控えたい場合はリポジトリ外に保存する。
 

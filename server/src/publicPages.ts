@@ -40,7 +40,7 @@ export interface LegalRevision {
 export const GITHUB_REPO_URL = "https://github.com/marufeuille/gomameshi";
 export const LEGAL_EFFECTIVE_DATE = "2026年12月13日";
 export const TERMS_REVISED_DATE = "2026年12月14日";
-export const PRIVACY_REVISED_DATE = "2026年12月19日";
+export const PRIVACY_REVISED_DATE = "2026年12月25日";
 
 export const TERMS_REVISIONS: readonly LegalRevision[] = [
   {
@@ -54,6 +54,11 @@ export const TERMS_REVISIONS: readonly LegalRevision[] = [
 export const PRIVACY_REVISIONS: readonly LegalRevision[] = [
   {
     date: PRIVACY_REVISED_DATE,
+    summary:
+      "サービスの改善に向けた利用中の兆候把握のため、集計する情報にツールの呼び出し結果の件数を追加",
+  },
+  {
+    date: "2026年12月19日",
     summary:
       "食塩・微量栄養素などの目標保存への対応に伴い、保存する情報の表記を「目標 PFC」から「目標（PFC・栄養素）」へ改定",
   },
@@ -1049,7 +1054,7 @@ export function privacyPage(cfg: PublicSiteConfig, origin: string | null = null)
 <li><strong>認証・セッション情報</strong>: ブラウザセッション Cookie（<code>__Host-session</code>）のトークンは SHA-256 ハッシュ値のみを管理用データベースに保存し、生トークンは保存しません。OAuth クライアント登録情報・認可グラント・トークンは Cloudflare Workers KV に保存します。</li>
 <li><strong>決済・連絡先情報（Stripe が保持）</strong>: 有料プランの決済に必要なクレジットカード情報、請求先メールアドレス、請求書・領収書履歴等の情報は、決済代行会社である Stripe が直接取得・保持します。本サービスのサーバーにはこれらの決済情報・メールアドレスを保存しません。</li>
 <li><strong>流入元の集計</strong>: トップページの表示と新規登録について、どの経路から来たか（運営者が配布するリンクに付けたチャネル名、またはリファラーのドメイン）を、イベント単位で集計します。記録するのはイベントの種別・チャネル名・リファラーのドメイン・登録時の契約状態だけで、アカウント ID・IP アドレス・ブラウザの情報など個人と結び付く値は記録せず、個人と結び付けて利用することもありません。集計は Cloudflare の基盤内（Workers Analytics Engine）で行い、そのための Cookie やスクリプトは使用しません。</li>
-<li><strong>利用状況の集計</strong>: 利用を許可されたアカウントによる MCP ツールの呼び出しについて、日別の利用者数および登録週ごとの週別利用者数を、個人と結び付かない人数カウンタとして管理用データベースに集計します。この集計にはアカウント ID 等の個人を識別する値を含めず、食事記録等の利用データを参照することもありません。</li>
+<li><strong>利用状況の集計</strong>: 利用を許可されたアカウントによる MCP ツールの呼び出しについて、日別の利用者数および登録週ごとの週別利用者数、ならびにツールの呼び出し結果の件数（食品マッチの強さ、登録件数、記録直後の訂正件数、ツールのエラー件数、レート制限件数）を、個人と結び付かない件数カウンタとして管理用データベースに集計します。この集計にはアカウント ID、クライアント ID、食品名、入力内容、エラーメッセージ等の個人を識別する値を含めず、食事記録等の利用データを参照することもありません。</li>
 </ol>
 
 <h2>3. 利用目的</h2>

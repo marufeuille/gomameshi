@@ -66,6 +66,11 @@ function makeStats(overrides: Partial<AdminStats> = {}): AdminStats {
         ],
       },
     ],
+    signals: {
+      since: "2026-12-09",
+      until: "2026-12-15",
+      daily: [],
+    },
     ...overrides,
   };
 }
@@ -359,5 +364,54 @@ describe("buildAdminReport and formatAdminReport", () => {
     expect(roundtrip.activeRate.last7Days.rate).toBe(0.8);
     expect(roundtrip.daily).toHaveLength(3);
     expect(roundtrip.cohorts).toHaveLength(2);
+    expect(roundtrip.signals.weeks).toBeDefined();
+  });
+
+  it("includes usage signals section with rates, tool errors and rate limits", () => {
+    const statsWithSignals = makeStats({
+      signals: {
+        since: "2026-12-07",
+        until: "2026-12-15",
+        daily: [
+          // 2026-12-14 week
+          { day: "2026-12-14", signal: "food_match", key: "exact", count: 10 },
+          { day: "2026-12-14", signal: "food_match", key: "weak", count: 2 },
+          { day: "2026-12-14", signal: "food_match", key: "none", count: 1 },
+          { day: "2026-12-14", signal: "create_food", key: "create_food", count: 3 },
+          { day: "2026-12-14", signal: "meal_correction", key: "log_meal", count: 20 },
+          { day: "2026-12-14", signal: "meal_correction", key: "update_30m", count: 2 },
+          { day: "2026-12-14", signal: "meal_correction", key: "delete_30m", count: 1 },
+          { day: "2026-12-14", signal: "tool_error", key: "resolve_foods", count: 2 },
+          { day: "2026-12-14", signal: "rate_limit", key: "rate_limit", count: 1 },
+        ],
+      },
+    });
+    const report = buildAdminReport({
+      stats: statsWithSignals,
+      requestedWeeks: 12,
+      dataset: "gomameshi_traffic",
+      missingAeEnv: ["ANALYTICS_READ_TOKEN"],
+    });
+    const text = formatAdminReport(report);
+    expect(text).toContain("## 利用中の兆候（管理用 D1）");
+    expect(text).toContain("none率");
+    expect(text).toContain("weak率");
+    expect(text).toContain("訂正率");
+    expect(text).toContain("resolve_foods: 2件");
+    expect(text).toContain("2026-12-14");
+
+    // Also check empty signals case formatting (all 0s show — for rates)
+    const emptyReport = buildAdminReport({
+      stats: makeStats(),
+      requestedWeeks: 12,
+      dataset: "gomameshi_traffic",
+      missingAeEnv: ["ANALYTICS_READ_TOKEN"],
+    });
+    const emptyText = formatAdminReport(emptyReport);
+    expect(emptyText).toContain("## 利用中の兆候（管理用 D1）");
+    expect(emptyText).toContain("2026-12-14");
+    expect(emptyText).toContain("—");
   });
 });
+
+

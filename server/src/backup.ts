@@ -116,6 +116,7 @@ export const CONTROL_BACKUP_TABLES = [
   "admin_audit_logs",
   "activity_daily",
   "activity_cohort",
+  "usage_signals_daily",
 ] as const;
 
 export type ControlTable = (typeof CONTROL_BACKUP_TABLES)[number];
@@ -189,6 +190,7 @@ function sqlLiteral(value: unknown): string {
 }
 
 const CONTROL_DELETE_ORDER = [
+  "usage_signals_daily",
   "activity_cohort",
   "activity_daily",
   "admin_audit_logs",
