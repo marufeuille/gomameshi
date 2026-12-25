@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-25",
+    title: "トップページのスマートフォン表示で会話例が最初に見えるようレイアウトを調整しました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "スマートフォンなどの画面幅（幅 720px 以下）でアクセスした際に、ヒーローの直後に食事記録の会話例が表示されるようにし、最初の画面で使い方が把握しやすくなるようレイアウトを調整しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-24-3",
     title: "料理記録（log_meal）のつゆ・調味料ステータス（seasoningStatus）の判定基準を明確にしました",
     scope: "all",
