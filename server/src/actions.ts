@@ -5,8 +5,8 @@
 // - Meal logs are events: each row snapshots the nutrients computed at
 //   log time, so editing a food never rewrites history.
 // - Daily totals are always derived by summing log rows at read time.
-// - getDailySummary / getDailySummaries are the linkage surface the
-//   body-composition dashboard reads every morning.
+// - getDailySummaries is the linkage surface the body-composition
+//   dashboard reads every morning.
 // - logMeal / listFoods / upsertFood let the user's agent record and
 //   register on their behalf (the whole point of replacing Calomeal).
 
@@ -1849,13 +1849,6 @@ function toTargetHistoryOut(
   };
 }
 
-interface TargetValues {
-  kcal: number | null;
-  proteinG: number | null;
-  fatG: number | null;
-  carbsG: number | null;
-}
-
 export const nutrientTargetSourceZod = z.enum([
   "user",
   "dri_2025_rda",
@@ -1890,23 +1883,6 @@ function toNutrientTargetOut(
     max: row.maxValue,
     maxExclusive: row.maxExclusive === 1,
     source: row.source,
-  };
-}
-
-async function readTargetValues(db: Db): Promise<TargetValues> {
-  const rows = await db.select().from(schema.settings);
-  const map = new Map(rows.map((r) => [r.key, r.value]));
-  const num = (key: string): number | null => {
-    const v = map.get(key);
-    if (v == null) return null;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : null;
-  };
-  return {
-    kcal: num("target_kcal"),
-    proteinG: num("target_protein_g"),
-    fatG: num("target_fat_g"),
-    carbsG: num("target_carbs_g"),
   };
 }
 
@@ -1947,68 +1923,6 @@ async function syncSettingsFromHistory(db: Db): Promise<void> {
   await writeTargetKey(db, "target_protein_g", latest.proteinG);
   await writeTargetKey(db, "target_fat_g", latest.fatG);
   await writeTargetKey(db, "target_carbs_g", latest.carbsG);
-}
-
-function sameTargetValues(
-  row: TargetHistoryRow,
-  v: TargetValues,
-): boolean {
-  return (
-    row.kcal === v.kcal &&
-    row.proteinG === v.proteinG &&
-    row.fatG === v.fatG &&
-    row.carbsG === v.carbsG
-  );
-}
-
-/**
- * After a current-target (settings) change, record it in the history:
- * a row dated today is created or — when the user re-saves on the same
- * day — updated in place. Skipped when all four fields are cleared or
- * identical to the newest history row.
- */
-async function appendSettingsChangeToHistory(db: Db): Promise<void> {
-  const t = await readTargetValues(db);
-  if (
-    t.kcal == null &&
-    t.proteinG == null &&
-    t.fatG == null &&
-    t.carbsG == null
-  ) {
-    return;
-  }
-  const values: TargetValues = {
-    kcal: t.kcal,
-    proteinG: t.proteinG,
-    fatG: t.fatG,
-    carbsG: t.carbsG,
-  };
-  const today = todayJstStr();
-  const todayRows = await db
-    .select()
-    .from(schema.targetHistory)
-    .where(eq(schema.targetHistory.effectiveDate, today));
-  const todayRow = todayRows[0];
-  if (todayRow) {
-    if (!sameTargetValues(todayRow, values)) {
-      await db
-        .update(schema.targetHistory)
-        .set({ ...values, updatedAt: new Date() })
-        .where(eq(schema.targetHistory.id, todayRow.id));
-    }
-    return;
-  }
-  const latestRows = await db
-    .select()
-    .from(schema.targetHistory)
-    .orderBy(desc(schema.targetHistory.effectiveDate))
-    .limit(1);
-  const latest = latestRows[0];
-  if (latest && sameTargetValues(latest, values)) return;
-  await db.insert(schema.targetHistory).values({
-    effectiveDate: today,
-    ...values,
-  });
 }
 
 /** Throws if any numeric nutrient value is NaN or Infinity. */
@@ -2115,14 +2029,6 @@ function rawScaleForFood(
 function rawNutrientsFor(food: FoodRow, quantity: number, unit: string): Snapshot {
   const k = scaleFactor(food, quantity, unit);
   return assertFiniteSnapshot(scaleRawSnapshot(rawValuesOfFood(food), k));
-}
-
-async function loadDay(db: Db, date: string): Promise<LogRow[]> {
-  return db
-    .select()
-    .from(schema.mealLogs)
-    .where(and(eq(schema.mealLogs.date, date), isNull(schema.mealLogs.deletedAt)))
-    .orderBy(asc(schema.mealLogs.id));
 }
 
 // ---------------------------------------------------------------------------
@@ -3456,28 +3362,6 @@ export const Actions = {
     },
   }),
 
-  setMealLogEatingOut: defineAction({
-    description:
-      "Sets or clears the eating-out flag （外食） on an existing meal log entry. The entry's nutrient snapshot is untouched; only the flag changes.",
-    request: z.object({
-      id: z.number().int().positive(),
-      eatingOut: z.boolean(),
-    }),
-    response: z.object({ entry: logOut }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const updated = await db
-        .update(schema.mealLogs)
-        .set({ eatingOut: args.eatingOut ? 1 : 0 })
-        .where(and(eq(schema.mealLogs.id, args.id), isNull(schema.mealLogs.deletedAt)))
-        .returning();
-      const row = updated[0];
-      if (!row) throw new Error("指定された記録が見つかりません");
-      ctx.invalidateQueries();
-      return { entry: toLogOut(row) };
-    },
-  }),
-
   updateMealLog: defineAction({
     description:
       "Edits one meal log entry: move it to another date or meal slot, change the eaten amount, set the eating-out flag, or replace the decomposition of a food entry. A new quantity scales the entry's own nutrient snapshot (and its decomposition) by new ÷ old quantity, so the values keep coming from the basis the entry was logged with (food master, recipe or decomposition) and later edits to that basis never leak in. A new decomposition (grams for the amount eaten, after any quantity change) refills the values the food itself lacks; values from the food are never replaced. The unit cannot change.",
@@ -3739,29 +3623,6 @@ export const Actions = {
     },
   }),
 
-  listMealLogs: defineAction({
-    description: "Lists all meal log entries for one date (YYYY-MM-DD).",
-    request: z.object({ date: dateStr }),
-    response: z.object({ entries: z.array(logOut) }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const rows = await loadDay(db, args.date);
-      return { entries: rows.map(toLogOut) };
-    },
-  }),
-
-  getDailySummary: defineAction({
-    description:
-      "Returns one day's total energy and PFC (protein/fat/carbs in grams), computed from the meal logs at read time. This is the linkage action the body-composition dashboard uses.",
-    request: z.object({ date: dateStr }),
-    response: z.object({ summary: daySummaryOut }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const rows = await loadDay(db, args.date);
-      return { summary: summarize(args.date, rows) };
-    },
-  }),
-
   getDailySummaries: defineAction({
     description:
       "Returns daily energy/PFC totals for every date in the inclusive range [startDate, endDate] (max 366 days), computed from the meal logs at read time. Each summary also carries hasEatingOut / eatingOutCount for the day's 外食 flag, lowConfidenceCount for entries derived from similar products, hasIncomplete / incompleteCount for entries containing unmatched/unknown parts or ingredients, hasUnknownSeasoning / unknownSeasoningCount (plus seasoningWarning when > 0) for dishes whose broth/seasoning status is unknown so saltG may be underestimated, and per-nutrient coverage (item counts missing/estimated/lowConfidence plus energy-weighted coverageRatio/estimatedRatio/lowConfidenceRatio). Days without logs return zeros with logged=false.",
@@ -3989,47 +3850,6 @@ export const Actions = {
         targetFatG: num("target_fat_g"),
         targetCarbsG: num("target_carbs_g"),
       };
-    },
-  }),
-
-  updateSettings: defineAction({
-    description:
-      "Updates daily targets. Omit a field to leave it unchanged, pass null to clear it, or a number to set it.",
-    request: z.object({
-      targetKcal: z.number().positive().max(20000).nullable().optional(),
-      targetProteinG: z.number().positive().max(2000).nullable().optional(),
-      targetFatG: z.number().positive().max(2000).nullable().optional(),
-      targetCarbsG: z.number().positive().max(2000).nullable().optional(),
-    }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const pairs: Array<[string, number | null | undefined]> = [
-        ["target_kcal", args.targetKcal],
-        ["target_protein_g", args.targetProteinG],
-        ["target_fat_g", args.targetFatG],
-        ["target_carbs_g", args.targetCarbsG],
-      ];
-      for (const [key, value] of pairs) {
-        if (value === undefined) continue;
-        if (value === null) {
-          await db.delete(schema.settings).where(eq(schema.settings.key, key));
-        } else {
-          await db
-            .insert(schema.settings)
-            .values({ key, value: String(value) })
-            .onConflictDoUpdate({
-              target: schema.settings.key,
-              set: { value: String(value) },
-            });
-        }
-      }
-      // A target change is also a history event: it appends (or, on a
-      // same-day re-save, updates) today's target_history row so past
-      // targets are never lost to an overwrite.
-      await appendSettingsChangeToHistory(db);
-      ctx.invalidateQueries();
-      return { ok: true as const };
     },
   }),
 
@@ -4339,36 +4159,6 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true as const };
-    },
-  }),
-
-  seedTargetHistory: defineAction({
-    description:
-      "Seeds one sample target-history entry when the target history is empty; otherwise does nothing. The newest seeded entry is mirrored into the current targets.",
-    request: z.object({}),
-    response: z.object({ seeded: z.number() }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select({ id: schema.targetHistory.id })
-        .from(schema.targetHistory)
-        .limit(1);
-      if (existing.length > 0) return { seeded: 0 };
-      const seed: Array<{
-        effectiveDate: string;
-        kcal: number;
-        proteinG: number;
-        fatG: number;
-        carbsG: number;
-      }> = [
-        { effectiveDate: "2026-01-01", kcal: 2000, proteinG: 100, fatG: 50, carbsG: 250 },
-      ];
-      for (const row of seed) {
-        await db.insert(schema.targetHistory).values(row);
-      }
-      await syncSettingsFromHistory(db);
-      ctx.invalidateQueries();
-      return { seeded: seed.length };
     },
   }),
 
