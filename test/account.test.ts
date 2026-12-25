@@ -196,14 +196,14 @@ const refresh = (c: Connection) =>
 
 const NOTE = { key: "portion.rice", category: "portion", content: "ご飯は150g" };
 
-/** The tables left in an account's UserDb. */
+/** The user tables with rows left in an account's UserDb. */
 const userTables = (id: string) =>
-  runInDurableObject(env.USER_DB.get(env.USER_DB.idFromName(id)), async (_i, state) =>
-    state.storage.sql
-      .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf*' AND name <> 'sqlite_sequence'")
-      .toArray()
-      .map((r) => r.name),
-  );
+  runInDurableObject(env.USER_DB.get(env.USER_DB.idFromName(id)), async (instance) => {
+    const counts = await instance.tableCounts();
+    return Object.entries(counts)
+      .filter(([, count]) => count > 0)
+      .map(([table]) => table);
+  });
 
 const userRow = (id: string) =>
   env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(id).first<Record<string, unknown>>();

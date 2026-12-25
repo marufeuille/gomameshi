@@ -61,7 +61,8 @@ export class UserDb extends DurableObject<Env> {
     this.mcp = createUserMcpHandler(this.db);
     void ctx.blockConcurrencyWhile(async () => {
       applyUserMigrations(ctx.storage);
-      if (isSelfhostObject(ctx.id, env)) {
+      this.purged = this.meta("purged") === "1";
+      if (!this.purged && isSelfhostObject(ctx.id, env)) {
         await this.importLegacyOnce();
         this.anonymizeOwnerAuditOnce();
       }
@@ -144,6 +145,7 @@ export class UserDb extends DurableObject<Env> {
    * whole import back.
    */
   async importSnapshot(snapshot: UserSnapshot): Promise<ImportSummary> {
+    if (this.purged) throw new Error("UserDb has been purged; refusing to import");
     return this.importSync(snapshot);
   }
 
@@ -152,6 +154,7 @@ export class UserDb extends DurableObject<Env> {
    * object-to-object copies bypass the DO RPC 32 MiB argument limit.
    */
   async importSnapshotStream(stream: ReadableStream<Uint8Array>): Promise<ImportSummary> {
+    if (this.purged) throw new Error("UserDb has been purged; refusing to import");
     const snapshot = (await new Response(stream).json()) as UserSnapshot;
     return this.importSync(snapshot);
   }
@@ -160,6 +163,8 @@ export class UserDb extends DurableObject<Env> {
   async purgeAll(): Promise<void> {
     this.purged = true;
     await this.ctx.storage.deleteAll();
+    applyUserMigrations(this.ctx.storage);
+    this.setMeta("purged", "1");
   }
 
   /**
@@ -280,6 +285,7 @@ export class UserDb extends DurableObject<Env> {
     snapshot: UserSnapshot,
     record: { key: string; value: unknown } = { key: "snapshot_import", value: {} },
   ): ImportSummary {
+    if (this.purged) throw new Error("UserDb has been purged; refusing to import");
     if (snapshot?.format !== SNAPSHOT_FORMAT || snapshot.version !== 1) {
       throw new Error("unsupported snapshot format");
     }

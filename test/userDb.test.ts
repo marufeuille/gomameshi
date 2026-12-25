@@ -1,12 +1,16 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { UserDb } from "../server/src/userDb";
 import { applyUserMigrations, USER_MIGRATIONS } from "../server/src/userMigrations";
 import {
   diffFingerprints,
+  emptyTables,
   fingerprint,
   planLegacyImport,
+  SNAPSHOT_FORMAT,
   type Row,
+  type UserSnapshot,
 } from "../server/src/userData";
 
 function stubOf(name: string) {
@@ -220,14 +224,60 @@ describe("UserDb", () => {
     await toolIn("purge-me", "set_note", { key: "k", category: "other", content: "x" });
     await toolIn("purge-keep", "set_note", { key: "k", category: "other", content: "y" });
     await stubOf("purge-me").purgeAll();
-    const tables = await runInDurableObject(stubOf("purge-me"), async (_i, state) =>
+
+    const counts = await stubOf("purge-me").tableCounts();
+    expect(Object.values(counts).every((n) => n === 0)).toBe(true);
+
+    const meta = await runInDurableObject(stubOf("purge-me"), async (_i, state) =>
       state.storage.sql
-        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'")
+        .exec<{ value: string }>("SELECT value FROM _user_meta WHERE key = 'purged'")
         .toArray(),
     );
-    expect(tables).toEqual([]);
+    expect(meta).toEqual([{ value: "1" }]);
+
     const kept = await toolIn<{ notes: unknown[] }>("purge-keep", "get_profile", {});
     expect(kept.data.notes).toHaveLength(1);
+
+    // Recreated Durable Object restores purged flag and guards methods.
+    await runInDurableObject(stubOf("purge-me"), async (_i, state) => {
+      const revived = new UserDb(state, env);
+      await state.blockConcurrencyWhile(async () => {});
+      const req = new Request("https://test.example/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const res = await revived.handleMcp(req, {
+        client: { name: "test", version: "1" },
+        scopes: ["read", "write"],
+      } as any);
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: "invalid_token" });
+
+      const exported = await revived.exportAll();
+      expect(Object.values(exported.tables).every((rows) => rows.length === 0)).toBe(true);
+
+      const counts = await revived.tableCounts();
+      expect(Object.values(counts).every((n) => n === 0)).toBe(true);
+
+      const stream = await revived.exportJsonStream();
+      const streamed = await new Response(stream).json() as any;
+      expect(Object.values(streamed.tables).every((rows: any) => rows.length === 0)).toBe(true);
+
+      const emptySnap: UserSnapshot = {
+        format: SNAPSHOT_FORMAT,
+        version: 1,
+        createdAt: new Date().toISOString(),
+        tables: emptyTables(),
+        sequences: {},
+      };
+      await expect(revived.importSnapshot(emptySnap)).rejects.toThrow(/purged/);
+      await expect(revived.importSnapshotStream(new ReadableStream())).rejects.toThrow(/purged/);
+    });
   });
 
   it("refuses reads without the read scope and writes without the write scope", async () => {
