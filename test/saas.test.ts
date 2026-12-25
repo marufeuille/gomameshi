@@ -14,7 +14,7 @@ import { createUserMcpHandler } from "../server/src/mcp";
 import { createAuthApp, createOAuthOptions } from "../server/src/oauth";
 import type { ReleaseNote } from "../server/src/releaseNotes";
 import * as schema from "../server/src/schema";
-import { safeReturnTo } from "../server/src/session";
+import { createSession, safeReturnTo } from "../server/src/session";
 import { b64url, seal, sha256B64url, sha256Hex } from "../server/src/tokens";
 import worker, { mcpAuthInfo } from "../server/src/worker";
 
@@ -567,6 +567,72 @@ describe("sessions", () => {
   it("ignores ACCESS_DEV_BYPASS and unknown cookies", async () => {
     const res = await call("/account", { headers: { cookie: "__Host-session=not-a-session" } });
     expect(res.status).toBe(302);
+  });
+
+  it("revokes all sessions of the account on logout, including rotated tokens and other devices, without affecting other accounts", async () => {
+    // 1. Account A signs in (session 1)
+    const jarA1 = new Jar();
+    await signIn(jarA1, "google-sub-multi-a");
+    const userA = (await userBySub("google-sub-multi-a"))!;
+
+    // Rotate session 1 so both old (in grace period) and new tokens exist for Account A
+    await env.DB.prepare("UPDATE sessions SET created_at = created_at - ? WHERE user_id = ?").bind(2 * DAY, userA.id).run();
+    const tokenAOld = jarA1.cookies.get("__Host-session");
+    const rotRes = jarA1.take(await call("/account", { headers: { cookie: jarA1.header() } }));
+    expect(rotRes.status).toBe(200);
+    const tokenANew = jarA1.cookies.get("__Host-session");
+    expect(tokenANew).not.toBe(tokenAOld);
+
+    // Old token is still in grace period and works before logout
+    const beforeLogoutOld = await call("/account", { headers: { cookie: `__Host-session=${tokenAOld}` } });
+    expect(beforeLogoutOld.status).toBe(200);
+
+    // Account A establishes session 2 (e.g. another device / browser)
+    const sessionA2 = await createSession(env.DB, userA.id);
+    const cookieA2 = sessionA2.setCookie.split(";")[0]!;
+    const beforeLogoutA2 = await call("/account", { headers: { cookie: cookieA2 } });
+    expect(beforeLogoutA2.status).toBe(200);
+
+    // Account B establishes a session (should NOT be affected)
+    const jarB = new Jar();
+    await signIn(jarB, "google-sub-multi-b");
+    const userB = (await userBySub("google-sub-multi-b"))!;
+    expect((await call("/account", { headers: { cookie: jarB.header() } })).status).toBe(200);
+
+    // Verify Account A has active session rows in D1 before logout
+    const rowsBeforeA = await env.DB.prepare("SELECT id_hash FROM sessions WHERE user_id = ?").bind(userA.id).all();
+    expect(rowsBeforeA.results.length).toBeGreaterThanOrEqual(3);
+
+    // Account A signs out
+    const page = await (await call("/account", { headers: { cookie: jarA1.header() } })).text();
+    const csrf = /name="csrf" value="([^"]+)"/.exec(page)?.[1];
+    expect(csrf).toBeTruthy();
+
+    const logoutRes = await call("/auth/logout", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: jarA1.header(),
+        origin: ORIGIN,
+        "sec-fetch-site": "same-origin",
+      },
+      body: new URLSearchParams({ csrf: csrf! }),
+    });
+    expect(logoutRes.status).toBe(303);
+
+    // D1 rows for Account A are completely removed
+    const rowsAfterA = await env.DB.prepare("SELECT id_hash FROM sessions WHERE user_id = ?").bind(userA.id).all();
+    expect(rowsAfterA.results).toHaveLength(0);
+
+    // All Account A tokens are now rejected
+    expect((await call("/account", { headers: { cookie: `__Host-session=${tokenAOld}` } })).status).toBe(302);
+    expect((await call("/account", { headers: { cookie: `__Host-session=${tokenANew}` } })).status).toBe(302);
+    expect((await call("/account", { headers: { cookie: cookieA2 } })).status).toBe(302);
+
+    // Account B remains signed in
+    expect((await call("/account", { headers: { cookie: jarB.header() } })).status).toBe(200);
+    const rowsB = await env.DB.prepare("SELECT id_hash FROM sessions WHERE user_id = ?").bind(userB.id).all();
+    expect(rowsB.results.length).toBeGreaterThanOrEqual(1);
   });
 });
 
