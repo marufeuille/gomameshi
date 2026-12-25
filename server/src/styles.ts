@@ -432,6 +432,36 @@ button.deny:hover {
   color: var(--ink-secondary);
 }
 
+.hero-points {
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.hero-points li {
+  position: relative;
+  padding-left: 14px;
+}
+
+.hero-points li::before {
+  content: "・";
+  position: absolute;
+  left: 0;
+  color: var(--accent);
+}
+
+.hero-points a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .hero-actions {
   margin-top: 26px;
   display: flex;
@@ -2157,13 +2187,34 @@ body.layout-narrow .site-footer {
     margin-top: 24px;
   }
 
+  .hero-lead {
+    margin-top: 12px;
+    line-height: 1.65;
+  }
+
+  .hero-points {
+    margin-top: 10px;
+    gap: 2px;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .hero-actions {
+    margin-top: 14px;
+  }
+
+  .hero-note {
+    margin-top: 10px;
+    line-height: 1.55;
+  }
+
   .legal-notice-wrap ~ .hero-copy {
     margin-top: 14px;
   }
 
   .chat-wrap {
     order: 3;
-    margin-top: 24px;
+    margin-top: 18px;
   }
 
   .hero-visual {

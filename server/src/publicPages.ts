@@ -254,6 +254,10 @@ function contactHtml(email: string | null): string {
   return email ? `<a href="mailto:${escapeHtml(email)}">${escapeHtml(email)}</a>` : "準備中";
 }
 
+/** Verified client plan availability note shared across LP, /account, and /faq. */
+export const CLIENT_PLAN_NOTE =
+  "Claude は無料プランを含むすべてのプランで使えます（無料プランで追加できるカスタムコネクタは 1 つまで。Web 版または Desktop 版の設定から追加し、Team・Enterprise では組織の管理者が追加します）。ChatGPT は Web 版の設定から追加します（対応プランは OpenAI の案内をご確認ください）。いずれも 2026年12月時点の確認内容で、画面や条件は各サービス側の更新で変わることがあります。";
+
 /** The label for the MCP endpoint field on the account page. */
 export const MCP_URL_LABEL = "MCP サーバー URL";
 
@@ -271,7 +275,7 @@ export function connectSteps(mcpUrl: string): string {
   <li><strong>Claude Code</strong>: <code class="step-code">claude mcp add --transport http gomameshi ${url}</code></li>
 </ul>
 <p class="step-note">追加する場所の呼び名や画面の作りは、AI サービス側の更新で変わります。見つからないときは、その AI 自身に下の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
-<p class="step-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>`;
+<p class="step-note">${escapeHtml(CLIENT_PLAN_NOTE)}</p>`;
 }
 
 /**
@@ -289,6 +293,15 @@ export function saasLanding(
   const signUpQuery = new URLSearchParams({ return_to: "/account" });
   if (channel) signUpQuery.set("ref", channel);
   const price = priceText(cfg.monthlyYen, "有料プラン（料金はお申し込み画面に表示されます）");
+  const mcpUrl = escapeHtml(env.MCP_RESOURCE_URL);
+  const heroPoints = [
+    "Claude なら無料プランでも使えます（コネクタは 1 つまで）",
+    ...(cfg.monthlyYen != null
+      ? [`14 日間無料、その後は月額${escapeHtml(cfg.monthlyYen.toLocaleString("ja-JP"))}円（税込）`]
+      : []),
+    '<a href="#clients">接続は 3 ステップ</a>（事前登録なし・URL を追加するだけ）',
+  ];
+  const heroPointsHtml = `<ul class="hero-points">\n${heroPoints.map((item) => `      <li>${item}</li>`).join("\n")}\n    </ul>`;
   const notice = opts && "notice" in opts ? opts.notice : LEGAL_REVISION_NOTICE;
   const banner = legalNoticeBanner(notice, opts?.now, "compact");
   const noticeSection = banner ? `<div class="legal-notice-wrap">${banner}</div>\n` : "";
@@ -305,6 +318,7 @@ export function saasLanding(
       <span class="hero-h1-line">PFC 食事ログ。</span>
     </h1>
     <p class="hero-lead">専用のアプリや入力画面はありません。普段使っている Claude や ChatGPT に食事の写真や内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。</p>
+    ${heroPointsHtml}
     <div class="hero-actions">
       <a href="/auth/google?${escapeHtml(signUpQuery.toString())}" class="btn btn-primary">Google で始める（14 日間無料）</a>
       <a href="/account" class="btn btn-soft">登録済みの方（アカウント画面）</a>
@@ -479,19 +493,27 @@ export function saasLanding(
       <span>SETUP &amp; CLIENTS</span>
     </div>
     <h2 class="section-heading">はじめかた・対応クライアント</h2>
-    <p class="section-intro">普段使っている AI（Claude・ChatGPT の Web 版・Claude Code 等）に、ごまめしの接続用 URL を追加するだけで使い始められます（Streamable HTTP・OAuth 2.1 対応）。</p>
+    <p class="section-intro">ごまめしのサイトで事前にアカウント登録をする必要はありません。普段使っている AI（Claude・ChatGPT の Web 版・Claude Code 等）に下の接続用 URL を追加するだけで、サインインと 14 日間の無料トライアル（クレジットカード登録不要）を始められます。</p>
   </div>
   <div class="setup-box">
     <ol class="step-list">
-      <li class="step-item"><span class="step-idx">1</span><span><strong>Google で始める（14 日間無料・クレカ不要）</strong><br>サインインすると、アカウント画面に接続用の URL が表示されます。</span></li>
-      <li class="step-item"><span class="step-idx">2</span><span><strong>お使いの AI に接続用 URL を追加</strong><br>Claude や ChatGPT の設定画面で「カスタムコネクタ（MCP サーバー）」として URL を登録します。</span></li>
-      <li class="step-item"><span class="step-idx">3</span><span><strong>アクセスを許可して話しかける</strong><br>画面の案内に沿って許可すると、その場から食事の記録や集計を始められます。</span></li>
+      <li class="step-item"><span class="step-idx">1</span><span><strong>お使いの AI に下の接続用 URL を追加（事前登録は不要）</strong><br>Claude（Web 版・Desktop 版）や ChatGPT（Web 版）の設定画面で、カスタムコネクタ（MCP サーバー）として下の URL を登録します。</span></li>
+      <li class="step-item"><span class="step-idx">2</span><span><strong>開いた画面で Google サインインしてアクセスを許可</strong><br><a href="/terms">利用規約</a>・<a href="/privacy">プライバシーポリシー</a>をご確認のうえ Google でサインインすると、その場で 14 日間の無料トライアルが始まります（クレジットカード登録不要・自動課金なし）。</span></li>
+      <li class="step-item"><span class="step-idx">3</span><span><strong>そのまま会話で食事の内容や写真を送る</strong><br>許可すると AI に戻るので、その場から記録や集計を始められます。Claude は一度追加すれば、同じアカウントのモバイルアプリからもそのまま使えます。</span></li>
     </ol>
+    <div class="connector-sheet">
+      <div class="connector-field">
+        <div class="connector-field-label"><span>${MCP_URL_LABEL}</span><span class="connector-field-hint">クリックで全選択</span></div>
+        <div class="connector-field-val">${mcpUrl}</div>
+      </div>
+      <p class="step-note">Claude Code: <code class="step-code">claude mcp add --transport http gomameshi ${mcpUrl}</code></p>
+      <p class="step-note">追加する場所が見つからないときは、その AI 自身に上の URL を渡して「MCP サーバーとして追加したい」と聞くのが早道です。</p>
+    </div>
   </div>
   <div class="client-grid">
     <article class="client-card">
       <h3 class="client-title">Claude（Web / Desktop / モバイル）</h3>
-      <p class="client-body">Web 版や Desktop の設定でカスタムコネクタを追加すると、同じアカウントのモバイルアプリからもそのまま使えます。</p>
+      <p class="client-body">無料プランを含むすべてのプランに対応しています（無料プランはコネクタ 1 つまで）。Web 版や Desktop 版の設定で追加すると、同じアカウントのモバイルアプリからもそのまま使えます。</p>
     </article>
     <article class="client-card">
       <h3 class="client-title">ChatGPT（Web 版）</h3>
@@ -502,7 +524,7 @@ export function saasLanding(
       <p class="client-body"><code>claude mcp add</code> コマンドや、Streamable HTTP・OAuth 2.1 に対応したクライアントから接続できます。</p>
     </article>
   </div>
-  <p class="step-note setup-plan-note">カスタムコネクタ（MCP サーバー）を追加できるかどうかは、お使いの AI サービスのプランや仕様によります。最新の条件は各サービスの案内をご確認ください。</p>
+  <p class="step-note setup-plan-note">${escapeHtml(CLIENT_PLAN_NOTE)}</p>
 </section>
 
 <section class="pricing" id="pricing">
@@ -593,7 +615,7 @@ export function saasLanding(
 <section class="landing-cta" aria-labelledby="landing-cta-heading">
   <div class="box landing-cta-box">
     <h2 id="landing-cta-heading">まずは 14 日間、無料でお試しいただけます</h2>
-    <p>クレジットカードの登録は不要で、期間終了後に自動で課金されることはありません。Google アカウントでサインインすると、すぐにお使いの AI との接続手順が表示されます。</p>
+    <p>クレジットカードの登録は不要で、期間終了後に自動で課金されることはありません。<a href="#clients">上の接続用 URL</a>をお使いの AI に直接追加するか、Google アカウントでサインインして始められます。</p>
     <div class="actions landing-cta-actions">
       <a href="/auth/google?${escapeHtml(signUpQuery.toString())}" class="btn btn-primary">Google で始める（14 日間無料）</a>
       <a href="/faq" class="btn btn-soft">よくある質問（FAQ）を見る</a>
@@ -641,7 +663,7 @@ const FAQ_GROUPS: readonly FaqGroup[] = [
         question: "Claude で食事記録できますか？",
         paragraphs: [
           "はい。Claude（カスタムコネクタに対応した Web・Desktop・モバイル環境）や Claude Code から、リモート MCP サーバーとして接続して食事記録を行えます。",
-          "会話の中で食事の写真や内容を送ると、Claude が品目と量を推定してごまめしへ記録し、この食事の合計・今日の累計・目標までの残りを返します。カスタムコネクタ（MCP サーバー）を追加できるかどうかは Claude 側のプランや仕様によるため、最新の条件は各サービスの案内をご確認ください。",
+          "会話の中で食事の写真や内容を送ると、Claude が品目と量を推定してごまめしへ記録し、この食事の合計・今日の累計・目標までの残りを返します。Claude は無料プランを含むすべてのプランで使えます（無料プランで追加できるカスタムコネクタは 1 つまで。Web 版または Desktop 版の設定から追加すると同じアカウントのモバイルアプリからも利用でき、Team・Enterprise では組織の管理者が追加します。2026年12月時点）。",
         ],
         links: [
           { href: "/auth/google?return_to=%2Faccount", label: "Google で始める（14 日間無料）" },
@@ -653,7 +675,7 @@ const FAQ_GROUPS: readonly FaqGroup[] = [
         question: "ChatGPT で PFC 管理できますか？",
         paragraphs: [
           "はい。ChatGPT の Web 版など、リモート MCP サーバー（カスタムコネクタ）に対応した環境から接続して、日々の食事記録と PFC（たんぱく質・脂質・炭水化物）の集計・目標管理ができます。",
-          "1 日の目標を設定しておくと、記録のたびに「この食事」「今日の累計」「目標まで残り」を確認でき、過去の合計の振り返りやよく使う食品・レシピの登録も会話から行えます。記録の本籍はごまめし側にあるため、同じアカウントへつなげば ChatGPT と Claude のどちらからでも同じ記録・目標・メモを引き継いで読み書きできます。なお、カスタムコネクタを追加できるかどうかは ChatGPT 側のプランや仕様によります。",
+          "1 日の目標を設定しておくと、記録のたびに「この食事」「今日の累計」「目標まで残り」を確認でき、過去の合計の振り返りやよく使う食品・レシピの登録も会話から行えます。記録の本籍はごまめし側にあるため、同じアカウントへつなげば ChatGPT と Claude のどちらからでも同じ記録・目標・メモを引き継いで読み書きできます。なお、ChatGPT では Web 版の設定からカスタムコネクタを追加します（対応プランは OpenAI の案内をご確認ください。2026年12月時点）。",
         ],
         links: [
           { href: "/auth/google?return_to=%2Faccount", label: "Google で始める（14 日間無料）" },
@@ -677,7 +699,8 @@ const FAQ_GROUPS: readonly FaqGroup[] = [
         question: "どの AI クライアントで使えますか？",
         paragraphs: [
           "Streamable HTTP と OAuth 2.1 に対応した MCP クライアント（Claude、ChatGPT の Web 版、Claude Code 等）から使えます。Client ID Metadata Document（https URL のクライアント ID）を使うクライアントや、ローカルのループバック（localhost）で動くクライアントからも接続できます。",
-          "接続用の MCP サーバー URL と設定手順は、サインイン後のアカウント画面に表示されます。自作スクリプトや mcp-remote 等から接続する場合の注意点（User-Agent の指定など）は GitHub の README をご参照ください。カスタムコネクタ（MCP サーバー）を追加できるかは各 AI サービスのプランや仕様によります。",
+          "接続用の MCP サーバー URL はトップページの「はじめかた」およびサインイン後のアカウント画面に表示されます。事前にアカウントを作成しなくても、AI クライアントに URL を追加して接続時に開く画面から Google でサインインすれば、14 日間の無料トライアルをそのまま始められます。自作スクリプトや mcp-remote 等から接続する場合の注意点（User-Agent の指定など）は GitHub の README をご参照ください。",
+          CLIENT_PLAN_NOTE,
         ],
         links: [
           { href: "/#clients", label: "対応クライアントの案内（トップページ）" },

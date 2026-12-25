@@ -18,7 +18,9 @@ import {
 } from "../server/src/legalNotice";
 import { createAuthApp, createOAuthOptions } from "../server/src/oauth";
 import {
+  CLIENT_PLAN_NOTE,
   LEGAL_EFFECTIVE_DATE,
+  MCP_URL_LABEL,
   PRIVACY_REVISED_DATE,
   PRIVACY_REVISIONS,
   TERMS_REVISED_DATE,
@@ -131,19 +133,27 @@ describe("public pages in saas mode", () => {
     expect(html).toContain('href="/faq"');
     expect(html).toContain("/assets/hero.jpg");
     expect(html).toContain("/favicon.svg");
-    expect(html).not.toContain(env.MCP_RESOURCE_URL);
+    expect(html).toContain(MCP_URL_LABEL);
+    expect(html).toContain(env.MCP_RESOURCE_URL);
+    expect(html).toContain(`claude mcp add --transport http gomameshi ${env.MCP_RESOURCE_URL}`);
+    expect(html).toContain("Claude なら無料プランでも使えます（コネクタは 1 つまで）");
+    expect(html).toContain("14 日間無料、その後は月額290円（税込）");
+    expect(html).toContain('href="#clients">接続は 3 ステップ</a>');
     expect(html).not.toContain("images.tryjuice.ai");
     expect(html).not.toContain("maru.sh");
     expect(html).not.toContain("病名");
     expect(html).not.toContain("<script");
     expectFooterLinks(html);
 
-    // Still renders cleanly if PLAN_MONTHLY_YEN is not set.
+    // Still renders cleanly if PLAN_MONTHLY_YEN is not set, omitting the hero price point.
     const noPrice = await call("/", {}, { ...saasEnv, PLAN_MONTHLY_YEN: undefined } as unknown as Env);
     expect(noPrice.status).toBe(200);
     const noPriceHtml = await noPrice.text();
     expect(noPriceHtml).toContain("有料プラン");
     expect(noPriceHtml).not.toContain("月額290円");
+    expect(noPriceHtml).not.toContain("14 日間無料、その後は");
+    expect(noPriceHtml).toContain("Claude なら無料プランでも使えます（コネクタは 1 つまで）");
+    expect(noPriceHtml).toContain('href="#clients">接続は 3 ステップ</a>');
   });
 
   it("includes Open Graph and Twitter Card metadata on / without leaking ref query into og:url", async () => {
@@ -187,9 +197,14 @@ describe("public pages in saas mode", () => {
     expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}/assets/hero.jpg">`);
   });
 
-  it("keeps the landing page concise on client plans and leaves the account-loss warning to /terms", async () => {
+  it("shows verified client plan notes on the landing page without ChatGPT plan names and leaves the account-loss warning to /terms", async () => {
     const html = await (await call("/")).text();
-    expect(html).toContain("お使いの AI サービスのプランや仕様によります");
+    expect(html).toContain(CLIENT_PLAN_NOTE);
+    expect(html).toContain("2026年12月時点");
+    expect(html).toContain("無料プランを含むすべてのプラン");
+    expect(html).not.toContain("お使いの AI サービスのプランや仕様によります");
+    expect(html).not.toContain("ChatGPT Plus");
+    expect(html).not.toContain("ChatGPT Pro");
     expect(html).not.toContain("記録に到達できなくなります");
 
     // The account-loss warning remains in the terms of service.
@@ -204,6 +219,7 @@ describe("public pages in saas mode", () => {
     expect(html).toContain('id="why-gomameshi"');
     expect(html).toContain("普通に AI へ聞くのと何が違う？");
     expect(html).toContain("はじめかた・対応クライアント");
+    expect(html).toContain("事前登録は不要");
     expect(html).toContain("Claude（Web / Desktop / モバイル）");
     expect(html).toContain("ChatGPT（Web 版）");
     expect(html).toContain("Claude Code / その他の MCP クライアント");
@@ -213,8 +229,8 @@ describe("public pages in saas mode", () => {
     expect(ctaMatches.length).toBe(2);
     expect(html).not.toContain('href="/auth/google?return_to=%2Faccount"');
 
-    // Guardrails still hold.
-    expect(html).not.toContain(env.MCP_RESOURCE_URL);
+    // Guardrails still hold (MCP URL is intentionally shown for direct connection).
+    expect(html).toContain(env.MCP_RESOURCE_URL);
     expect(html).not.toContain("<script");
     expect(html).not.toContain("病名");
   });
@@ -873,6 +889,11 @@ describe("FAQ page (/faq)", () => {
     }
 
     // Guardrails: zero scripts, no hardcoded prices, no env/personal info, no sensitive health terms.
+    expect(html).toContain("2026年12月時点");
+    expect(html).toContain("無料プランを含むすべてのプラン");
+    expect(html).not.toContain("プランや仕様によります");
+    expect(html).not.toContain("ChatGPT Plus");
+    expect(html).not.toContain("ChatGPT Pro");
     expect(html).not.toContain("<script");
     expect(html).not.toContain("290円");
     expect(html).not.toContain("maru.sh");

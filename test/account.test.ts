@@ -250,6 +250,9 @@ describe("account page", () => {
     const user = await newUser();
     const html = await (await get(user, "/account")).text();
     expect(html).toContain(connectSteps(env.MCP_RESOURCE_URL));
+    expect(html).toContain("2026年12月時点");
+    expect(html).toContain("無料プランを含むすべてのプランで使えます");
+    expect(html).not.toContain("プランや仕様によります");
     expect(html).toContain(MCP_URL_LABEL);
     expect(html).toContain("クリックで全選択");
     expect(html).toContain("まずは下の URL をお使いの AI に追加して接続しましょう。");
