@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   SERVICE_TOKEN_POLICY_NAME,
   buildDevAppPolicies,
+  buildSafeDisplayPath,
   buildServiceTokenPolicyBody,
+  formatApiErrorResponse,
+  formatApiFetchError,
   resolveServiceTokenPolicyInclude,
+  sanitizeSecretValues,
 } from "../scripts/ensureAccessPolicy.mjs";
 
 describe("ensureAccessPolicy", () => {
@@ -154,4 +158,78 @@ describe("ensureAccessPolicy", () => {
       }),
     ).toEqual([{ id: "owner-1", precedence: 1 }]);
   });
+
+  describe("API sanitization and error formatting", () => {
+    const testAccount = "acc-test-secret-12345";
+    const testToken = "tok-test-secret-67890";
+
+    it("sanitizes account and token including URI-encoded variants", () => {
+      const raw = `Account is ${testAccount} and token is ${testToken}`;
+      expect(sanitizeSecretValues(raw, { account: testAccount, token: testToken })).toBe(
+        "Account is <account> and token is <redacted>",
+      );
+
+      const complexAccount = "acc/secret@domain";
+      const complexToken = "tok+secret=123";
+      const encodedMsg = `URL: /accounts/${encodeURIComponent(complexAccount)}?token=${encodeURIComponent(complexToken)}`;
+      expect(
+        sanitizeSecretValues(encodedMsg, { account: complexAccount, token: complexToken }),
+      ).toBe("URL: /accounts/<account>?token=<redacted>");
+    });
+
+    it("handles empty or missing secret options gracefully", () => {
+      expect(sanitizeSecretValues("hello world", {})).toBe("hello world");
+      expect(sanitizeSecretValues("hello world")).toBe("hello world");
+      expect(sanitizeSecretValues(null as unknown as string)).toBe("");
+    });
+
+    it("builds a safe display path without exposing real account ID", () => {
+      expect(buildSafeDisplayPath("/access/organizations")).toBe(
+        "/accounts/<account>/access/organizations",
+      );
+      expect(buildSafeDisplayPath("access/policies")).toBe(
+        "/accounts/<account>/access/policies",
+      );
+    });
+
+    it("formats API error responses and masks secrets in error body", () => {
+      const formatted = formatApiErrorResponse({
+        method: "POST",
+        accountPath: "/access/policies",
+        status: 400,
+        errors: [
+          { code: 1001, message: `Invalid account ${testAccount}` },
+          { code: 1002, message: `Invalid token ${testToken}` },
+        ],
+        account: testAccount,
+        token: testToken,
+      });
+
+      expect(formatted).toBe(
+        "POST /accounts/<account>/access/policies → 400 1001: Invalid account <account>; 1002: Invalid token <redacted>",
+      );
+      expect(formatted).not.toContain(testAccount);
+      expect(formatted).not.toContain(testToken);
+    });
+
+    it("formats fetch exceptions and masks secrets in exception message", () => {
+      const fetchError = new Error(
+        `fetch failed for https://api.cloudflare.com/client/v4/accounts/${testAccount}/access/organizations with bearer ${testToken}`,
+      );
+      const formatted = formatApiFetchError({
+        method: "GET",
+        accountPath: "/access/organizations",
+        error: fetchError,
+        account: testAccount,
+        token: testToken,
+      });
+
+      expect(formatted).toBe(
+        "GET /accounts/<account>/access/organizations failed: fetch failed for https://api.cloudflare.com/client/v4/accounts/<account>/access/organizations with bearer <redacted>",
+      );
+      expect(formatted).not.toContain(testAccount);
+      expect(formatted).not.toContain(testToken);
+    });
+  });
 });
+
