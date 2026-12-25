@@ -13,7 +13,7 @@ import {
 } from "./articles";
 import { appMode, publicSiteConfig, siteOrigin, type AppEnv, type PublicSiteConfig } from "./config";
 import { BRAND_MARK_SVG } from "./heroImageData";
-import { escapeHtml, page, type OpenGraphMeta, type PageLayout } from "./html";
+import { escapeHtml, page, type HtmlEnv, type OpenGraphMeta, type PageLayout } from "./html";
 import {
   LEGAL_REVISION_NOTICE,
   activeLegalNotice,
@@ -235,7 +235,7 @@ export function saasPage(
   body: string,
   status = 200,
   headers?: HeadersInit,
-  opts?: { wide?: boolean; layout?: PageLayout; description?: string; canonical?: string; og?: OpenGraphMeta; csp?: string },
+  opts?: { wide?: boolean; layout?: PageLayout; description?: string; canonical?: string; og?: OpenGraphMeta; csp?: string; env?: HtmlEnv },
 ): Response {
   return page(title, body, status, headers, {
     wide: opts?.wide,
@@ -246,6 +246,7 @@ export function saasPage(
     canonical: opts?.canonical,
     og: opts?.og,
     csp: opts?.csp,
+    env: opts?.env,
   });
 }
 
@@ -635,6 +636,7 @@ export function saasLanding(
         "Claude・ChatGPT などの AI から使う個人向け PFC 食事ログ MCP サーバー。普段使っている AI に食事の内容を送るだけで、品目と量の推定から栄養計算、日ごとの集計まで会話の中で完結します。",
       canonical: origin ? `${origin}/` : undefined,
       og: publicOg(origin, "/"),
+      env,
     },
   );
 }

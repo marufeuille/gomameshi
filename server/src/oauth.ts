@@ -31,8 +31,8 @@ import { ARTICLES, type PublishedArticle } from "./articles";
 import { mcpAccess } from "./billing";
 import { registerBillingRoutes } from "./billingRoutes";
 import { appMode, siteOrigin, type AppEnv } from "./config";
-import { BRAND_MARK_SVG, FAVICON_SVG, heroImageBytes } from "./heroImageData";
-import { escapeHtml, page, redirect } from "./html";
+import { BRAND_MARK_SVG, DEV_FAVICON_SVG, FAVICON_SVG, heroImageBytes } from "./heroImageData";
+import { escapeHtml, isDevEnvironment, page, redirect } from "./html";
 import { LEGAL_REVISION_NOTICE, type LegalRevisionNotice } from "./legalNotice";
 import { SCOPES } from "./mcp";
 import { registerPublicRoutes, saasFooter, saasLanding } from "./publicPages";
@@ -355,7 +355,7 @@ ${scopes.map((s) => `<input type="hidden" name="scope" value="${escapeHtml(s)}">
 </div>`,
     200,
     headers,
-    approver.footer ? { footer: approver.footer, layout: "narrow" } : { layout: "narrow" },
+    approver.footer ? { footer: approver.footer, layout: "narrow", env: c.env } : { layout: "narrow", env: c.env },
   );
 }
 
@@ -422,15 +422,16 @@ export function createAuthApp(
     );
   });
 
-  app.get("/favicon.svg", () =>
-    new Response(FAVICON_SVG, {
+  app.get("/favicon.svg", (c) => {
+    const dev = isDevEnvironment(c.env);
+    return new Response(dev ? DEV_FAVICON_SVG : FAVICON_SVG, {
       headers: {
         "content-type": "image/svg+xml; charset=utf-8",
-        "cache-control": "public, max-age=86400",
+        "cache-control": dev ? "public, max-age=300" : "public, max-age=86400",
         "x-content-type-options": "nosniff",
       },
-    }),
-  );
+    });
+  });
 
   app.get("/assets/hero.jpg", () =>
     new Response(heroImageBytes(), {
