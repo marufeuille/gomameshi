@@ -285,7 +285,10 @@ ${latestUpdate}
   ${contact}
 </section>
 <div class="danger-zone">
-  <form method="post" action="/auth/logout">${tokenField(csrf)}<button class="btn btn-soft deny">サインアウト</button></form>
+  <div>
+    <form method="post" action="/auth/logout">${tokenField(csrf)}<button class="btn btn-soft deny">サインアウト</button></form>
+    <p class="muted">他のブラウザや端末からもログアウトされます。</p>
+  </div>
   <a class="danger-link" href="/account/delete">退会してすべてのデータを削除する</a>
 </div>`,
       200,

@@ -89,11 +89,24 @@ export async function readSession(
   return { session: { idHash, account } };
 }
 
-/** Ends the request's session, if any. */
+/**
+ * Ends all sessions for the request's account, if any.
+ * Falls back to deleting the single session token when the session row
+ * cannot be resolved to a user_id.
+ */
 export async function destroySession(db: D1Database, req: Request): Promise<void> {
   const token = readCookie(req, SESSION_COOKIE);
   if (!token || token.length > 100) return;
-  await db.prepare("DELETE FROM sessions WHERE id_hash = ?").bind(await sha256Hex(token)).run();
+  const idHash = await sha256Hex(token);
+  const row = await db
+    .prepare("SELECT user_id FROM sessions WHERE id_hash = ?")
+    .bind(idHash)
+    .first<{ user_id: string }>();
+  if (row?.user_id) {
+    await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(row.user_id).run();
+  } else {
+    await db.prepare("DELETE FROM sessions WHERE id_hash = ?").bind(idHash).run();
+  }
 }
 
 // ---------------------------------------------------------------- CSRF

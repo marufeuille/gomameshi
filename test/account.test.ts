@@ -237,6 +237,15 @@ describe("account page", () => {
     expect(html).not.toContain("<b>My AI</b>");
   });
 
+  it("shows danger zone with sign-out notice and delete account link", async () => {
+    const user = await newUser();
+    const html = await (await get(user, "/account")).text();
+    expect(html).toContain('action="/auth/logout"');
+    expect(html).toContain("サインアウト");
+    expect(html).toContain("他のブラウザや端末からもログアウトされます。");
+    expect(html).toContain('href="/account/delete"');
+  });
+
   it("shows the connecting steps and MCP server URL", async () => {
     const user = await newUser();
     const html = await (await get(user, "/account")).text();

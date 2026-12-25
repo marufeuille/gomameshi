@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-25-2",
+    title: "サインアウト時に同一アカウントの全ブラウザセッションを終了するようにしました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "アカウント画面からサインアウトした際、使用中のブラウザだけでなく同一アカウントでログインしている他のブラウザや端末のセッションも終了するようにしました。あわせてアカウント画面に全端末からログアウトされる旨の案内を追加しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-25",
     title: "トップページのスマートフォン表示で会話例が最初に見えるようレイアウトを調整しました",
     scope: "saas",
