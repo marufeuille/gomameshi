@@ -164,6 +164,29 @@ describe("public pages in saas mode", () => {
     expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}/assets/hero.jpg">`);
   });
 
+  it("includes responsive rules and preserves accessibility structure for mobile hero and chat flow", async () => {
+    const res = await call("/");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    // Responsive styles for landing layout
+    expect(html).toContain("body.layout-landing .page-main");
+    expect(html).toContain(".hero {");
+    expect(html).toContain("display: contents;");
+    expect(html).toContain(".chat-wrap {");
+    expect(html).toContain(".hero-visual {");
+
+    // Accessibility and metadata
+    expect(html).toContain('alt="ごまめしのイラスト"');
+    expect(html).toContain('<h1 class="hero-h1">');
+    expect(html).toContain('<h2 class="section-heading">こんな風に話しかけてください</h2>');
+    expect(html).toContain('aria-label="AI との会話による食事記録の例"');
+
+    // OG / Twitter images remain hero.jpg
+    expect(html).toContain(`<meta property="og:image" content="${ORIGIN}/assets/hero.jpg">`);
+    expect(html).toContain(`<meta name="twitter:image" content="${ORIGIN}/assets/hero.jpg">`);
+  });
+
   it("keeps the landing page concise on client plans and leaves the account-loss warning to /terms", async () => {
     const html = await (await call("/")).text();
     expect(html).toContain("お使いの AI サービスのプランや仕様によります");
@@ -953,6 +976,7 @@ describe("articles page (/articles)", () => {
     expect(emptyHtml).toContain("まだ記事はありません。");
   });
 });
+
 
 
 
