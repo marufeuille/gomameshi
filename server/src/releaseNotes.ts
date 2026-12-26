@@ -51,6 +51,26 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26-6",
+    title: "食品検索の照合精度と汁物調味料の未申告時ガイダンスを改善しました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "fixed",
+        text: "カッコ内の状態語・調理語（ゆで・皮なし・皮つき等）が単独の照合キーになって無関係な食品が返る不具合を修正しました。",
+      },
+      {
+        kind: "improved",
+        text: "search_foods・resolve_foods で、調理語や部位・「肉」を含む表記（例: 鶏むね肉（皮なし・焼き）・豚肉 もも・鶏むね肉 ゆで）でも該当候補や基本食材が見つかるように照合とフォールバックを改善しました。",
+      },
+      {
+        kind: "improved",
+        text: "log_meal の確認レスポンスおよびツール説明で、つゆ・調味料が未申告・不明な場合は推測で追加せず seasoningStatus: \"unknown\" を選ぶよう案内を明確化しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-26-5",
     title: "食品候補に手作りと流通品が並んだ場合の確認誘導を追加しました",
     scope: "all",

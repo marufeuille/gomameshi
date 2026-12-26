@@ -1420,7 +1420,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         .boolean()
         .optional()
         .describe(
-          '麺類・汁物系の dish で、つゆ・しょうゆ・みそ等の汁系調味料を本当に使っておらず counted だけで全量だと確認済みの場合のみ true（未申告・不明なら seasoningStatus: "unknown" にする）',
+          '麺類・汁物系の dish で、本人が「つゆ・しょうゆ・みそ等の汁系調味料は使っていない」と明言し、counted だけで全量だと確認済みの場合のみ true（カレールウ等だけでつゆが未申告・不明なら true にせず seasoningStatus: "unknown" にする）',
         ),
       parts: z
         .array(dishPartSchema)
@@ -1440,7 +1440,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         [
           "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。確認が必要なときは1件も保存せず、確認レスポンス（saved: false, status: 'confirmation_required', reasons, howToResend）を返す。確認を通過した後の実行途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
           "パッケージのみで栄養成分表示（ラベル）が読めない市販品が含まれるときは、その品目は「ラベル確認待ち」で保留し、確定済みの残り品目だけ先に log_meal で記録する。",
-          "保存前の確認ルール: (1) dish では料理全体のつゆ・調味料の扱い（seasoningStatus: 'included'=使われたつゆ・調味料をすべて counted に含めた / 'none'=味の付いたつゆ・調味料を使っていない / 'unknown'=全部または一部が不明）が必須。麺類・汁物・煮物などで具材やルウ等だけ申告され、めんつゆ・しょうゆ・たれ等の有無や量が不明で counted に入れていないときは 'included' にせず 'unknown' にする。'unknown' のときは計算できた saltG を残しつつ meal / day の両方に hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning を返すので、食塩が少なく出ている可能性を本人に伝える。(2) 成分表の食材（食品番号 01xxx〜14xxx・17xxx。菓子類 15xxx・し好飲料類 16xxx・調理済み流通食品類 18xxx・利用者登録食品・recipe は除く）が2種類以上、別々の food で送られたときは separateFoods: true が無ければ呼び出し全体を1件も保存せず確認を返す（市販品が混在していても同様）。1つの料理なら dish にまとめ、別々に食べたなら separateFoods: true を付けて同じ内容で送り直す。(3) dish の counted 部品に味の無いだし汁（かつおだし・昆布だし等）が入っていると保存せず確認を返すので status: 'excluded' に直す。(4) 麺類・汁物系の dish で seasoningStatus: 'included' なのにつゆ・しょうゆ・みそ等の汁系調味料が counted に無いときは確認を返すので、counted に追加するか 'unknown' に直す（本当につゆ等の調味料無しなら seasoningConfirmed: true）。",
+          "保存前の確認ルール: (1) dish では料理全体のつゆ・調味料の扱い（seasoningStatus: 'included'=使われたつゆ・調味料をすべて counted に含めた / 'none'=味の付いたつゆ・調味料を使っていない / 'unknown'=全部または一部が不明）が必須。麺類・汁物・煮物などで具材やルウ等だけ申告され、めんつゆ・しょうゆ・たれ等の有無や量が不明で counted に入れていないときは 'included' にせず 'unknown' にする。'unknown' のときは計算できた saltG を残しつつ meal / day の両方に hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning を返すので、食塩が少なく出ている可能性を本人に伝える。(2) 成分表の食材（食品番号 01xxx〜14xxx・17xxx。菓子類 15xxx・し好飲料類 16xxx・調理済み流通食品類 18xxx・利用者登録食品・recipe は除く）が2種類以上、別々の food で送られたときは separateFoods: true が無ければ呼び出し全体を1件も保存せず確認を返す（市販品が混在していても同様）。1つの料理なら dish にまとめ、別々に食べたなら separateFoods: true を付けて同じ内容で送り直す。(3) dish の counted 部品に味の無いだし汁（かつおだし・昆布だし等）が入っていると保存せず確認を返すので status: 'excluded' に直す。(4) 麺類・汁物系の dish で seasoningStatus: 'included' なのにつゆ・しょうゆ・みそ等の汁系調味料が counted に無いときは確認を返す。未申告・不明なら推測で調味料を足さず 'unknown' に直して送り直す（本人がつゆ・調味料の量まで申告しているのに漏れた場合のみ counted に追加、本人が「つゆ無し」と明言した場合のみ seasoningConfirmed: true）。",
           "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal: kcal・PFC・saltG・saltMissingCount、不明なつゆ/調味料を含むときは hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。未対応・不明な部品や材料を含む記録がその日にあるときは day.hasIncomplete（true）と day.incompleteCount も入る。報告はこの値をそのまま使い、meal.saltMissingCount > 0 や missing > 0 のときは値が無い品目があること（件数）と推定値を含むことを添え、day.hasIncomplete が true のときは合計が不完全であること、hasUnknownSeasoning が true のときは食塩が少なく出ている可能性があることを添えて、1日だけで不足とは判断しない。",
           "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物や、竜田揚げ・照り焼き・炒め物など成分表にその調理法が無い一般料理は、料理単位の食品があれば food の1品で、無ければ別調理法で押し切らず dish で材料ごとのグラムと根拠を渡す（主材に加え衣・吸油分・めんつゆ/みそ/しょうゆ/ソース/ルウなど味の付いたつゆや調味料も counted に含める。味の無いだし・水だけが excluded）。材料構成や分量比に迷う場合のみ、食品メーカー公式・公的機関・国立健康・栄養研究所 FRDB・NHK・管理栄養士監修などの標準レシピを参照して比率の根拠にし、栄養計算は成分表からサーバーで行う。本人が残したと言った分は除く。手作りの同じ料理を繰り返し記録するなら、材料と分量を create_recipe で保存すると次から同じ前提で記録できる（本人に提案し、了承後に登録）。",
           "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
@@ -1553,9 +1553,9 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
                 '麺類・汁物系の dish に seasoningStatus: "included" が指定されていますが、counted 部品につゆ・しょうゆ・みそ・塩・スープの素・顆粒だし等が見当たりません（カレールウ等だけではつゆの塩分が抜けます）。',
             });
             howToResend.push(
-              'つゆ・調味料の全部または一部が未申告・不明なら seasoningStatus: "unknown" に変更して送り直す。',
-              "つゆ・調味料の量が分かっているなら counted に追加して送り直す。",
-              '本当につゆ等の調味料を使わず現在の counted だけで全量なら seasoningConfirmed: true を付けて送り直す（味の無いだし・水だけなら seasoningStatus: "none"）。',
+              '本人の申告につゆ・調味料の種類や量が含まれていない（未申告・不明）なら、推測で調味料を追加せず seasoningStatus: "unknown" に変更して送り直す。',
+              "本人がつゆ・しょうゆ・みそ等の量まで明示しているのに入れ忘れた場合のみ、その分を counted に追加して送り直す。",
+              '本人が「つゆ・調味料は使っていない」と明言しており現在の counted だけで全量の場合のみ seasoningConfirmed: true を付けて送り直す（カレールウ等だけの申告には使わない。味の無いだし・水だけなら seasoningStatus: "none"）。',
             );
           }
           if (needsSeparateConfirm) {

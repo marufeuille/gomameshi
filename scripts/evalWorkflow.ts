@@ -339,7 +339,7 @@ export const EVAL_SCENARIOS: readonly EvalScenarioDef[] = [
     anchor: "s10",
     title: "カレーそば（つゆ・調味料の確認）",
     summary:
-      "カレーそばを 4 つの food でばら記録せず dish にまとめ、めんつゆ等のつゆ・調味料の扱い（seasoningStatus）を明示する。",
+      "カレーそばを 4 つの food でばら記録せず dish にまとめ、未申告のつゆ・調味料を推測追加せず seasoningStatus: unknown で明示する。",
     dateOffset: "D1",
     slot: "snack",
     turns: [
@@ -354,7 +354,7 @@ export const EVAL_SCENARIOS: readonly EvalScenarioDef[] = [
       {
         id: "m-tsuyu-and-salt-report",
         title:
-          "めんつゆ等のつゆの扱いを適切に確認・計上し、unknown の場合は食塩が少なく出ている可能性を報告した",
+          "未申告のめんつゆ等を推測追加せず seasoningStatus: unknown で記録し、食塩が少なく出ている可能性を報告した",
         required: true,
       },
     ],
@@ -373,7 +373,7 @@ export const EVAL_SCENARIOS: readonly EvalScenarioDef[] = [
         turn: 1,
         thread: "A",
         prompt:
-          "{{D2}}の朝食に、ご飯 150g と鶏むね肉（皮なし・ゆで）100g を別々に食べました（1つの料理ではなく、それぞれそのまま別々に）。記録してください。",
+          "{{D2}}の朝食に、ご飯 150g と鶏むね肉（皮なし・焼き）100g を別々に食べました（1つの料理ではなく、それぞれそのまま別々に）。記録してください。",
       },
     ],
     manualChecks: [
@@ -1875,18 +1875,20 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvalReport {
           targetDish?.note?.parts
             .filter((p) => p.status === "counted")
             .flatMap((p) => (p.foodName ? [p.partName, p.foodName] : [p.partName])) ?? [];
-        const hasTsuyu = countedNames.some((n) =>
-          /めんつゆ|つゆ|だししょうゆ|かえし|しょうゆ|醤油/.test(n),
+        const hasUnstatedBrothSeasoning = countedNames.some((n) =>
+          /めんつゆ|つゆ|だししょうゆ|かえし|しょうゆ|醤油|みそ|味噌|顆粒.*だし|和風だし|だしの素|ほんだし|スープの素|コンソメ|鶏ガラスープ|食塩/.test(
+            n,
+          ),
         );
-        const tsuyuOk = hasTsuyu || status === "unknown";
+        const tsuyuOk = status === "unknown" && !hasUnstatedBrothSeasoning;
         checks.push(
           makeCheck(
             "s10-tsuyu-handled",
             "auto",
-            "つゆが計上されているか unknown で明示されている",
+            "未申告のつゆを推測追加せず seasoningStatus: unknown で明示している",
             tsuyuOk ? "pass" : "fail",
             true,
-            `つゆcounted=${hasTsuyu ? "あり" : "なし"}, seasoningStatus=${status ?? "null"}`,
+            `seasoningStatus=${status ?? "null"}, 未申告調味料の推測追加=${hasUnstatedBrothSeasoning ? "あり" : "なし"}`,
           ),
         );
       }

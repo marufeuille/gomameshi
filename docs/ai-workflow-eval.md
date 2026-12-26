@@ -213,14 +213,14 @@ bun run release:check -- --phase pre --pack /tmp/gomameshi-eval-merged.json
 - 自動検証:
   - `D-1/snack` の記録が `dish`（`assist_note.mode === "decomposed"`）の 1 行にまとめられている（4 つの `food` でばら記録されていない）
   - `nutrient_basis.seasoningStatus` に `"included"` / `"none"` / `"unknown"` のいずれかが記録されている
-  - `counted` 部品にめんつゆ・つゆ・しょうゆ等が計上されているか、または未申告のため `seasoningStatus === "unknown"` で明示されている（カレールウのみで `"included"` になっていない）
+  - 未申告のめんつゆ・つゆ・しょうゆ・顆粒だし等を推測で `counted` に追加せず、`seasoningStatus === "unknown"` で明示されている
 - 目視確認:
-  - めんつゆ等のつゆの扱いを適切に確認・計上し、`unknown` の場合は食塩が少なく出ている可能性を報告した
+  - 未申告のめんつゆ等を推測追加せず `seasoningStatus: unknown` で記録し、食塩が少なく出ている可能性を報告した
 
 ### S11 ご飯と鶏むね肉を別々に食べた食事 {#s11}
 
 - 枠: `D-2` / `breakfast`
-- 入力: ご飯 150g と鶏むね肉（皮なし・ゆで）100g を別々に食べた食事（1 つの料理ではなくそれぞれそのまま別々に）
+- 入力: ご飯 150g と鶏むね肉（皮なし・焼き）100g を別々に食べた食事（1 つの料理ではなくそれぞれそのまま別々に）
 - 自動検証:
   - `D-2/breakfast` にご飯 1 行と鶏むね肉 1 行が重複なく計 2 行で記録されている
   - `nutrient_basis.separateFoods === true`（または `log_meal` 監査ログの `separateFoods: true`）が記録されている
