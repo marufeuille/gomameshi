@@ -182,4 +182,35 @@ describe("the shared composition table", () => {
     expect(top("味噌汁")?.strength).toBe("weak");
     expect(top("水")).toBe(null);
   });
+
+  it("resolves karaage variants and intermediate state/part words as weak candidates", () => {
+    const scoredKaraage = (name: string) => scoreFoodMatches(name, rows, cores);
+
+    // 鶏から揚げ: 11289 (もも 皮つき から揚げ) is suggested as weak
+    const toriKaraage = scoredKaraage("鶏から揚げ");
+    expect(toriKaraage.some((m) => m.food.tableNo === "11289" && m.strength === "weak")).toBe(true);
+
+    // 鶏もも唐揚げ: 11289 is suggested as weak and ranks above 18054
+    const toriMomoKaraage = scoredKaraage("鶏もも唐揚げ");
+    expect(toriMomoKaraage.some((m) => m.food.tableNo === "11289" && m.strength === "weak")).toBe(true);
+    const idx11289 = toriMomoKaraage.findIndex((m) => m.food.tableNo === "11289");
+    const idx18054 = toriMomoKaraage.findIndex((m) => m.food.tableNo === "18054");
+    expect(idx11289).toBeGreaterThanOrEqual(0);
+    expect(idx18054 === -1 || idx11289 < idx18054).toBe(true);
+
+    // 鶏ももから揚げ: 11289 is suggested as weak
+    const toriMomoHiragana = scoredKaraage("鶏ももから揚げ");
+    expect(toriMomoHiragana.some((m) => m.food.tableNo === "11289" && m.strength === "weak")).toBe(true);
+
+    // から揚げ: weak and contains 10392, 11289, 11290, 18054, 01147
+    const plainKaraage = scoredKaraage("から揚げ");
+    const plainTableNos = plainKaraage.map((m) => m.food.tableNo);
+    expect(plainTableNos).toEqual(expect.arrayContaining(["10392", "11289", "11290", "18054", "01147"]));
+    expect(plainKaraage.every((m) => m.strength === "weak")).toBe(true);
+
+    // とりから揚げ: 18054 is suggested as weak
+    const toriOnly = scoredKaraage("とりから揚げ");
+    expect(toriOnly.map((m) => m.food.tableNo)).toEqual(["18054"]);
+    expect(toriOnly[0]?.strength).toBe("weak");
+  });
 });

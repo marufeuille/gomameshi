@@ -103,6 +103,7 @@ const PREP_MARKERS = [
   "塩ざけ",
   "いくら",
   "すじこ",
+  "から揚げ",
 ];
 
 /**
@@ -153,6 +154,101 @@ function isStateRemainder(rest: string): boolean {
     r = r.slice(w.length);
   }
   return true;
+}
+
+/**
+ * Intermediate state and part words that may be sandwiched between the
+ * head ingredient and preparation method in a table entry:
+ * にわとり もも 皮つき から揚げ.
+ */
+const INTERMEDIATE_WORDS = [
+  "皮下脂肪なし",
+  "かたロース",
+  "手羽さき",
+  "手羽もと",
+  "そともも",
+  "淡色辛みそ",
+  "赤色辛みそ",
+  "脂身つき",
+  "脂身なし",
+  "皮つき",
+  "皮なし",
+  "骨付き",
+  "骨なし",
+  "甘みそ",
+  "普通酒",
+  "結球葉",
+  "りん茎",
+  "ささみ",
+  "ロース",
+  "根茎",
+  "塊茎",
+  "まさば",
+  "全卵",
+  "軟白",
+  "果実",
+  "手羽",
+  "もも",
+  "むね",
+  "かた",
+  "ばら",
+  "ヒレ",
+  "ゆで",
+  "焼き",
+  "蒸し",
+  "生",
+  "乾",
+  "根",
+  "葉",
+  "茎",
+  "皮",
+];
+
+function isIntermediateRemainder(rest: string): boolean {
+  let r = rest;
+  while (r.length > 0) {
+    const w = INTERMEDIATE_WORDS.find((s) => r.startsWith(s));
+    if (!w) return false;
+    r = r.slice(w.length);
+  }
+  return true;
+}
+
+const COOKING_METHODS = [
+  "から揚げ",
+  "素揚げ",
+  "油いため",
+  "電子レンジ調理",
+  "ロースト",
+  "ソテー",
+  "フライ",
+  "天ぷら",
+  "とんかつ",
+  "焼き",
+  "ゆで",
+  "蒸し",
+  "揚げ",
+  "水煮",
+];
+
+function isSandwichedMatch(v: string, foodCore: string): boolean {
+  for (const method of COOKING_METHODS) {
+    if (v.length > method.length + 1 && v.endsWith(method)) {
+      const head = v.slice(0, v.length - method.length);
+      if (
+        head.length >= 2 &&
+        foodCore.length > v.length &&
+        foodCore.startsWith(head) &&
+        foodCore.endsWith(method)
+      ) {
+        const middle = foodCore.slice(head.length, foodCore.length - method.length);
+        if (middle.length > 0 && isIntermediateRemainder(middle)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -218,6 +314,9 @@ const INGREDIENT_ALIASES: Array<[string, string]> = [
   ["あじ", "まあじ"],
   ["さば", "まさば"],
   ["いわし", "まいわし"],
+  // Common cooking styles for resolve_foods
+  ["唐揚げ", "から揚げ"],
+  ["空揚げ", "から揚げ"],
 ];
 
 /**
@@ -361,6 +460,7 @@ function scoreForCore(
     )
       tier = 1;
     else if (v.length >= 2 && foodCore.includes(v)) tier = 2;
+    else if (v.length >= 4 && isSandwichedMatch(v, foodCore)) tier = 2;
     else if (v.length >= 2 && v.includes(foodCore) && foodCore.length >= 2)
       tier = 3;
     if (tier == null) continue;
@@ -369,7 +469,10 @@ function scoreForCore(
     // a whole tier: a tier-1 hit with a prep word （うどん ゆで, the
     // canonical form) still beats a tier-2 hit without one.
     const prepPenalty = PREP_MARKERS_FOLDED.some(
-      (fm) => foodCore.includes(fm) && !q.rawFolded.includes(fm),
+      (fm) =>
+        foodCore.includes(fm) &&
+        !q.rawFolded.includes(fm) &&
+        !v.includes(fm),
     )
       ? 500
       : 0;
