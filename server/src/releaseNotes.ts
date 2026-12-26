@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26-2",
+    title: "MCP の共通ルールに画像生成代用の禁止と根拠回答順を追加しました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "食品や料理の見た目を画像生成で代用せず資料が無いときは無いと伝えること、量や根拠を問われた際は前置きを省き結論・食品と数値・次の手の順で答えること、本人が示した前提を根拠なく変えないルールを MCP サーバーの指示に追加しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-26",
     title: "log_meal の保存前確認とラベル未確認時の記録手順を改善しました",
     scope: "all",
