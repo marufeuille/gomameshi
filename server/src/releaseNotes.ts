@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26",
+    title: "トップページと OGP のイラストをお正月仕様（お雑煮）に切り替えました",
+    scope: "saas",
+    announce: false,
+    items: [
+      {
+        kind: "changed",
+        text: "年末年始のお正月期間に合わせて、トップページのヒーロー画像および SNS シェア時のプレビュー画像（OGP）を「お雑煮（お餅2個）」のイラストへ切り替えました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-25-4",
     title: "トップページと OGP のイラストを「ざっくり申告」が伝わるデザインに刷新しました",
     scope: "saas",

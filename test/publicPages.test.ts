@@ -247,7 +247,7 @@ describe("public pages in saas mode", () => {
     expect(favicon.headers.get("x-content-type-options")).toBe("nosniff");
     expect(await favicon.text()).toContain("<svg");
 
-    expect(ACTIVE_HERO_VARIANT).toBe("default");
+    expect(ACTIVE_HERO_VARIANT).toBe("newyear");
 
     const variantBytes = new Map<string, Uint8Array>();
     for (const [variant, meta] of Object.entries(HERO_VARIANTS)) {
