@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26-4",
+    title: "食品の候補に八訂食品群と流通品の前提タグを追加しました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "resolve_foods・search_foods・get_foods で、成分表の食品に八訂の食品群（foodGroup: code と name）を返し、18群（調理済み流通食品類）には市販・業務用調理済み食品の値を示す前提タグ（dataBasis: \"流通品\"）を返すようにしました。また、resolve_foods の候補に成分表の食品番号（tableNo）を追加しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-26-3",
     title: "食品の表記ゆれと途中の状態語を挟む食品名の照合を改善しました",
     scope: "all",

@@ -15,6 +15,8 @@ import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm"
 import * as schema from "./schema";
 import {
   FoodCatalog,
+  catalogFoodDataBasis,
+  catalogFoodGroup,
   isCatalogFoodId,
   type CatalogFood,
   type FoodRow,
@@ -269,6 +271,11 @@ type BlendBasis = z.infer<typeof blendOut>;
 const aiSourceKindEnum = z.enum(["official", "similar"]);
 type AiSourceKind = z.infer<typeof aiSourceKindEnum>;
 
+const foodGroupOut = z.object({
+  code: z.string(),
+  name: z.string(),
+});
+
 const foodOut = z.object({
   id: z.number(),
   name: z.string(),
@@ -291,6 +298,8 @@ const foodOut = z.object({
   sourceUrl: z.string().nullable(),
   sourceKind: aiSourceKindEnum.nullable(),
   tableNo: z.string().nullable(),
+  foodGroup: foodGroupOut.optional(),
+  dataBasis: z.string().optional(),
   defaultAmount: z.number(),
   defaultUnit: z.string(),
   unitGrams: z.number().nullable(),
@@ -302,6 +311,8 @@ const foodOut = z.object({
 });
 
 function toFoodOut(row: FoodRow): z.infer<typeof foodOut> {
+  const group = catalogFoodGroup(row);
+  const dataBasis = catalogFoodDataBasis(row);
   return {
     id: row.id,
     name: row.name,
@@ -321,6 +332,8 @@ function toFoodOut(row: FoodRow): z.infer<typeof foodOut> {
     sourceUrl: row.sourceUrl,
     sourceKind: row.sourceKind,
     tableNo: row.tableNo,
+    ...(group ? { foodGroup: group } : {}),
+    ...(dataBasis ? { dataBasis } : {}),
     defaultAmount: row.defaultAmount,
     defaultUnit: row.defaultUnit,
     unitGrams: row.unitGrams,
@@ -2396,6 +2409,9 @@ const resolvedFoodOut = z.object({
   fatG: z.number(),
   carbsG: z.number(),
   saltG: z.number().nullable(),
+  tableNo: z.string().optional(),
+  foodGroup: foodGroupOut.optional(),
+  dataBasis: z.string().optional(),
   defaultAmount: z.number(),
   defaultUnit: z.string(),
   unitGrams: z.number().nullable(),
@@ -2403,6 +2419,8 @@ const resolvedFoodOut = z.object({
 });
 
 function toResolvedFood(row: FoodRow): Omit<z.infer<typeof resolvedFoodOut>, "match"> {
+  const group = catalogFoodGroup(row);
+  const dataBasis = catalogFoodDataBasis(row);
   return {
     id: row.id,
     name: row.name,
@@ -2413,6 +2431,9 @@ function toResolvedFood(row: FoodRow): Omit<z.infer<typeof resolvedFoodOut>, "ma
     fatG: row.fatG,
     carbsG: row.carbsG,
     saltG: row.saltG,
+    ...(row.tableNo ? { tableNo: row.tableNo } : {}),
+    ...(group ? { foodGroup: group } : {}),
+    ...(dataBasis ? { dataBasis } : {}),
     defaultAmount: row.defaultAmount,
     defaultUnit: row.defaultUnit,
     unitGrams: row.unitGrams,

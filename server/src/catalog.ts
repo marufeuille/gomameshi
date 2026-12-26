@@ -39,6 +39,68 @@ export function isCatalogFoodId(id: number): boolean {
   return id >= CATALOG_ID_MIN;
 }
 
+export interface CatalogFoodGroup {
+  code: string;
+  name: string;
+}
+
+/**
+ * Standard composition table (八訂) 18 food groups.
+ */
+export const CATALOG_FOOD_GROUPS: Readonly<Record<string, string>> = {
+  "01": "穀類",
+  "02": "いも及びでん粉類",
+  "03": "砂糖及び甘味類",
+  "04": "豆類",
+  "05": "種実類",
+  "06": "野菜類",
+  "07": "果実類",
+  "08": "きのこ類",
+  "09": "藻類",
+  "10": "魚介類",
+  "11": "肉類",
+  "12": "卵類",
+  "13": "乳類",
+  "14": "油脂類",
+  "15": "菓子類",
+  "16": "し好飲料類",
+  "17": "調味料及び香辛料類",
+  "18": "調理済み流通食品類",
+} as const;
+
+export const CATALOG_DISTRIBUTION_DATA_BASIS = "流通品";
+
+/**
+ * Returns the food group for a composition table food, or null for user-registered
+ * foods (id <= USER_FOOD_ID_MAX), non-catalog datasets, or invalid table numbers.
+ */
+export function catalogFoodGroup(
+  food: { id?: number | null; tableNo?: string | null } | null | undefined,
+): CatalogFoodGroup | null {
+  if (!food) return null;
+  if (food.id != null && !isCatalogFoodId(food.id)) {
+    return null;
+  }
+  const tableNo = food.tableNo ?? (food.id != null ? FoodCatalog.getById(food.id)?.tableNo : null);
+  if (!tableNo || !/^\d{5}$/.test(tableNo)) {
+    return null;
+  }
+  const code = tableNo.slice(0, 2);
+  const name = CATALOG_FOOD_GROUPS[code];
+  if (!name) return null;
+  return { code, name };
+}
+
+/**
+ * Returns the data basis tag for group 18 (調理済み流通食品類), or null otherwise.
+ */
+export function catalogFoodDataBasis(
+  food: { id?: number | null; tableNo?: string | null } | null | undefined,
+): string | null {
+  const group = catalogFoodGroup(food);
+  return group?.code === "18" ? CATALOG_DISTRIBUTION_DATA_BASIS : null;
+}
+
 /**
  * Whether a food ID belongs to a composition-table ingredient group
  * (MEXT 2023 groups 01xxx–14xxx and 17xxx; excludes 15xxx 菓子類,
