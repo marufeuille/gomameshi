@@ -883,6 +883,78 @@ describe("OAuth + MCP", () => {
     expect(tooMany.isError).toBe(true);
   });
 
+  it("attaches tableNo, foodGroup, and dataBasis to resolve_foods, search_foods, and get_foods while omitting missing keys", async () => {
+    type Candidate = {
+      id: number;
+      name: string;
+      tableNo?: string;
+      foodGroup?: { code: string; name: string };
+      dataBasis?: string;
+    };
+    // 1. resolve_foods for から揚げ
+    const res = await tool<{
+      results: Array<{ name: string; candidates: Candidate[] }>;
+    }>(token, "resolve_foods", {
+      names: ["から揚げ"],
+      limit: 10,
+    });
+    expect(res.isError).toBe(false);
+    const karaage = res.data.results[0]!;
+    expect(karaage.name).toBe("から揚げ");
+
+    // 11289: 若どり もも 皮つき から揚げ -> group 11 肉類, NO dataBasis
+    const c11289 = karaage.candidates.find((c) => c.tableNo === "11289");
+    expect(c11289).toBeDefined();
+    expect(c11289!.foodGroup).toEqual({ code: "11", name: "肉類" });
+    expect("dataBasis" in c11289!).toBe(false);
+
+    // 18054: 和風料理 とりから揚げ -> group 18 調理済み流通食品類, dataBasis "流通品"
+    const c18054 = karaage.candidates.find((c) => c.tableNo === "18054");
+    expect(c18054).toBeDefined();
+    expect(c18054!.foodGroup).toEqual({ code: "18", name: "調理済み流通食品類" });
+    expect(c18054!.dataBasis).toBe("流通品");
+
+    // 2. User-registered food should NOT have foodGroup or dataBasis in resolve_foods
+    const userFoodRes = await tool<{
+      results: Array<{ name: string; candidates: Candidate[] }>;
+    }>(token, "resolve_foods", {
+      names: ["いつものプロテイン"],
+      limit: 1,
+    });
+    const proteinCandidate = userFoodRes.data.results[0]!.candidates[0]!;
+    expect(proteinCandidate.id).toBeLessThanOrEqual(999_999);
+    expect("foodGroup" in proteinCandidate).toBe(false);
+    expect("dataBasis" in proteinCandidate).toBe(false);
+    expect("tableNo" in proteinCandidate).toBe(false);
+
+    // 3. search_foods and get_foods carry foodGroup and dataBasis for catalog foods, and omit them for user foods
+    const searchRes = await tool<{
+      foods: Candidate[];
+    }>(token, "search_foods", {
+      query: "とりから揚げ",
+      limit: 5,
+    });
+    const found18054 = searchRes.data.foods.find((f) => f.tableNo === "18054");
+    expect(found18054).toBeDefined();
+    expect(found18054!.foodGroup).toEqual({ code: "18", name: "調理済み流通食品類" });
+    expect(found18054!.dataBasis).toBe("流通品");
+
+    const getRes = await tool<{
+      foods: Candidate[];
+    }>(token, "get_foods", {
+      ids: [1018054, proteinCandidate.id],
+    });
+    const get18054 = getRes.data.foods.find((f) => f.id === 1018054);
+    expect(get18054).toBeDefined();
+    expect(get18054!.foodGroup).toEqual({ code: "18", name: "調理済み流通食品類" });
+    expect(get18054!.dataBasis).toBe("流通品");
+
+    const getUserFood = getRes.data.foods.find((f) => f.id === proteinCandidate.id);
+    expect(getUserFood).toBeDefined();
+    expect("foodGroup" in getUserFood!).toBe(false);
+    expect("dataBasis" in getUserFood!).toBe(false);
+  });
+
   it("search_foods folds kana and ranks the closest name first", async () => {
     const found = await tool<{ foods: Array<{ name: string }>; total: number }>(token, "search_foods", {
       query: "玉ねぎ",

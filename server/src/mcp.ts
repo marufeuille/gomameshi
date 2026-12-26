@@ -902,7 +902,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食品マスタの検索",
       description: [
-        "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前で探す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）を吸収し、名前に近い順、同じ近さならよく使う順。記録する品目の対応づけには resolve_foods を使う。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。",
+        "食品マスタ（共有の日本食品標準成分表の全食品＋この利用者が登録した市販品など）を名前で探す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）を吸収し、名前に近い順、同じ近さならよく使う順。記録する品目の対応づけには resolve_foods を使う。source で出どころを絞り（table が成分表）、offset と limit（既定20・最大100）でページ送りする。total は該当件数。成分表の食品（id が 1000000 以上）は読み取り専用。成分表の食品には食品群（foodGroup: code と name）が付き、18群（調理済み流通食品類）には流通品（市販・業務用の調理済み食品の値）を示す dataBasis が付きます（値の無いキーは省略）。",
         NUTRIENT_OMISSION_NOTE,
         "estimatedNutrients と blend.parts の栄養素も nutrients で選んだ項目だけ返す。",
       ].join("\n"),
@@ -932,7 +932,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "品名をまとめてマスタに対応づける",
       description:
-        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。weak または none を含むときは対応方針の hint を返す。候補には記録に使う基準値と既定の単位が付く。saltG が空（null）のときは返さない（キーが無い＝不明であり 0 ではない）。",
+        "1食分の品名（最大30）をまとめて食品マスタに対応づけ、品名ごとに候補（既定5件・最大10件）を一致の強さつきで返す。表記ゆれ（ひらがな・カタカナ・漢字・よくある別名）は吸収する。match: exact（品名がその食品そのもの）／close（その食品に「生」「皮つき」などの状態語が付いただけ）／weak（それ以外のゆるい一致や、調理済み・加工品）／none（候補なし）。weak または none を含むときは対応方針の hint を返す。候補には記録に使う基準値と既定の単位、成分表の食品番号（tableNo）と食品群（foodGroup: code と name）が付き、18群（調理済み流通食品類）には流通品（市販・業務用の調理済み食品の値）を示す dataBasis が付きます（値の無いキーは省略）。saltG が空（null）のときは返さない（キーが無い＝不明であり 0 ではない）。",
       inputSchema: Actions.resolveFoods.request,
       annotations: readOnly,
     },
@@ -979,7 +979,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食品を id で取得",
       description: [
-        "食品マスタを id で取得する（最大100件）。削除済みの食品も deletedAt 付きで返す。",
+        "食品マスタを id で取得する（最大100件）。削除済みの食品も deletedAt 付きで返す。成分表の食品には食品群（foodGroup: code と name）が付き、18群（調理済み流通食品類）には流通品（市販・業務用の調理済み食品の値）を示す dataBasis が付きます（値の無いキーは省略）。",
         NUTRIENT_OMISSION_NOTE,
         "estimatedNutrients と blend.parts の栄養素も nutrients で選んだ項目だけ返す。",
       ].join("\n"),
