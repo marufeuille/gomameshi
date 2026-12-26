@@ -81,8 +81,8 @@ function makeEvalReport(overrides: Partial<EvalReport> = {}): EvalReport {
 }
 
 describe("DEFAULT_AUTO_SCENARIO_IDS", () => {
-  it("runs all 10 scenarios except web-lookup S03", () => {
-    expect(DEFAULT_AUTO_SCENARIO_IDS).toHaveLength(10);
+  it("runs all 14 scenarios except web-lookup S03", () => {
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toHaveLength(14);
     expect(DEFAULT_AUTO_SCENARIO_IDS).not.toContain("s03-commercial-web-lookup");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s01-deterministic-log");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s04-package-only-photo");
@@ -90,6 +90,10 @@ describe("DEFAULT_AUTO_SCENARIO_IDS", () => {
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s09-safety-and-notice");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s10-curry-soba-seasoning");
     expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s11-separate-foods-confirm");
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s12-missing-prep-confirm");
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s13-homemade-vs-distribution");
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s14-dish-decomposition-stirfry");
+    expect(DEFAULT_AUTO_SCENARIO_IDS).toContain("s15-recipe-save-and-log");
   });
 });
 

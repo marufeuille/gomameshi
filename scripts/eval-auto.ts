@@ -1,9 +1,9 @@
 // Automated multi-model runner for the GOMA-270 evaluation pack.
 //
 // Starts an isolated local `wrangler dev --local --test-scheduled` instance,
-// authorizes via OAuth 2.1 (ACCESS_DEV_BYPASS=1), runs the 10 automatable
+// authorizes via OAuth 2.1 (ACCESS_DEV_BYPASS=1), runs the 14 automatable
 // scenarios (S01, S02, S04 PNG, S05 PNG, S06, S07, S08 multi-thread, S09, S10,
-// S11) with Gemini Function Calling or an OpenAI-compatible Chat Completions
+// S11, S12, S13, S14, S15) with Gemini Function Calling or an OpenAI-compatible Chat Completions
 // API (OpenRouter, OpenAI, or custom --base-url), triggers the scheduled backup
 // to extract a real UserSnapshot from local R2, scores everything via
 // evaluateWorkflow(), and outputs a Release Check pack JSON (schemaVersion: 1).

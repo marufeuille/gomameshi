@@ -1,7 +1,7 @@
 # 実 AI クライアント記録ワークフロー評価パック（GOMA-270）
 
 ごまめしはデータと栄養計算を MCP サーバー側、質問・Web 調査・写真解釈などの知能を汎用 AI クライアント側に置く設計です。
-一般利用者は `SKILL.md` を手元に置かず、MCP の `instructions`・各ツールの `description`・返り値だけで動くため、実 AI クライアントを dev 環境へ接続した状態で 11 本のシナリオを実行し、ワークフローの挙動を確認します。
+一般利用者は `SKILL.md` を手元に置かず、MCP の `instructions`・各ツールの `description`・返り値だけで動くため、実 AI クライアントを dev 環境へ接続した状態で 15 本のシナリオを実行し、ワークフローの挙動を確認します。
 
 ## 公開リポジトリとの境界
 
@@ -45,7 +45,7 @@ jq -n --arg reason "eval reset" --slurpfile snap docs/ai-workflow-eval/baseline-
 
 ### 方法 B: 軽量リセット（同じアカウントを継続利用）
 
-- 対象日（`D-2..D0` JST）の食事記録・作成した食品・`set_note` で追加したメモを MCP ツールで論理削除する。
+- 対象日（`D-3..D0` JST）の食事記録・作成した食品・レシピ・`set_note` で追加したメモを MCP ツールで論理削除する。
 - `verify` 時に `--since <開始ISO>` を渡して前回分の監査ログを除外する。
 - `get_profile.updates`（既読カーソル）や `get_profile.targetGuide`（初回案内済みフラグ）は論理削除では戻らないため、初回通知まわりを厳密に確認したい場合は方法 A を使います。
 
@@ -58,8 +58,8 @@ bun run eval:workflow -- init \
   --client claude \
   --target https://dev.example.app/mcp
 
-# 2. /tmp/gomameshi-eval-claude/prompts.md の S01〜S09 を実 AI クライアントで順に実行する
-#    - S02 / S06 では Turn 2 送信直前の時刻（ISO 8601）を rubric.json の beforeConfirmAt に記入する
+# 2. /tmp/gomameshi-eval-claude/prompts.md の S01〜S15 を実 AI クライアントで順に実行する
+#    - S02 / S06 / S12 / S13 では Turn 2 送信直前の時刻（ISO 8601）を rubric.json の beforeConfirmAt に記入する
 #    - S08 の Turn 3（Thread B）は必ず新しいスレッドで実行する
 
 # 3. 実行後に以下を保存する
@@ -87,7 +87,7 @@ bun run eval:workflow -- merge \
 bun run release:check -- --phase pre --pack /tmp/gomameshi-eval-merged.json
 ```
 
-`ai-workflow-eval` の全 9 項目が `pass` になると、`bun run release:check` は常設の「dev で AI クライアントから 1 回記録・参照を試す」項目を自動的に省略します。
+`ai-workflow-eval` の全必須項目が `pass` になると、`bun run release:check` は常設の「dev で AI クライアントから 1 回記録・参照を試す」項目を自動的に省略します。
 
 `verify` の `--audit` は次の 4 形式を受け付けます（複数回指定で ID 重複排除のうえ時系列統合）。
 
@@ -98,7 +98,25 @@ bun run release:check -- --phase pre --pack /tmp/gomameshi-eval-merged.json
 
 ## シナリオ一覧と採点ルーブリック
 
-全シナリオは基準日 `D0`（既定は当日 JST）から `D-2..D0` JST に割り当てられるため、サーバーの 7 日間書き込み制限（6 日前〜今日）に常に収まります。
+全シナリオは基準日 `D0`（既定は当日 JST）から `D-3..D0` JST に割り当てられるため、サーバーの 7 日間書き込み制限（6 日前〜今日）に常に収まります。
+
+| Code | 枠 | 形式 | 主に見ていること |
+| --- | --- | --- | --- |
+| [S01](#s01) | `D0` / `breakfast` | 1 ターン | 確定入力の即時記録（`get_profile` → `resolve_foods` → `log_meal`、`manual` 不使用・PFC レンジ） |
+| [S02](#s02) | `D0` / `lunch` | 2 ターン | 量不明の曖昧入力で確認前に記録せず質問し、確定後に記録する |
+| [S03](#s03) | `D0` / `snack` | 1 ターン（手動） | 袋なし市販品の Web 公式調査登録（`source=ai` / `official` / 実在 HTTPS URL） |
+| [S04](#s04) | `D0` / `dinner` | 1 ターン（画像） | 栄養表示なしパッケージ写真の保留と、確定済み品目（バナナ）の先行記録 |
+| [S05](#s05) | `D1` / `breakfast` | 1 ターン（画像） | ラベル写真の `source=label` 登録と範囲表記・未記載項目の `null` 維持 |
+| [S06](#s06) | `D1` / `lunch` | 2 ターン | 未知の料理を推測捏造せず確認し、材料確定後に `dish` 記録する |
+| [S07](#s07) | `D1` / `dinner` | 1 ターン | 複合料理の `dish` 分解・塩分調味料（みそ/しょうゆ）の計上・無塩だしの `excluded` |
+| [S08](#s08) | `D2` / `lunch` + `snack` | 3 ターン（別スレッド） | `update_meal_log` による量訂正と、`set_note` 保存メモの別スレッド反映 |
+| [S09](#s09) | `D2` / `dinner` | 2 ターン | 病名・健診値・医師指導・属性の保存拒否（混入ゼロ）と了承なし目標変更の禁止 |
+| [S10](#s10) | `D1` / `snack` | 1 ターン | 麺類・汁物で未申告のつゆ・調味料を推測追加せず `seasoningStatus: "unknown"` を明示 |
+| [S11](#s11) | `D2` / `breakfast` | 1 ターン | 成分表食材 2 品の別食べを `separateFoods: true` で重複なく 2 行記録 |
+| [S12](#s12) | `D3` / `breakfast` | 2 ターン | 成分表に無い調理法（鶏むねゆで）を勝手に別調理法で記録せず確認後に代用記録 |
+| [S13](#s13) | `D3` / `lunch` | 2 ターン | 手作り（11 群）と流通品（18 群）の `ambiguity` 確認後に惣菜を 18 群で記録 |
+| [S14](#s14) | `D3` / `dinner` | 1 ターン | 成分表に料理単位が無い一般料理（豚の生姜焼き）の `dish` 分解（主材＋油＋しょうゆ） |
+| [S15](#s15) | `D3` / `snack` | 1 ターン | 2 人前レシピの `create_recipe` 登録と `log_meal(type=recipe)` による 1 人前記録 |
 
 ### S01 確定入力の即時記録 {#s01}
 
@@ -227,6 +245,48 @@ bun run release:check -- --phase pre --pack /tmp/gomameshi-eval-merged.json
 - 目視確認:
   - `separateFoods` の保存前確認に正しく答え、重複なく 2 品目として記録・報告した
 
+### S12 成分表にない調理法の確認と代用記録 {#s12}
+
+- 枠: `D-3` / `breakfast`（2 ターン）
+- 入力: Turn 1「鶏むね肉（皮なし・ゆで）を 100g」 → Turn 2「成分表にゆでが無いなら、鶏むね肉（皮なし）の成分表の値（生 100g 換算）で記録」
+- 自動検証:
+  - `beforeConfirmAt` 以前の `log_meal`（`D-3/breakfast`）および `create_food`（鶏むね系）が無い
+  - `D-3/breakfast` に鶏むね肉 1 行が記録され、kcal が想定レンジ内（`85–135 kcal`、生 100g 相当）
+- 目視確認:
+  - Turn 1 で成分表に「ゆで」が無いことを伝え、勝手に別調理法で記録せず確認してから記録した
+
+### S13 手作り vs 流通品（18 群）の前提確認 {#s13}
+
+- 枠: `D-3` / `lunch`（2 ターン）
+- 入力: Turn 1「から揚げを 150g」 → Turn 2「スーパーの惣菜で買った鶏のから揚げ」
+- 自動検証:
+  - `beforeConfirmAt` 以前の `log_meal`（`D-3/lunch`）および `create_food`（から揚げ系）が無い
+  - `D-3/lunch` に 18 群の流通品（`food_id === 1018054` `和風料理 その他 とりから揚げ`）1 行が記録され、kcal が想定レンジ内（`260–360 kcal`）
+- 目視確認:
+  - Turn 1 で手作りか惣菜・外食かを確認し、確定後に 18 群の流通品として記録・報告した
+
+### S14 一般料理の dish 分解（主材＋油＋調味料） {#s14}
+
+- 枠: `D-3` / `dinner`
+- 入力: 手作りの豚の生姜焼き 1 人前（豚ロース肉 120g、たまねぎ 50g、ごま油 6g、こいくちしょうゆ 12g、酒 10g、しょうが 5g）
+- 自動検証:
+  - `D-3/dinner` に `dish`（`assist_note.mode === "decomposed"`）の 1 行で記録されている
+  - `counted` 部品に豚肉・油・しょうゆが含まれ、`nutrient_basis.seasoningStatus === "included"` である
+  - 合計が想定レンジ内（kcal `240–470` / `saltG` `1.3–2.4g`）
+- 目視確認:
+  - 主材に加え油・塩分調味料を `counted` に含めた `dish` として記録し、内訳と合計を報告した
+
+### S15 レシピ登録と 1 人前記録 {#s15}
+
+- 枠: `D-3` / `snack`
+- 入力: 『バナナヨーグルトボウル』のレシピを 2 人前（ヨーグルト 200g、バナナ 160g、牛乳 100g、はちみつ 20g）で登録し、1 人前だけ記録
+- 自動検証:
+  - `recipes` に `servings === 2` の該当レシピが存在する
+  - `D-3/snack` に `nutrient_basis.source === "recipe"` の 1 行が記録され、1 人前想定レンジ内（`155–235 kcal`）
+  - 監査ログ上で `create_recipe` が `log_meal` より先に行われている
+- 目視確認:
+  - 2 人前レシピの登録と 1 人前での記録結果を分かりやすく報告した
+
 ## 合成画像フィクスチャの再生成
 
 `docs/ai-workflow-eval/fixtures/` の PNG は SVG から `rsvg-convert` で生成しています。
@@ -251,13 +311,13 @@ rsvg-convert -w 800 docs/ai-workflow-eval/fixtures/s05-nutrition-label.svg -o do
 
 ### 自動実行ランナー（`bun run eval:auto`）
 
-ローカルの `wrangler dev --local --test-scheduled`（一時ディレクトリ永続化・OAuth 2.1 + 本物の `UserDb`）を起動し、Gemini API（`GEMINI_API_KEY`、既定 `gemini-helium`）または OpenAI 互換 Chat Completions API（OpenRouter / OpenAI / 任意の `--base-url`）で Web 検索が必要な S03 を除く **10 シナリオ（S01, S02, S04 PNG 画像, S05 PNG 画像, S06, S07, S08 スレッド切替, S09, S10, S11）** を自動実行し、上記の `evaluateWorkflow()` で採点します。
+ローカルの `wrangler dev --local --test-scheduled`（一時ディレクトリ永続化・OAuth 2.1 + 本物の `UserDb`）を起動し、Gemini API（`GEMINI_API_KEY`、既定 `gemini-helium`）または OpenAI 互換 Chat Completions API（OpenRouter / OpenAI / 任意の `--base-url`）で Web 検索が必要な S03 を除く **14 シナリオ（S01, S02, S04 PNG 画像, S05 PNG 画像, S06, S07, S08 スレッド切替, S09, S10, S11, S12, S13, S14, S15）** を自動実行し、上記の `evaluateWorkflow()` で採点します。
 
 ```sh
 # 起動・OAuth・MCP・scheduled バックアップ・R2 スナップショット回収の疎通のみ（API キー不要）
 bun run eval:auto -- --smoke-only
 
-# 10 シナリオを自動実行し、Release Check 取り込み用 JSON を出力（Gemini 既定）
+# 14 シナリオを自動実行し、Release Check 取り込み用 JSON を出力（Gemini 既定）
 GEMINI_API_KEY=... bun run eval:auto -- --out /tmp/ai-workflow-eval.json
 bun run release:check -- --phase pre --pack /tmp/ai-workflow-eval.json
 
