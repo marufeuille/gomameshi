@@ -621,32 +621,16 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     return (date: string) => activeNutrientTargets(entries, date);
   }
 
-  /**
-   * What a meal report needs, computed here so no AI does the arithmetic
-   * （GitHub #21): this meal's total, the day's total, the day's target and
-   * what is left of it (negative when over). Target fields are null when
-   * unset; nutrient target fields are omitted when no nutrient targets apply.
-   */
-  async function mealReport(
-    date: string,
-    entries: Array<{
-      kcal: number;
-      proteinG: number;
-      fatG: number;
-      carbsG: number;
-      saltG: number | null;
-      basis: { seasoningStatus?: "included" | "none" | "unknown" } | null;
-    }>,
-  ) {
-    const [{ summaries }, targetFor, nutrientTargetFor] = await Promise.all([
-      call("getDailySummaries", { startDate: date, endDate: date }),
-      loadTargetResolver(),
-      loadNutrientTargetResolver(),
-    ]);
-    const day = summaries[0]!;
-    const target = targetFor(date);
-    const nutrientTargets = nutrientTargetFor(date);
-    const nutrientKeys = Object.keys(nutrientTargets) as NutrientTargetKey[];
+  type MealEntryLike = {
+    kcal: number;
+    proteinG: number;
+    fatG: number;
+    carbsG: number;
+    saltG: number | null;
+    basis?: { seasoningStatus?: "included" | "none" | "unknown" | null } | null;
+  };
+
+  function computeMealTotal(entries: readonly MealEntryLike[]) {
     const sum = (k: keyof Pfc) => entries.reduce((n, e) => n + (e[k] ?? 0), 0);
     const saltEntries = entries.filter((e) => e.saltG != null);
     const mealSaltG =
@@ -657,6 +641,33 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     const mealUnknownSeasoningCount = entries.filter(
       (e) => e.basis?.seasoningStatus === "unknown",
     ).length;
+    return {
+      kcal: Math.round(sum("kcal")),
+      proteinG: round(sum("proteinG"), 1),
+      fatG: round(sum("fatG"), 1),
+      carbsG: round(sum("carbsG"), 1),
+      saltG: mealSaltG,
+      saltMissingCount,
+      ...(mealUnknownSeasoningCount > 0
+        ? {
+            hasUnknownSeasoning: true,
+            unknownSeasoningCount: mealUnknownSeasoningCount,
+            seasoningWarning: `つゆ・調味料が不明な料理が ${mealUnknownSeasoningCount} 件あるため、食塩が少なく出ている可能性があります。`,
+          }
+        : {}),
+    };
+  }
+
+  async function dayReport(date: string) {
+    const [{ summaries }, targetFor, nutrientTargetFor] = await Promise.all([
+      call("getDailySummaries", { startDate: date, endDate: date }),
+      loadTargetResolver(),
+      loadNutrientTargetResolver(),
+    ]);
+    const day = summaries[0]!;
+    const target = targetFor(date);
+    const nutrientTargets = nutrientTargetFor(date);
+    const nutrientKeys = Object.keys(nutrientTargets) as NutrientTargetKey[];
     const left = (t: number | null | undefined, eaten: number, digits: number) =>
       t == null ? null : round(t - eaten, digits);
     const nutrientRemaining: Partial<
@@ -686,49 +697,71 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       };
     }
     return {
-      meal: {
-        kcal: Math.round(sum("kcal")),
-        proteinG: round(sum("proteinG"), 1),
-        fatG: round(sum("fatG"), 1),
-        carbsG: round(sum("carbsG"), 1),
-        saltG: mealSaltG,
-        saltMissingCount,
-        ...(mealUnknownSeasoningCount > 0
-          ? {
-              hasUnknownSeasoning: true,
-              unknownSeasoningCount: mealUnknownSeasoningCount,
-              seasoningWarning: `つゆ・調味料が不明な料理が ${mealUnknownSeasoningCount} 件あるため、食塩が少なく出ている可能性があります。`,
-            }
-          : {}),
-      },
-      day: {
-        date,
-        kcal: day.kcal,
-        proteinG: day.proteinG,
-        fatG: day.fatG,
-        carbsG: day.carbsG,
-        saltG: day.saltG,
-        ...(day.hasIncomplete
-          ? { hasIncomplete: true, incompleteCount: day.incompleteCount }
-          : {}),
-        ...(day.hasUnknownSeasoning
-          ? {
-              hasUnknownSeasoning: true,
-              unknownSeasoningCount: day.unknownSeasoningCount,
-              ...(day.seasoningWarning ? { seasoningWarning: day.seasoningWarning } : {}),
-            }
-          : {}),
-        target,
-        remaining: target
-          ? {
-              kcal: left(target.kcal, day.kcal, 0),
-              proteinG: left(target.proteinG, day.proteinG, 1),
-              fatG: left(target.fatG, day.fatG, 1),
-              carbsG: left(target.carbsG, day.carbsG, 1),
-            }
-          : null,
-        ...(nutrientKeys.length > 0 ? { nutrientTargets, nutrientRemaining } : {}),
-      },
+      date,
+      kcal: day.kcal,
+      proteinG: day.proteinG,
+      fatG: day.fatG,
+      carbsG: day.carbsG,
+      saltG: day.saltG,
+      ...(day.hasIncomplete
+        ? { hasIncomplete: true, incompleteCount: day.incompleteCount }
+        : {}),
+      ...(day.hasUnknownSeasoning
+        ? {
+            hasUnknownSeasoning: true,
+            unknownSeasoningCount: day.unknownSeasoningCount,
+            ...(day.seasoningWarning ? { seasoningWarning: day.seasoningWarning } : {}),
+          }
+        : {}),
+      target,
+      remaining: target
+        ? {
+            kcal: left(target.kcal, day.kcal, 0),
+            proteinG: left(target.proteinG, day.proteinG, 1),
+            fatG: left(target.fatG, day.fatG, 1),
+            carbsG: left(target.carbsG, day.carbsG, 1),
+          }
+        : null,
+      ...(nutrientKeys.length > 0 ? { nutrientTargets, nutrientRemaining } : {}),
+    };
+  }
+
+  async function mealTotalForSlot(
+    date: string,
+    slot: "breakfast" | "lunch" | "dinner" | "snack",
+  ) {
+    const { entries } = await call("listMealLogsInRange", {
+      startDate: date,
+      endDate: date,
+      slot,
+    });
+    return computeMealTotal(entries);
+  }
+
+  async function mealReportForSlot(
+    date: string,
+    slot: "breakfast" | "lunch" | "dinner" | "snack",
+  ) {
+    const [meal, day] = await Promise.all([
+      mealTotalForSlot(date, slot),
+      dayReport(date),
+    ]);
+    return { meal, day };
+  }
+
+  /**
+   * What a meal report needs, computed here so no AI does the arithmetic
+   * （GitHub #21): this meal's total, the day's total, the day's target and
+   * what is left of it (negative when over). Target fields are null when
+   * unset; nutrient target fields are omitted when no nutrient targets apply.
+   */
+  async function mealReport(
+    date: string,
+    entries: readonly MealEntryLike[],
+  ) {
+    return {
+      meal: computeMealTotal(entries),
+      day: await dayReport(date),
     };
   }
 
@@ -1667,7 +1700,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食事記録を修正",
       description:
-        "記録1件の日付・食事枠・量・外食フラグ・分解を直す。食品そのものの変更や food ↔ dish の切替はできないため、delete_meal_log ＋ log_meal で差し替える。量を変えると、その記録の栄養値（と分解の量）を新旧の量の比で計算し直す（記録したときの基準を保つ）。decomposition を渡すと、食品の記録の分解を置き換え、食品に無い値を埋め直す（量は直したあとの食べた量に対して書く。直した分解は、次に同じ食品を記録するときに引き継がれる）。修正前も修正後も6日前〜今日の記録だけ。",
+        "記録1件の日付・食事枠・量・外食フラグ・分解を直す。食品そのものの変更や food ↔ dish の切替はできないため、delete_meal_log ＋ log_meal で差し替える。量を変えると、その記録の栄養値（と分解の量）を新旧の量の比で計算し直す（記録したときの基準を保つ）。decomposition を渡すと、食品の記録の分解を置き換え、食品に無い値を埋め直す（量は直したあとの食べた量に対して書く。直した分解は、次に同じ食品を記録するときに引き継がれる）。修正前も修正後も6日前〜今日の記録だけ。結果の meal・day をそのまま使って報告する。",
       inputSchema: Actions.updateMealLog.request,
       annotations: changing,
     },
@@ -1680,7 +1713,21 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         const result = await call("updateMealLog", args);
         const isWithin = isWithinCorrectionWindow(row.createdAt.getTime(), clock());
         recordSignal("meal_correction", isWithin ? "update_30m" : "update_after_30m");
-        return { result, targetId: args.id };
+        const extra = canRead
+          ? await (async () => {
+              const [{ meal, day }, previousDay] = await Promise.all([
+                mealReportForSlot(result.entry.date, result.entry.slot),
+                result.before.date !== result.entry.date
+                  ? dayReport(result.before.date)
+                  : Promise.resolve(undefined),
+              ]);
+              return { meal, day, ...(previousDay ? { previousDay } : {}) };
+            })()
+          : {};
+        return {
+          result: { ...result, ...extra },
+          targetId: args.id,
+        };
       });
     },
   );
@@ -1689,7 +1736,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     "delete_meal_log",
     {
       title: "食事記録を削除",
-      description: "記録1件を論理削除する（6日前〜今日の記録だけ）。合計からは除かれる。",
+      description:
+        "記録1件を論理削除する（6日前〜今日の記録だけ）。合計からは除かれる。結果の meal・day をそのまま使って報告する。",
       inputSchema: z.object({ id: z.number().int().positive() }),
       annotations: changing,
     },
@@ -1700,7 +1748,11 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         await call("deleteMealLog", args);
         const isWithin = isWithinCorrectionWindow(row.createdAt.getTime(), clock());
         recordSignal("meal_correction", isWithin ? "delete_30m" : "delete_after_30m");
-        return { result: { ok: true, deleted: row }, targetId: args.id };
+        const extra = canRead ? await mealReportForSlot(row.date, row.slot) : {};
+        return {
+          result: { ok: true, deleted: row, ...extra },
+          targetId: args.id,
+        };
       }),
   );
 

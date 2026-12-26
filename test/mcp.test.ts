@@ -4132,3 +4132,304 @@ describe("suggest_related_foods and consumption pace guidance (GOMA-328)", () =>
     expect(match!.per100g.vitaminCMg).toBe(20000);
   });
 });
+
+describe("update_meal_log and delete_meal_log meal and day reports (GOMA-338)", () => {
+  async function callTool<T = Record<string, unknown>>(
+    userName: string,
+    name: string,
+    args: unknown,
+    scopes: string[] = ["read", "write"],
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "goma338-test",
+          audience: "https://test.example/mcp",
+          scope: scopes,
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const json = res.headers.get("content-type")?.includes("text/event-stream")
+        ? body
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+            .find((m) => "result" in m || "error" in m)
+        : (JSON.parse(body) as Record<string, unknown>);
+      const r = json as {
+        result?: { content: Array<{ text: string }>; isError?: boolean };
+        error?: { message: string };
+      };
+      if (r.error) {
+        return { isError: true, text: r.error.message, data: null };
+      }
+      const text = r.result!.content[0]!.text;
+      return {
+        isError: r.result!.isError === true,
+        text,
+        data: (r.result!.isError ? null : JSON.parse(text)) as T | null,
+      };
+    });
+  }
+
+  interface MealSummary {
+    kcal: number;
+    proteinG: number;
+    fatG: number;
+    carbsG: number;
+    saltG: number | null;
+    saltMissingCount: number;
+  }
+
+  interface DaySummaryReport {
+    date: string;
+    kcal: number;
+    proteinG: number;
+    fatG: number;
+    carbsG: number;
+    saltG: number | null;
+    target: { kcal: number; proteinG: number; fatG: number; carbsG: number } | null;
+    remaining: { kcal: number; proteinG: number; fatG: number; carbsG: number } | null;
+  }
+
+  it("calculates meal total across all entries and day remaining in update_meal_log", async () => {
+    const user = `goma338-multi-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    await callTool(user, "set_target", {
+      effectiveDate: today,
+      kcal: 2000,
+      proteinG: 100,
+      fatG: 60,
+      carbsG: 250,
+    });
+
+    const customFood = await callTool<{ id: number }>(user, "create_food", {
+      name: "鶏から揚げテスト",
+      basisType: "serving",
+      basisLabel: "1個",
+      kcal: 290,
+      proteinG: 13,
+      fatG: 24,
+      carbsG: 5,
+      saltG: 1.5,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "個",
+    });
+    expect(customFood.isError, customFood.text).toBe(false);
+
+    const logged = await callTool<{ entries: Array<{ id: number; kcal: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        { type: "food", foodId: RICE_ID, quantity: 100, unit: "g" },
+        { type: "food", foodId: customFood.data!.id, quantity: 1, unit: "個" },
+      ],
+    });
+    expect(logged.isError, logged.text).toBe(false);
+    expect(logged.data!.entries).toHaveLength(2);
+    const riceId = logged.data!.entries[0]!.id;
+
+    // Update rice from 100g to 200g (156 kcal -> 312 kcal)
+    const updated = await callTool<{
+      entry: { quantity: number; kcal: number };
+      meal: MealSummary;
+      day: DaySummaryReport;
+      previousDay?: DaySummaryReport;
+    }>(user, "update_meal_log", {
+      id: riceId,
+      quantity: 200,
+    });
+    expect(updated.isError, updated.text).toBe(false);
+    expect(updated.data!.entry.quantity).toBe(200);
+    expect(updated.data!.entry.kcal).toBe(312);
+
+    // Meal total should be 312 (rice 200g) + 290 (karaage) = 602 kcal
+    expect(updated.data!.meal.kcal).toBe(602);
+    expect(updated.data!.meal.saltG).toBe(1.5);
+
+    // Day total and remaining
+    expect(updated.data!.day.date).toBe(today);
+    expect(updated.data!.day.kcal).toBe(602);
+    expect(updated.data!.day.remaining).toEqual({
+      kcal: 2000 - 602,
+      proteinG: 100 - updated.data!.day.proteinG,
+      fatG: 60 - updated.data!.day.fatG,
+      carbsG: 250 - updated.data!.day.carbsG,
+    });
+    expect(updated.data!.previousDay).toBeUndefined();
+  });
+
+  it("returns previousDay when update_meal_log moves entry to a different date", async () => {
+    const user = `goma338-move-date-${crypto.randomUUID()}`;
+    const today = todayJst();
+    const yesterday = shift(today, -1);
+
+    await callTool(user, "set_target", {
+      effectiveDate: yesterday,
+      kcal: 2200,
+      proteinG: 110,
+      fatG: 70,
+      carbsG: 280,
+    });
+
+    const loggedLunch = await callTool<{ entries: Array<{ id: number; kcal: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 100, unit: "g" }],
+    });
+    const loggedDinner = await callTool<{ entries: Array<{ id: number; kcal: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    const dinnerId = loggedDinner.data!.entries[0]!.id;
+
+    // Move dinner from today to yesterday lunch
+    const moved = await callTool<{
+      entry: { date: string; slot: string; kcal: number };
+      meal: MealSummary;
+      day: DaySummaryReport;
+      previousDay: DaySummaryReport;
+    }>(user, "update_meal_log", {
+      id: dinnerId,
+      date: yesterday,
+      slot: "lunch",
+    });
+    expect(moved.isError, moved.text).toBe(false);
+    expect(moved.data!.entry.date).toBe(yesterday);
+    expect(moved.data!.entry.slot).toBe("lunch");
+
+    // day is for yesterday
+    expect(moved.data!.day.date).toBe(yesterday);
+    expect(moved.data!.day.kcal).toBe(moved.data!.entry.kcal);
+    expect(moved.data!.meal.kcal).toBe(moved.data!.entry.kcal);
+
+    // previousDay is for today, now only has lunch entry
+    expect(moved.data!.previousDay).toBeDefined();
+    expect(moved.data!.previousDay.date).toBe(today);
+    expect(moved.data!.previousDay.kcal).toBe(loggedLunch.data!.entries[0]!.kcal);
+  });
+
+  it("returns post-deletion meal and day in delete_meal_log", async () => {
+    const user = `goma338-delete-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    const customFood = await callTool<{ id: number }>(user, "create_food", {
+      name: "スープテスト",
+      basisType: "serving",
+      basisLabel: "1杯",
+      kcal: 80,
+      proteinG: 3,
+      fatG: 2,
+      carbsG: 10,
+      saltG: 1.2,
+      source: "manual",
+      defaultAmount: 1,
+      defaultUnit: "杯",
+    });
+
+    const logged = await callTool<{ entries: Array<{ id: number; kcal: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        { type: "food", foodId: RICE_ID, quantity: 100, unit: "g" },
+        { type: "food", foodId: customFood.data!.id, quantity: 1, unit: "杯" },
+      ],
+    });
+    const [riceEntry, soupEntry] = logged.data!.entries;
+
+    // Delete soup
+    const delSoup = await callTool<{
+      ok: boolean;
+      deleted: { id: number };
+      meal: MealSummary;
+      day: DaySummaryReport;
+    }>(user, "delete_meal_log", { id: soupEntry!.id });
+    expect(delSoup.isError, delSoup.text).toBe(false);
+    expect(delSoup.data!.ok).toBe(true);
+    expect(delSoup.data!.deleted.id).toBe(soupEntry!.id);
+    expect(delSoup.data!.meal.kcal).toBe(riceEntry!.kcal);
+    expect(delSoup.data!.meal.saltG).toBe(0);
+    expect(delSoup.data!.day.kcal).toBe(riceEntry!.kcal);
+
+    // Delete rice (last item in dinner)
+    const delRice = await callTool<{
+      ok: boolean;
+      deleted: { id: number };
+      meal: MealSummary;
+      day: DaySummaryReport;
+    }>(user, "delete_meal_log", { id: riceEntry!.id });
+    expect(delRice.isError, delRice.text).toBe(false);
+    expect(delRice.data!.ok).toBe(true);
+    expect(delRice.data!.meal.kcal).toBe(0);
+    expect(delRice.data!.meal.saltG).toBeNull();
+    expect(delRice.data!.day.kcal).toBe(0);
+  });
+
+  it("does not return meal, day, or previousDay under write-only OAuth grant", async () => {
+    const user = `goma338-write-only-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    const logged = await callTool<{ entries: Array<{ id: number }> }>(
+      user,
+      "log_meal",
+      {
+        date: today,
+        slot: "dinner",
+        items: [{ type: "food", foodId: RICE_ID, quantity: 100, unit: "g" }],
+      },
+      ["read", "write"],
+    );
+    const logId = logged.data!.entries[0]!.id;
+
+    // update_meal_log with write-only scope
+    const writeUpdate = await callTool<{ ok: boolean; id: number }>(
+      user,
+      "update_meal_log",
+      { id: logId, date: shift(today, -1), quantity: 150 },
+      ["write"],
+    );
+    expect(writeUpdate.isError, writeUpdate.text).toBe(false);
+    expect(writeUpdate.data).toEqual({ ok: true, id: logId });
+    expect(writeUpdate.text).not.toContain("meal");
+    expect(writeUpdate.text).not.toContain("previousDay");
+
+    // delete_meal_log with write-only scope
+    const writeDelete = await callTool<{ ok: boolean; id: number }>(
+      user,
+      "delete_meal_log",
+      { id: logId },
+      ["write"],
+    );
+    expect(writeDelete.isError, writeDelete.text).toBe(false);
+    expect(writeDelete.data).toEqual({ ok: true, id: logId });
+    expect(writeDelete.text).not.toContain("meal");
+    expect(writeDelete.text).not.toContain("day");
+  });
+});
+

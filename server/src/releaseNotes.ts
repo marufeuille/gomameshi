@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26-7",
+    title: "食事記録の修正・削除結果に食事の合計と1日の累計・残りを追加しました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "update_meal_log および delete_meal_log の結果に、変更後の食事枠の合計（meal）とその日の累計・残り（day）を追加しました。日付を変更した場合は変更前の日の集計（previousDay）も返します。",
+      },
+    ],
+  },
+  {
     id: "2026-12-26-6",
     title: "食品検索の照合精度と汁物調味料の未申告時ガイダンスを改善しました",
     scope: "all",
