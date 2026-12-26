@@ -6,7 +6,7 @@ export type HeroVariant = "default" | "newyear";
  * Currently active hero / Open Graph illustration variant.
  * Flip between `"default"` and `"newyear"` for seasonal switching.
  */
-export const ACTIVE_HERO_VARIANT: HeroVariant = "default";
+export const ACTIVE_HERO_VARIANT: HeroVariant = "newyear";
 
 export interface HeroVariantMeta {
   readonly path: `/assets/hero-${HeroVariant}.jpg`;
