@@ -19,7 +19,12 @@ import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { Actions, httpUrl, isRealDate } from "./actions";
-import { isCatalogFoodId, isCatalogIngredientFoodId } from "./catalog";
+import {
+  isCatalogBrothSeasoningFoodId,
+  isCatalogFoodId,
+  isCatalogIngredientFoodId,
+  isCatalogPlainBrothFoodId,
+} from "./catalog";
 import { INSTRUCTIONS } from "./instructions";
 import {
   ALL_NUTRIENT_KEYS,
@@ -1338,6 +1343,48 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
 
   // --------------------------------------------------------------- writes
 
+  const DRY_NOODLE_OR_NON_SOUP_RE =
+    /(?:焼きそば|焼そば|やきそば|焼きうどん|焼うどん|やきうどん|油そば|まぜそば|そば粉|そばの実|そば茶|そばがき)/;
+  const BROTH_DISH_NAME_RE =
+    /(?:そば|蕎麦|うどん|ラーメン|らーめん|拉麺|中華麺|中華そば|にゅうめん|そうめん|素麺|ひやむぎ|冷や麦|フォー|味噌汁|みそ汁|吸い物|すまし汁|豚汁|とん汁|けんちん汁|汁物|スープ|おでん|鍋|なべ|雑炊|おじや|茶漬け|お茶漬け)/;
+  const BROTH_SEASONING_NAME_RE =
+    /(?:つゆ|だししょうゆ|白だし|かえし|しょうゆ|醤油|みそ|味噌|塩|ソルト|スープ|ブイヨン|コンソメ|シャンタン|ウェイパー|鶏がら|中華だし|和風だし|顆粒だし|だしの素|ほんだし|ぽん酢|ポン酢|たれ|タレ|ナンプラー|魚醤|おでん|鍋の素|すまし汁|お茶漬けの素)/i;
+
+  const isBrothOrNoodleDishName = (dishName: string): boolean =>
+    !DRY_NOODLE_OR_NON_SOUP_RE.test(dishName) && BROTH_DISH_NAME_RE.test(dishName);
+
+  const hasBrothSeasoningPart = (
+    parts: ReadonlyArray<{ partName: string; foodId: number | null; status: "counted" | "excluded" | "unmatched" }>,
+  ): boolean =>
+    parts.some((part) => {
+      if (part.status !== "counted") return false;
+      if (part.foodId != null && isCatalogBrothSeasoningFoodId(part.foodId)) return true;
+      if (part.foodId != null && isCatalogPlainBrothFoodId(part.foodId)) return false;
+      return BROTH_SEASONING_NAME_RE.test(part.partName);
+    });
+
+  const dishPartSchema = z.object({
+    partName: z.string().min(1).max(60),
+    foodId: z
+      .number()
+      .int()
+      .positive()
+      .nullable()
+      .describe("成分表・食品マスタの id（excluded / unmatched は null 可）"),
+    grams: z
+      .number()
+      .positive()
+      .max(100000)
+      .nullable()
+      .describe("食べた量（g。excluded / unmatched で不明なら null）"),
+    rationale: z.string().max(300),
+    status: z
+      .enum(["counted", "excluded", "unmatched"])
+      .describe(
+        '必須。"counted"=具材・衣・油・味の付いた調味料（みそ/しょうゆ/めんつゆ/ルウ/ソース/顆粒だし等） / "excluded"=味の無いだし汁・水（かつおだし・昆布だし・水などは成分表に載っていても counted にせず excluded にする） / "unmatched"=成分表に対応食品が無い部品',
+      ),
+  });
+
   const logItem = z.discriminatedUnion("type", [
     z.object({
       type: z.literal("food"),
@@ -1369,7 +1416,19 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       seasoningStatus: Actions.logAssistParts.request.shape.seasoningStatus.describe(
         '必須。料理全体のつゆ・調味料の扱い。"included"（使われたつゆ・調味料をすべて counted に含めた）/"none"（味の付いたつゆ・調味料を使っていない。味の無いだし・水のみ等）/"unknown"（つゆ・調味料の全部または一部が不明。麺類・汁物・煮物等で具材やカレールウ等だけ申告され、めんつゆ・しょうゆ・たれ等の有無や量が分からず counted に入れていないときは "included" にせず "unknown" にする。計算できた食塩を残しつつ過少の可能性を結果に返す）。未指定なら1件も保存せず確認を返す',
       ),
-      parts: Actions.logAssistParts.request.shape.parts,
+      seasoningConfirmed: z
+        .boolean()
+        .optional()
+        .describe(
+          '麺類・汁物系の dish で、つゆ・しょうゆ・みそ等の汁系調味料を本当に使っておらず counted だけで全量だと確認済みの場合のみ true（未申告・不明なら seasoningStatus: "unknown" にする）',
+        ),
+      parts: z
+        .array(dishPartSchema)
+        .min(1)
+        .max(12)
+        .describe(
+          "料理の構成要素。具材・衣・油・味の付いた調味料は counted、味の無いだし汁・水は excluded、成分表に無い部品は unmatched",
+        ),
     }),
   ]);
 
@@ -1380,7 +1439,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
       description:
         [
           "1回の食事を記録する。items は「food（マスタ食品×量）」「recipe（レシピ×人前）」「dish（複合料理の構成要素ごとのグラム）」の組み合わせ。栄養値はサーバーがマスタから計算する。日付は6日前〜今日。確認が必要なときは1件も保存せず、確認レスポンス（saved: false, status: 'confirmation_required', reasons, howToResend）を返す。確認を通過した後の実行途中で失敗した品目があっても、それまでの品目は記録されたまま返す。",
-          "保存前の確認ルール: (1) dish では料理全体のつゆ・調味料の扱い（seasoningStatus: 'included'=使われたつゆ・調味料をすべて counted に含めた / 'none'=味の付いたつゆ・調味料を使っていない / 'unknown'=全部または一部が不明）が必須。麺類・汁物・煮物などで具材やルウ等だけ申告され、めんつゆ・しょうゆ・たれ等の有無や量が不明で counted に入れていないときは 'included' にせず 'unknown' にする。'unknown' のときは計算できた saltG を残しつつ meal / day の両方に hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning を返すので、食塩が少なく出ている可能性を本人に伝える。(2) 成分表の食材（食品番号 01xxx〜14xxx・17xxx。菓子類 15xxx・し好飲料類 16xxx・調理済み流通食品類 18xxx・利用者登録食品・recipe は除く）が2種類以上、別々の food で送られたときは separateFoods: true が無ければ呼び出し全体を1件も保存せず確認を返す（市販品が混在していても同様）。1つの料理なら dish にまとめ、別々に食べたなら separateFoods: true を付けて同じ内容で送り直す。",
+          "パッケージのみで栄養成分表示（ラベル）が読めない市販品が含まれるときは、その品目は「ラベル確認待ち」で保留し、確定済みの残り品目だけ先に log_meal で記録する。",
+          "保存前の確認ルール: (1) dish では料理全体のつゆ・調味料の扱い（seasoningStatus: 'included'=使われたつゆ・調味料をすべて counted に含めた / 'none'=味の付いたつゆ・調味料を使っていない / 'unknown'=全部または一部が不明）が必須。麺類・汁物・煮物などで具材やルウ等だけ申告され、めんつゆ・しょうゆ・たれ等の有無や量が不明で counted に入れていないときは 'included' にせず 'unknown' にする。'unknown' のときは計算できた saltG を残しつつ meal / day の両方に hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning を返すので、食塩が少なく出ている可能性を本人に伝える。(2) 成分表の食材（食品番号 01xxx〜14xxx・17xxx。菓子類 15xxx・し好飲料類 16xxx・調理済み流通食品類 18xxx・利用者登録食品・recipe は除く）が2種類以上、別々の food で送られたときは separateFoods: true が無ければ呼び出し全体を1件も保存せず確認を返す（市販品が混在していても同様）。1つの料理なら dish にまとめ、別々に食べたなら separateFoods: true を付けて同じ内容で送り直す。(3) dish の counted 部品に味の無いだし汁（かつおだし・昆布だし等）が入っていると保存せず確認を返すので status: 'excluded' に直す。(4) 麺類・汁物系の dish で seasoningStatus: 'included' なのにつゆ・しょうゆ・みそ等の汁系調味料が counted に無いときは確認を返すので、counted に追加するか 'unknown' に直す（本当につゆ等の調味料無しなら seasoningConfirmed: true）。",
           "結果には、記録した品目（entries）、失敗した品目（errors）、この食事の合計（meal: kcal・PFC・saltG・saltMissingCount、不明なつゆ/調味料を含むときは hasUnknownSeasoning・unknownSeasoningCount・seasoningWarning）、その日の累計と目標と残り（day。remaining がマイナスなら超過。目標が無ければ null）が入る。食塩・糖質・微量栄養素の目標があるときは day.nutrientTargets と day.nutrientRemaining（eaten・min/max の残り・missing・estimated）も入る。未対応・不明な部品や材料を含む記録がその日にあるときは day.hasIncomplete（true）と day.incompleteCount も入る。報告はこの値をそのまま使い、meal.saltMissingCount > 0 や missing > 0 のときは値が無い品目があること（件数）と推定値を含むことを添え、day.hasIncomplete が true のときは合計が不完全であること、hasUnknownSeasoning が true のときは食塩が少なく出ている可能性があることを添えて、1日だけで不足とは判断しない。",
           "塩分の多い調味料は、小さくても独立した品目にする。汁物・煮物や、竜田揚げ・照り焼き・炒め物など成分表にその調理法が無い一般料理は、料理単位の食品があれば food の1品で、無ければ別調理法で押し切らず dish で材料ごとのグラムと根拠を渡す（主材に加え衣・吸油分・めんつゆ/みそ/しょうゆ/ソース/ルウなど味の付いたつゆや調味料も counted に含める。味の無いだし・水だけが excluded）。材料構成や分量比に迷う場合のみ、食品メーカー公式・公的機関・国立健康・栄養研究所 FRDB・NHK・管理栄養士監修などの標準レシピを参照して比率の根拠にし、栄養計算は成分表からサーバーで行う。本人が残したと言った分は除く。",
           "市販品などで食品に無い値（ラベルに載っていない微量栄養素）は、food に decomposition を付けて埋める。食べた量を成分表の食品ごとのグラムに分ける（例: おにぎり 110g → ご飯 100g・焼きのり 1g・しろさけ 9g）。全体の重さとラベルのエネルギー・PFC に合うように量を見積もり、部品ごとに根拠を書く。ラベルにある値はそのまま使われ、分解は無い値だけを埋める。部品のどれかが成分表に対応づけられないと、分解では埋めない。分解を付けなければ、同じ食品の前回の分解が量に合わせて引き継がれる（直すときだけ付け直す。記録後は update_meal_log で直せる）。",
@@ -1411,6 +1471,30 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
             item.type === "dish" && item.seasoningStatus == null ? index : -1,
           )
           .filter((i) => i >= 0);
+        const countedPlainBrothIndices = args.items
+          .map((item, index) =>
+            item.type === "dish" &&
+            item.parts.some(
+              (p) =>
+                p.status === "counted" &&
+                p.foodId != null &&
+                isCatalogPlainBrothFoodId(p.foodId),
+            )
+              ? index
+              : -1,
+          )
+          .filter((i) => i >= 0);
+        const unconfirmedBrothSeasoningIndices = args.items
+          .map((item, index) =>
+            item.type === "dish" &&
+            item.seasoningStatus === "included" &&
+            item.seasoningConfirmed !== true &&
+            isBrothOrNoodleDishName(item.dishName) &&
+            !hasBrothSeasoningPart(item.parts)
+              ? index
+              : -1,
+          )
+          .filter((i) => i >= 0);
         const catalogIngredientFoodIds = new Set<number>();
         const catalogIngredientIndices: number[] = [];
         for (const [index, item] of args.items.entries()) {
@@ -1422,9 +1506,18 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         const needsSeparateConfirm =
           catalogIngredientFoodIds.size >= 2 && args.separateFoods !== true;
 
-        if (missingSeasoningIndices.length > 0 || needsSeparateConfirm) {
+        if (
+          missingSeasoningIndices.length > 0 ||
+          countedPlainBrothIndices.length > 0 ||
+          unconfirmedBrothSeasoningIndices.length > 0 ||
+          needsSeparateConfirm
+        ) {
           const reasons: Array<{
-            code: "missing_seasoning_status" | "multiple_catalog_ingredients";
+            code:
+              | "missing_seasoning_status"
+              | "counted_plain_broth"
+              | "unconfirmed_broth_seasoning"
+              | "multiple_catalog_ingredients";
             itemIndices: number[];
             ingredientCount?: number;
             message: string;
@@ -1439,6 +1532,30 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
             });
             howToResend.push(
               'dish の各項目に seasoningStatus を付けて送り直す（"included"=使われたつゆ・調味料をすべて counted に含めた / "none"=味の付いたつゆ・調味料を使っていない / "unknown"=全部または一部が不明。めんつゆ等の有無や量が分からず counted に入れていない場合を含む）。',
+            );
+          }
+          if (countedPlainBrothIndices.length > 0) {
+            reasons.push({
+              code: "counted_plain_broth",
+              itemIndices: countedPlainBrothIndices,
+              message:
+                "dish の counted 部品に味の無いだし汁（かつおだし・昆布だし等）が含まれています（微量栄養素の欠損原因になります）。",
+            });
+            howToResend.push(
+              '味の無いだし汁・水は status: "excluded"（foodId: null 可）に変更して送り直す（塩分のある顆粒だし・めんつゆ・みそ等は counted のまま）。',
+            );
+          }
+          if (unconfirmedBrothSeasoningIndices.length > 0) {
+            reasons.push({
+              code: "unconfirmed_broth_seasoning",
+              itemIndices: unconfirmedBrothSeasoningIndices,
+              message:
+                '麺類・汁物系の dish に seasoningStatus: "included" が指定されていますが、counted 部品につゆ・しょうゆ・みそ・塩・スープの素・顆粒だし等が見当たりません（カレールウ等だけではつゆの塩分が抜けます）。',
+            });
+            howToResend.push(
+              'つゆ・調味料の全部または一部が未申告・不明なら seasoningStatus: "unknown" に変更して送り直す。',
+              "つゆ・調味料の量が分かっているなら counted に追加して送り直す。",
+              '本当につゆ等の調味料を使わず現在の counted だけで全量なら seasoningConfirmed: true を付けて送り直す（味の無いだし・水だけなら seasoningStatus: "none"）。',
             );
           }
           if (needsSeparateConfirm) {

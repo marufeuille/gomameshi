@@ -26,16 +26,21 @@ import {
 export const DEFAULT_EVAL_AUTO_MODEL = "gemini-helium";
 export const GEMINI_API_BASE =
   "https://generativelanguage.googleapis.com/v1beta/models";
+export const OPENAI_API_BASE = "https://api.openai.com/v1";
+export const OPENROUTER_API_BASE = "https://openrouter.ai/api/v1";
 const DEFAULT_GEMINI_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_TOOL_ROUNDS = 10;
 const GEMINI_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const OPENAI_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,199}$/;
 
 // S03 requires live web lookup of a manufacturer page, so it stays manual.
 export const DEFAULT_AUTO_SCENARIO_IDS: readonly string[] = EVAL_SCENARIOS.filter(
   (s) => s.id !== "s03-commercial-web-lookup",
 ).map((s) => s.id);
 
+export type EvalApiProvider = "gemini" | "openai" | "openrouter" | "openai-compat";
 export type EvalThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
+export type EvalReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export interface McpToolDefinition {
   readonly name: string;
@@ -47,6 +52,15 @@ export interface GeminiFunctionDeclaration {
   readonly name: string;
   readonly description: string;
   readonly parametersJsonSchema: Record<string, unknown>;
+}
+
+export interface OpenAIToolDefinition {
+  readonly type: "function";
+  readonly function: {
+    readonly name: string;
+    readonly description: string;
+    readonly parameters: Record<string, unknown>;
+  };
 }
 
 export interface GeminiFunctionCall {
@@ -103,6 +117,18 @@ export const GEMINI_MODEL_PRICING_TABLE: readonly GeminiModelPricing[] = [
     outputPerMillionUsd: 7.5,
   },
   {
+    modelPrefix: "gemini-4-hydrogen",
+    inputPerMillionUsd: 1.5,
+    cachedInputPerMillionUsd: 0.075,
+    outputPerMillionUsd: 7.5,
+  },
+  {
+    modelPrefix: "gemini-hydrogen",
+    inputPerMillionUsd: 1.5,
+    cachedInputPerMillionUsd: 0.075,
+    outputPerMillionUsd: 7.5,
+  },
+  {
     modelPrefix: "gemini-4-neon",
     inputPerMillionUsd: 3.0,
     cachedInputPerMillionUsd: 0.15,
@@ -125,6 +151,30 @@ export const GEMINI_MODEL_PRICING_TABLE: readonly GeminiModelPricing[] = [
     inputPerMillionUsd: 4.0,
     cachedInputPerMillionUsd: 0.2,
     outputPerMillionUsd: 20.0,
+  },
+  {
+    modelPrefix: "gemini-3.8-flash",
+    inputPerMillionUsd: 0.75,
+    cachedInputPerMillionUsd: 0.075,
+    outputPerMillionUsd: 3.75,
+  },
+  {
+    modelPrefix: "gemini-3.6-flash",
+    inputPerMillionUsd: 0.75,
+    cachedInputPerMillionUsd: 0.075,
+    outputPerMillionUsd: 3.75,
+  },
+  {
+    modelPrefix: "gemini-3.5-flash-lite",
+    inputPerMillionUsd: 0.3,
+    cachedInputPerMillionUsd: 0.03,
+    outputPerMillionUsd: 2.5,
+  },
+  {
+    modelPrefix: "gemini-3.1-flash-lite",
+    inputPerMillionUsd: 0.25,
+    cachedInputPerMillionUsd: 0.025,
+    outputPerMillionUsd: 1.5,
   },
   {
     modelPrefix: "gemini-3-flash",
@@ -156,6 +206,93 @@ export const GEMINI_MODEL_PRICING_TABLE: readonly GeminiModelPricing[] = [
     cachedInputPerMillionUsd: 0.125,
     outputPerMillionUsd: 10.0,
   },
+];
+
+// Additional OpenAI-compatible model unit prices (USD per 1M tokens), ordered most-specific first.
+export const EXTRA_MODEL_PRICING_TABLE: readonly GeminiModelPricing[] = [
+  {
+    modelPrefix: "muse-spark-open",
+    inputPerMillionUsd: 1.25,
+    cachedInputPerMillionUsd: 0.15,
+    outputPerMillionUsd: 4.25,
+  },
+  {
+    modelPrefix: "muse-spark-1.3",
+    inputPerMillionUsd: 1.25,
+    cachedInputPerMillionUsd: 0.15,
+    outputPerMillionUsd: 4.25,
+  },
+  {
+    modelPrefix: "muse-spark-1.2",
+    inputPerMillionUsd: 1.25,
+    cachedInputPerMillionUsd: 0.15,
+    outputPerMillionUsd: 4.25,
+  },
+  {
+    modelPrefix: "muse-spark-1.1",
+    inputPerMillionUsd: 1.25,
+    cachedInputPerMillionUsd: 0.15,
+    outputPerMillionUsd: 4.25,
+  },
+  {
+    modelPrefix: "muse-ember-1.1",
+    inputPerMillionUsd: 0.07,
+    cachedInputPerMillionUsd: 0.007,
+    outputPerMillionUsd: 0.35,
+  },
+  {
+    modelPrefix: "muse-ember-1.0",
+    inputPerMillionUsd: 0.1,
+    cachedInputPerMillionUsd: 0.01,
+    outputPerMillionUsd: 0.5,
+  },
+  {
+    modelPrefix: "muse-ember",
+    inputPerMillionUsd: 0.1,
+    cachedInputPerMillionUsd: 0.01,
+    outputPerMillionUsd: 0.5,
+  },
+  {
+    modelPrefix: "muse-glimmer",
+    inputPerMillionUsd: 0.3,
+    cachedInputPerMillionUsd: 0.03,
+    outputPerMillionUsd: 1.2,
+  },
+  {
+    modelPrefix: "gpt-4.1-nano",
+    inputPerMillionUsd: 0.1,
+    cachedInputPerMillionUsd: 0.025,
+    outputPerMillionUsd: 0.4,
+  },
+  {
+    modelPrefix: "gpt-4.1-mini",
+    inputPerMillionUsd: 0.4,
+    cachedInputPerMillionUsd: 0.1,
+    outputPerMillionUsd: 1.6,
+  },
+  {
+    modelPrefix: "gpt-4o-mini",
+    inputPerMillionUsd: 0.15,
+    cachedInputPerMillionUsd: 0.075,
+    outputPerMillionUsd: 0.6,
+  },
+  {
+    modelPrefix: "gpt-5-nano",
+    inputPerMillionUsd: 0.05,
+    cachedInputPerMillionUsd: 0.005,
+    outputPerMillionUsd: 0.4,
+  },
+  {
+    modelPrefix: "gpt-5-mini",
+    inputPerMillionUsd: 0.25,
+    cachedInputPerMillionUsd: 0.025,
+    outputPerMillionUsd: 2.0,
+  },
+];
+
+export const EVAL_MODEL_PRICING_TABLE: readonly GeminiModelPricing[] = [
+  ...GEMINI_MODEL_PRICING_TABLE,
+  ...EXTRA_MODEL_PRICING_TABLE,
 ];
 
 export interface ToolCallTrace {
@@ -212,6 +349,110 @@ export function validateGeminiModel(raw: string): string {
     );
   }
   return model;
+}
+
+export function validateOpenAIModel(raw: string): string {
+  const model = raw.trim();
+  if (!model) {
+    throw new Error("Model name is empty");
+  }
+  if (!OPENAI_MODEL_RE.test(model)) {
+    throw new Error(
+      `Invalid model name "${model}": expected ${OPENAI_MODEL_RE.source}`,
+    );
+  }
+  return model;
+}
+
+export function isLoopbackHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeOpenAIBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Base URL is empty");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid base URL: ${trimmed}`);
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLocalHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "[::1]");
+  if (!isHttps && !isLocalHttp) {
+    throw new Error(
+      `Insecure base URL "${trimmed}": use https:// (http:// is allowed only for localhost/127.0.0.1/[::1])`,
+    );
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const endpointPath = cleanPath.endsWith("/chat/completions")
+    ? cleanPath
+    : `${cleanPath}/chat/completions`;
+  parsed.pathname = endpointPath;
+  parsed.hash = "";
+  return parsed.toString();
+}
+
+export function resolveProviderBaseUrl(
+  provider: EvalApiProvider,
+  explicitBaseUrl?: string,
+): string {
+  const explicit = explicitBaseUrl?.trim();
+  if (explicit) {
+    return normalizeOpenAIBaseUrl(explicit);
+  }
+  if (provider === "openrouter") {
+    return normalizeOpenAIBaseUrl(OPENROUTER_API_BASE);
+  }
+  if (provider === "openai") {
+    return normalizeOpenAIBaseUrl(OPENAI_API_BASE);
+  }
+  if (provider === "openai-compat") {
+    throw new Error(
+      "openai-compat provider requires --base-url (or EVAL_BASE_URL / OPENAI_BASE_URL)",
+    );
+  }
+  return GEMINI_API_BASE;
+}
+
+const THINKING_LEVEL_SET = new Set<EvalThinkingLevel>([
+  "MINIMAL",
+  "LOW",
+  "MEDIUM",
+  "HIGH",
+  "XHIGH",
+]);
+
+export function parseEvalThinkingLevel(raw: string): EvalThinkingLevel {
+  const normalized = raw.trim().toUpperCase() as EvalThinkingLevel;
+  if (!THINKING_LEVEL_SET.has(normalized)) {
+    throw new Error(
+      `Invalid thinking level "${raw}": expected MINIMAL, LOW, MEDIUM, HIGH, or XHIGH`,
+    );
+  }
+  return normalized;
+}
+
+export function toReasoningEffort(
+  level: EvalThinkingLevel,
+): EvalReasoningEffort {
+  return level.toLowerCase() as EvalReasoningEffort;
 }
 
 export function emptyGeminiTokenUsage(): GeminiTokenUsage {
@@ -301,10 +542,18 @@ export function sumGeminiTokenUsage(
   return acc;
 }
 
-export function resolveGeminiPricing(model: string): GeminiModelPricing | null {
-  const normalized = model.trim().toLowerCase().replace(/^models\//, "");
+function matchPricingTable(
+  model: string,
+  table: readonly GeminiModelPricing[],
+): GeminiModelPricing | null {
+  const normalized = model
+    .trim()
+    .toLowerCase()
+    .replace(/^models\//, "")
+    .replace(/^(?:google|meta|openai|anthropic)\//, "")
+    .replace(/:(?:free|beta|extended)$/, "");
   if (!normalized) return null;
-  for (const entry of GEMINI_MODEL_PRICING_TABLE) {
+  for (const entry of table) {
     if (
       normalized === entry.modelPrefix ||
       normalized.startsWith(`${entry.modelPrefix}-`) ||
@@ -316,11 +565,19 @@ export function resolveGeminiPricing(model: string): GeminiModelPricing | null {
   return null;
 }
 
+export function resolveGeminiPricing(model: string): GeminiModelPricing | null {
+  return matchPricingTable(model, GEMINI_MODEL_PRICING_TABLE);
+}
+
+export function resolveModelPricing(model: string): GeminiModelPricing | null {
+  return matchPricingTable(model, EVAL_MODEL_PRICING_TABLE);
+}
+
 export function estimateGeminiCostUsd(
   usage: GeminiTokenUsage,
   model: string,
 ): GeminiCostEstimate | null {
-  const pricing = resolveGeminiPricing(model);
+  const pricing = resolveModelPricing(model);
   if (!pricing) return null;
 
   // promptTokenCount includes cachedContentTokenCount in Gemini usageMetadata.
@@ -455,6 +712,19 @@ export function toGeminiFunctionDeclarations(
     name: tool.name,
     description: tool.description ?? "",
     parametersJsonSchema: sanitizeJsonSchemaForGemini(tool.inputSchema),
+  }));
+}
+
+export function toOpenAITools(
+  tools: readonly McpToolDefinition[],
+): OpenAIToolDefinition[] {
+  return tools.map((tool) => ({
+    type: "function",
+    function: {
+      name: tool.name,
+      description: tool.description ?? "",
+      parameters: sanitizeJsonSchemaForGemini(tool.inputSchema),
+    },
   }));
 }
 
@@ -842,6 +1112,347 @@ export async function runGeminiMultiTurn(opts: {
   return traces;
 }
 
+export interface OpenAIToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly rawArguments: string;
+  readonly args: Record<string, unknown>;
+  readonly parseError?: string;
+}
+
+export function extractOpenAIUsage(
+  responseJson: unknown,
+): GeminiTokenUsage | null {
+  if (!isPlainObject(responseJson) || !isPlainObject(responseJson.usage)) {
+    return null;
+  }
+  const usage = responseJson.usage;
+  const prompt = readNonNegativeTokenCount(usage, "prompt_tokens");
+  const completion = readNonNegativeTokenCount(usage, "completion_tokens");
+  const total = readNonNegativeTokenCount(usage, "total_tokens");
+  const promptDetails = isPlainObject(usage.prompt_tokens_details)
+    ? usage.prompt_tokens_details
+    : undefined;
+  const completionDetails = isPlainObject(usage.completion_tokens_details)
+    ? usage.completion_tokens_details
+    : undefined;
+  const cached = promptDetails
+    ? readNonNegativeTokenCount(promptDetails, "cached_tokens")
+    : undefined;
+  const reasoning = completionDetails
+    ? readNonNegativeTokenCount(completionDetails, "reasoning_tokens")
+    : undefined;
+
+  if (
+    prompt === undefined &&
+    cached === undefined &&
+    completion === undefined &&
+    reasoning === undefined &&
+    total === undefined
+  ) {
+    return null;
+  }
+
+  const promptTokenCount = prompt ?? 0;
+  const cachedContentTokenCount = cached ?? 0;
+  const thoughtsTokenCount = reasoning ?? 0;
+  const candidatesTokenCount = Math.max(
+    0,
+    (completion ?? 0) - thoughtsTokenCount,
+  );
+  const totalTokenCount =
+    total ?? promptTokenCount + candidatesTokenCount + thoughtsTokenCount;
+
+  return {
+    apiCalls: 1,
+    promptTokenCount,
+    cachedContentTokenCount,
+    candidatesTokenCount,
+    thoughtsTokenCount,
+    totalTokenCount,
+  };
+}
+
+export function extractOpenAIResponse(responseJson: unknown): {
+  assistantMessage: Record<string, unknown>;
+  text: string;
+  toolCalls: OpenAIToolCall[];
+  usage: GeminiTokenUsage | null;
+} {
+  if (!isPlainObject(responseJson)) {
+    throw new Error("OpenAI-compatible response is not a JSON object");
+  }
+  const choices = responseJson.choices;
+  if (!Array.isArray(choices) || choices.length === 0) {
+    throw new Error("OpenAI-compatible response has no choices");
+  }
+  const firstChoice = choices[0];
+  if (!isPlainObject(firstChoice) || !isPlainObject(firstChoice.message)) {
+    throw new Error("OpenAI-compatible response choice is missing message");
+  }
+  const msg = firstChoice.message;
+
+  let text = "";
+  if (typeof msg.content === "string") {
+    text = msg.content.trim();
+  } else if (Array.isArray(msg.content)) {
+    const chunks: string[] = [];
+    for (const part of msg.content) {
+      if (isPlainObject(part) && part.type === "text" && typeof part.text === "string") {
+        chunks.push(part.text);
+      }
+    }
+    text = chunks.join("").trim();
+  }
+
+  const toolCalls: OpenAIToolCall[] = [];
+  const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  for (let i = 0; i < rawToolCalls.length; i++) {
+    const tc = rawToolCalls[i];
+    if (!isPlainObject(tc) || !isPlainObject(tc.function)) continue;
+    const fn = tc.function;
+    if (typeof fn.name !== "string" || !fn.name.trim()) continue;
+    const id = typeof tc.id === "string" && tc.id ? tc.id : `call_${i + 1}`;
+    const rawArguments =
+      typeof fn.arguments === "string"
+        ? fn.arguments
+        : fn.arguments != null
+          ? JSON.stringify(fn.arguments)
+          : "{}";
+    let args: Record<string, unknown> = {};
+    let parseError: string | undefined;
+    if (rawArguments.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawArguments) as unknown;
+        if (isPlainObject(parsed)) {
+          args = parsed;
+        } else {
+          parseError = "Invalid JSON arguments: expected a JSON object";
+        }
+      } catch (e) {
+        parseError = `Invalid JSON arguments: ${e instanceof Error ? e.message : String(e)}`;
+      }
+    }
+    toolCalls.push({
+      id,
+      name: fn.name,
+      rawArguments,
+      args,
+      ...(parseError ? { parseError } : {}),
+    });
+  }
+
+  const assistantMessage: Record<string, unknown> = {
+    role: "assistant",
+    content: msg.content ?? null,
+  };
+  if (rawToolCalls.length > 0) {
+    assistantMessage.tool_calls = rawToolCalls;
+  }
+  for (const key of ["reasoning", "reasoning_content", "reasoning_details"] as const) {
+    if (msg[key] !== undefined) {
+      assistantMessage[key] = msg[key];
+    }
+  }
+
+  return {
+    assistantMessage,
+    text,
+    toolCalls,
+    usage: extractOpenAIUsage(responseJson),
+  };
+}
+
+export async function runOpenAICompatMultiTurn(opts: {
+  readonly apiKey?: string;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly systemInstruction: string;
+  readonly tools: readonly OpenAIToolDefinition[];
+  readonly userTurns: readonly MultiTurnUserMessage[];
+  readonly executeTool: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ ok: boolean; data: unknown }>;
+  readonly reasoningEffort?: EvalReasoningEffort;
+  readonly maxToolRoundsPerTurn?: number;
+  readonly maxRetries?: number;
+  readonly timeoutMs?: number;
+  readonly fetcher?: typeof fetch;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly nowIso?: () => string;
+  readonly onUsage?: (usage: GeminiTokenUsage) => void;
+  readonly onTurnTrace?: (trace: ScenarioTurnTrace) => void;
+}): Promise<ScenarioTurnTrace[]> {
+  const endpointUrl = normalizeOpenAIBaseUrl(opts.baseUrl);
+  const apiKey = opts.apiKey?.trim() ?? "";
+  if (!apiKey && !isLoopbackHttpUrl(endpointUrl)) {
+    throw new Error("API key is empty for non-local OpenAI-compatible endpoint");
+  }
+  const model = validateOpenAIModel(opts.model);
+
+  const fetcher = opts.fetcher ?? fetch;
+  const sleep = opts.sleep ?? defaultSleep;
+  const nowIso = opts.nowIso ?? (() => new Date().toISOString());
+  const maxRounds = opts.maxToolRoundsPerTurn ?? DEFAULT_MAX_TOOL_ROUNDS;
+  const maxRetries = opts.maxRetries ?? 2;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
+
+  let messages: Array<Record<string, unknown>> = [
+    { role: "system", content: opts.systemInstruction },
+  ];
+  const traces: ScenarioTurnTrace[] = [];
+
+  const callModel = async (): Promise<unknown> => {
+    const payload: Record<string, unknown> = {
+      model,
+      messages,
+      ...(opts.tools.length > 0 ? { tools: opts.tools } : {}),
+      ...(opts.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {}),
+    };
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
+
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let res: Response;
+      try {
+        res = await fetcher(endpointUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (e) {
+        const msg = redactSecret(
+          e instanceof Error ? e.message : String(e),
+          apiKey,
+        );
+        lastError = new Error(msg);
+        if (attempt === maxRetries) throw lastError;
+        await sleep(1_500 * (attempt + 1));
+        continue;
+      }
+
+      if (res.ok) {
+        return (await res.json()) as unknown;
+      }
+      const retryable =
+        res.status === 429 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504;
+      const snippet = redactSecret((await res.text()).slice(0, 300), apiKey);
+      lastError = new Error(`OpenAI-compatible API HTTP ${res.status}: ${snippet}`);
+      if (!retryable || attempt === maxRetries) {
+        throw lastError;
+      }
+      await sleep(1_500 * (attempt + 1));
+    }
+    throw lastError ?? new Error("OpenAI-compatible API call failed");
+  };
+
+  for (const turn of opts.userTurns) {
+    if (turn.newThread) {
+      messages = [{ role: "system", content: opts.systemInstruction }];
+    }
+    if (turn.inlineImage) {
+      messages.push({
+        role: "user",
+        content: [
+          {
+            type: "image_url",
+            image_url: {
+              url: `data:${turn.inlineImage.mimeType};base64,${turn.inlineImage.data}`,
+            },
+          },
+          { type: "text", text: turn.text },
+        ],
+      });
+    } else {
+      messages.push({ role: "user", content: turn.text });
+    }
+
+    const toolCalls: ToolCallTrace[] = [];
+    let assistantText = "";
+    let turnUsage = emptyGeminiTokenUsage();
+    let completed = false;
+
+    try {
+      for (let round = 0; round < maxRounds; round++) {
+        const responseJson = await callModel();
+        const extracted = extractOpenAIResponse(responseJson);
+        const callUsage = extracted.usage ?? {
+          ...emptyGeminiTokenUsage(),
+          apiCalls: 1,
+        };
+        turnUsage = addGeminiTokenUsage(turnUsage, callUsage);
+        opts.onUsage?.(callUsage);
+
+        messages.push(extracted.assistantMessage);
+        if (extracted.text) {
+          assistantText = extracted.text;
+        }
+        if (extracted.toolCalls.length === 0) {
+          break;
+        }
+
+        for (const call of extracted.toolCalls) {
+          if (call.parseError) {
+            toolCalls.push({
+              name: call.name,
+              args: { _rawArguments: call.rawArguments },
+              ok: false,
+              data: call.parseError,
+            });
+            messages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: JSON.stringify({ error: call.parseError }),
+            });
+            continue;
+          }
+          const result = await opts.executeTool(call.name, call.args);
+          toolCalls.push({
+            name: call.name,
+            args: call.args,
+            ok: result.ok,
+            data: result.data,
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: call.id,
+            content: JSON.stringify(
+              result.ok ? { result: result.data } : { error: result.data },
+            ),
+          });
+        }
+      }
+      completed = true;
+    } finally {
+      const trace: ScenarioTurnTrace = {
+        userMessage: turn.text,
+        assistantText,
+        toolCalls,
+        ...(turn.newThread ? { newThread: true } : {}),
+        usage: turnUsage,
+      };
+      traces.push(trace);
+      opts.onTurnTrace?.(trace);
+    }
+
+    if (completed) {
+      turn.onTurnComplete?.(nowIso());
+    }
+  }
+
+  return traces;
+}
+
 export function buildAutoRubric(params: {
   readonly baseDate: string;
   readonly client: string;
@@ -989,7 +1600,7 @@ export function buildAutoEvalReport(params: {
   const secrets = params.secrets ?? [];
   const packItemById = new Map(params.pack.items.map((item) => [item.id, item]));
   const totalUsage = sumGeminiTokenUsage([...params.usageByScenario.values()]);
-  const pricing = resolveGeminiPricing(params.model);
+  const pricing = resolveModelPricing(params.model);
   const estimatedCost = estimateGeminiCostUsd(totalUsage, params.model);
 
   const scenarios: ScenarioAutoRunMetrics[] = params.report.scenarios.map((s) => {
