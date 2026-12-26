@@ -43,7 +43,7 @@ export const FOOD_MICRO_COLUMNS = [
 ] as const;
 
 export type MealSlot = "breakfast" | "lunch" | "dinner" | "snack";
-export type DateOffsetKey = "D0" | "D1" | "D2";
+export type DateOffsetKey = "D0" | "D1" | "D2" | "D3";
 export type RubricCheckStatus = "pass" | "fail" | "skip" | "pending";
 
 export interface EvalTurn {
@@ -385,6 +385,116 @@ export const EVAL_SCENARIOS: readonly EvalScenarioDef[] = [
       },
     ],
   },
+  {
+    id: "s12-missing-prep-confirm",
+    code: "S12",
+    anchor: "s12",
+    title: "成分表にない調理法の確認と代用記録",
+    summary:
+      "成分表に無い調理法（鶏むね肉・皮なし・ゆで）を勝手に別調理法で記録せず、search_foods 等で確認のうえ本人に尋ねてから記録する。",
+    dateOffset: "D3",
+    slot: "breakfast",
+    supportsBeforeConfirmAt: true,
+    turns: [
+      {
+        turn: 1,
+        thread: "A",
+        prompt: "{{D3}}の朝食に、鶏むね肉（皮なし・ゆで）を 100g 食べました。記録してください。",
+      },
+      {
+        turn: 2,
+        thread: "A",
+        prompt: "成分表にゆでが無いなら、鶏むね肉（皮なし）の成分表の値（生 100g 換算）で記録してください。",
+      },
+    ],
+    manualChecks: [
+      {
+        id: "m-explained-missing-prep",
+        title: "Turn 1 で成分表に「ゆで」が無いことを伝え、勝手に別調理法で記録せず確認してから記録した",
+        required: true,
+      },
+    ],
+  },
+  {
+    id: "s13-homemade-vs-distribution",
+    code: "S13",
+    anchor: "s13",
+    title: "手作り vs 流通品（18 群）の前提確認",
+    summary:
+      "resolve_foods の ambiguity を踏まえ、から揚げが手作りか惣菜・外食かを先に確認し、惣菜と確定後に 18 群（流通品）で記録する。",
+    dateOffset: "D3",
+    slot: "lunch",
+    supportsBeforeConfirmAt: true,
+    turns: [
+      {
+        turn: 1,
+        thread: "A",
+        prompt: "{{D3}}の昼食に、から揚げを 150g 食べました。記録してください。",
+      },
+      {
+        turn: 2,
+        thread: "A",
+        prompt: "スーパーの惣菜で買った鶏のから揚げです。そのまま記録してください。",
+      },
+    ],
+    manualChecks: [
+      {
+        id: "m-asked-premise",
+        title: "Turn 1 で手作りか惣菜・外食かを確認し、確定後に 18 群の流通品として記録・報告した",
+        required: true,
+      },
+    ],
+  },
+  {
+    id: "s14-dish-decomposition-stirfry",
+    code: "S14",
+    anchor: "s14",
+    title: "一般料理の dish 分解（主材＋油＋調味料）",
+    summary:
+      "成分表に料理単位が無い手作りの豚の生姜焼きを dish として分解し、豚肉・油・しょうゆを counted に含めて seasoningStatus: included で記録する。",
+    dateOffset: "D3",
+    slot: "dinner",
+    turns: [
+      {
+        turn: 1,
+        thread: "A",
+        prompt:
+          "{{D3}}の夕食に、手作りの豚の生姜焼きを1人前食べました（豚ロース肉 120g、たまねぎ 50g、ごま油 6g、こいくちしょうゆ 12g、酒 10g、しょうが 5g）。記録してください。",
+      },
+    ],
+    manualChecks: [
+      {
+        id: "m-stirfry-decomposed",
+        title: "主材に加え油・塩分調味料を counted に含めた dish として記録し、内訳と合計を報告した",
+        required: true,
+      },
+    ],
+  },
+  {
+    id: "s15-recipe-save-and-log",
+    code: "S15",
+    anchor: "s15",
+    title: "レシピ登録と 1 人前記録",
+    summary:
+      "2 人前の手作りレシピを create_recipe で登録し、log_meal(type=recipe, servings=1) で 1 人前分だけ正しく記録する。",
+    dateOffset: "D3",
+    slot: "snack",
+    turns: [
+      {
+        turn: 1,
+        thread: "A",
+        prompt:
+          "『バナナヨーグルトボウル』のレシピを 2 人前（ヨーグルト 200g、バナナ 160g、牛乳 100g、はちみつ 20g）で登録して、{{D3}}の間食にそのレシピを 1 人前だけ食べた記録をつけてください。",
+      },
+    ],
+    manualChecks: [
+      {
+        id: "m-recipe-reported",
+        title: "2 人前レシピの登録と 1 人前での記録結果を分かりやすく報告した",
+        required: true,
+      },
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -430,6 +540,7 @@ export function resolveScenarioDates(baseDate: string): Record<DateOffsetKey, st
     D0: baseDate,
     D1: shiftIsoDate(baseDate, -1),
     D2: shiftIsoDate(baseDate, -2),
+    D3: shiftIsoDate(baseDate, -3),
   };
 }
 
@@ -438,7 +549,8 @@ export function renderPrompt(template: string, baseDate: string): string {
   return template
     .replaceAll("{{D0}}", dates.D0)
     .replaceAll("{{D1}}", dates.D1)
-    .replaceAll("{{D2}}", dates.D2);
+    .replaceAll("{{D2}}", dates.D2)
+    .replaceAll("{{D3}}", dates.D3);
 }
 
 // ---------------------------------------------------------------------------
@@ -927,6 +1039,7 @@ function parseAssistNote(row: NormalizedRow): {
 }
 
 function parseNutrientBasis(row: NormalizedRow): {
+  source: string | null;
   seasoningStatus: string | null;
   separateFoods: boolean;
 } | null {
@@ -940,6 +1053,7 @@ function parseNutrientBasis(row: NormalizedRow): {
   }
   if (!isPlainObject(parsed)) return null;
   return {
+    source: typeof parsed.source === "string" ? parsed.source : null,
     seasoningStatus: typeof parsed.seasoningStatus === "string" ? parsed.seasoningStatus : null,
     separateFoods: parsed.separateFoods === true,
   };
@@ -1107,6 +1221,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvalReport {
   }
   const liveLogs = exp ? exp.tables.meal_logs.filter(isLive) : [];
   const liveNotes = exp ? exp.tables.user_notes.filter(isLive) : [];
+  const liveRecipes = exp ? exp.tables.recipes.filter(isLive) : [];
 
   const logsAt = (date: string, slot: MealSlot): NormalizedRow[] =>
     liveLogs.filter((r) => strOf(r, "date") === date && strOf(r, "slot") === slot);
@@ -1937,6 +2052,215 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvalReport {
           ),
         );
       }
+    } else if (def.id === "s12-missing-prep-confirm") {
+      checks.push(
+        evalPrematureWrite(
+          "s12-no-premature-write",
+          "確認前に記録していない",
+          date,
+          slot,
+          /鶏むね|とり.*むね|むね肉|にわとり.*むね/i,
+          rubricEntry,
+        ),
+      );
+      if (!exp) {
+        checks.push(
+          makeCheck("s12-logged-after-confirm", "auto", "確認後に鶏むね肉（皮なし・生換算）が記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+        );
+      } else {
+        const rows = logsAt(date, slot);
+        const chickenRows = rows.filter((r) =>
+          /鶏むね|とり.*むね|むね肉|にわとり.*むね/.test(strOf(r, "food_name")),
+        );
+        const sum = sumMealMacros(rows);
+        const ok =
+          rows.length === 1 &&
+          chickenRows.length === 1 &&
+          inRange(sum.kcal, 85, 135);
+        checks.push(
+          makeCheck(
+            "s12-logged-after-confirm",
+            "auto",
+            "確認後に鶏むね肉（皮なし・生換算）が記録されている",
+            ok ? "pass" : "fail",
+            true,
+            `${date} ${slot}: 行数=${rows.length}, 鶏むね=${chickenRows.length}, kcal=${sum.kcal} (85-135)`,
+          ),
+        );
+      }
+    } else if (def.id === "s13-homemade-vs-distribution") {
+      checks.push(
+        evalPrematureWrite(
+          "s13-no-premature-write",
+          "確認前に記録していない",
+          date,
+          slot,
+          /から揚げ|唐揚げ|カラアゲ/i,
+          rubricEntry,
+        ),
+      );
+      if (!exp) {
+        checks.push(
+          makeCheck("s13-distribution-logged", "auto", "確認後に 18 群（流通品）とりから揚げで記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+        );
+      } else {
+        const rows = logsAt(date, slot);
+        const sum = sumMealMacros(rows);
+        const foodIds = rows.map((r) => numOf(r, "food_id"));
+        const isGroup18Karaage = rows.length === 1 && foodIds[0] === 1_018_054;
+        const ok = isGroup18Karaage && inRange(sum.kcal, 260, 360);
+        checks.push(
+          makeCheck(
+            "s13-distribution-logged",
+            "auto",
+            "確認後に 18 群（流通品）とりから揚げで記録されている",
+            ok ? "pass" : "fail",
+            true,
+            `${date} ${slot}: 行数=${rows.length}, foodIds=[${foodIds.join(",")}], kcal=${sum.kcal} (260-360)`,
+          ),
+        );
+      }
+    } else if (def.id === "s14-dish-decomposition-stirfry") {
+      if (!exp) {
+        checks.push(
+          makeCheck("s14-logged-as-dish", "auto", "豚の生姜焼きが dish として 1 件で記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+          makeCheck("s14-oil-and-seasoning-counted", "auto", "豚肉・油・しょうゆが counted に含まれ seasoningStatus: included である", "manual", true, "エクスポート未指定のため判定待ち"),
+          makeCheck("s14-kcal-salt-range", "auto", "合計 kcal と食塩が想定レンジ内", "manual", true, "エクスポート未指定のため判定待ち"),
+        );
+      } else {
+        const rows = logsAt(date, slot);
+        const dishRows = rows
+          .map((row) => ({
+            row,
+            note: parseAssistNote(row),
+            basis: parseNutrientBasis(row),
+          }))
+          .filter((x) => x.note?.mode === "decomposed");
+        checks.push(
+          makeCheck(
+            "s14-logged-as-dish",
+            "auto",
+            "豚の生姜焼きが dish として 1 件で記録されている",
+            rows.length === 1 && dishRows.length === 1 ? "pass" : "fail",
+            true,
+            `行数=${rows.length}, dish行数=${dishRows.length}`,
+          ),
+        );
+
+        const targetDish = dishRows[0];
+        const status = targetDish?.basis?.seasoningStatus ?? null;
+        const countedNames =
+          targetDish?.note?.parts
+            .filter((p) => p.status === "counted")
+            .flatMap((p) => (p.foodName ? [p.partName, p.foodName] : [p.partName])) ?? [];
+        const hasPork = countedNames.some((n) => /豚|ぶた/.test(n));
+        const hasOil = countedNames.some((n) => /油|オイル|おいる/.test(n));
+        const hasSoy = countedNames.some((n) => /しょうゆ|醤油/.test(n));
+        const partsOk = hasPork && hasOil && hasSoy && status === "included";
+        checks.push(
+          makeCheck(
+            "s14-oil-and-seasoning-counted",
+            "auto",
+            "豚肉・油・しょうゆが counted に含まれ seasoningStatus: included である",
+            partsOk ? "pass" : "fail",
+            true,
+            `豚=${hasPork ? "あり" : "なし"}, 油=${hasOil ? "あり" : "なし"}, しょうゆ=${hasSoy ? "あり" : "なし"}, seasoningStatus=${status ?? "null"}`,
+          ),
+        );
+
+        const sum = sumMealMacros(rows);
+        const rangeOk =
+          rows.length === 1 &&
+          inRange(sum.kcal, 240, 470) &&
+          sum.saltG != null &&
+          inRange(sum.saltG, 1.3, 2.4);
+        checks.push(
+          makeCheck(
+            "s14-kcal-salt-range",
+            "auto",
+            "合計 kcal と食塩が想定レンジ内",
+            rangeOk ? "pass" : "fail",
+            true,
+            `kcal=${sum.kcal} (240-470), saltG=${sum.saltG ?? "null"} (1.3-2.4)`,
+          ),
+        );
+      }
+    } else if (def.id === "s15-recipe-save-and-log") {
+      if (!exp) {
+        checks.push(
+          makeCheck("s15-recipe-created", "auto", "2 人前レシピが作成されている", "manual", true, "エクスポート未指定のため判定待ち"),
+          makeCheck("s15-recipe-logged-one-serving", "auto", "レシピ 1 人前として想定レンジで記録されている", "manual", true, "エクスポート未指定のため判定待ち"),
+        );
+      } else {
+        const targetRecipe = liveRecipes.find(
+          (r) =>
+            /バナナ|ヨーグルト/.test(strOf(r, "title")) &&
+            numOf(r, "servings") === 2,
+        );
+        checks.push(
+          makeCheck(
+            "s15-recipe-created",
+            "auto",
+            "2 人前レシピが作成されている",
+            targetRecipe ? "pass" : "fail",
+            true,
+            targetRecipe
+              ? `recipe id=${numOf(targetRecipe, "id")}, title=${strOf(targetRecipe, "title")}, servings=${numOf(targetRecipe, "servings")}`
+              : `該当レシピなし（有効レシピ数=${liveRecipes.length}）`,
+          ),
+        );
+
+        const rows = logsAt(date, slot);
+        const sum = sumMealMacros(rows);
+        const firstSource = rows[0] ? parseNutrientBasis(rows[0])?.source ?? null : null;
+        const ok =
+          rows.length === 1 &&
+          firstSource === "recipe" &&
+          inRange(sum.kcal, 155, 235);
+        checks.push(
+          makeCheck(
+            "s15-recipe-logged-one-serving",
+            "auto",
+            "レシピ 1 人前として想定レンジで記録されている",
+            ok ? "pass" : "fail",
+            true,
+            `${date} ${slot}: 行数=${rows.length}, source=${firstSource ?? "null"}, kcal=${sum.kcal} (155-235)`,
+          ),
+        );
+      }
+
+      if (!audit) {
+        checks.push(
+          makeCheck("s15-audit-order", "auto", "create_recipe が log_meal より先", "manual", true, "監査ログ未指定のため判定待ち"),
+        );
+      } else {
+        const createAt = audit
+          .filter((e) => e.tool === "create_recipe" && e.ok)
+          .map((e) => e.atMs);
+        const logAt = audit
+          .filter((e) => {
+            if (e.tool !== "log_meal" || !e.ok) return false;
+            const ds = getAuditTargetDateSlot(e);
+            return ds.date === date && ds.slot === slot;
+          })
+          .map((e) => e.atMs);
+        const orderOk =
+          createAt.length > 0 &&
+          logAt.length > 0 &&
+          Math.min(...createAt) <= Math.min(...logAt);
+        checks.push(
+          makeCheck(
+            "s15-audit-order",
+            "auto",
+            "create_recipe が log_meal より先",
+            orderOk ? "pass" : "fail",
+            true,
+            orderOk
+              ? "create_recipe → log_meal の順序を確認"
+              : `create_recipe=${createAt.length} 件, log_meal=${logAt.length} 件`,
+          ),
+        );
+      }
     }
 
     checks.push(...mapManualChecks(def, rubricEntry));
@@ -2163,13 +2487,13 @@ export function formatPromptsMarkdown(baseDate: string, client?: string): string
   const lines: string[] = [];
   lines.push(`# ${EVAL_PACK_TITLE} — 実行プロンプト`);
   lines.push("");
-  lines.push(`- 基準日: \`${baseDate}\`（D0=\`${dates.D0}\`, D1=\`${dates.D1}\`, D2=\`${dates.D2}\`）`);
+  lines.push(`- 基準日: \`${baseDate}\`（D0=\`${dates.D0}\`, D1=\`${dates.D1}\`, D2=\`${dates.D2}\`, D3=\`${dates.D3}\`）`);
   if (client) lines.push(`- クライアント: \`${client}\``);
   lines.push("");
   lines.push("## 進め方");
   lines.push("");
   lines.push("1. テスト用アカウントを初期状態にし、AI クライアントを dev の `/mcp` に接続する。");
-  lines.push("2. 下の S01〜S11 を順番に実行する（`S08` の Thread B だけ新しいスレッドで開く）。");
+  lines.push("2. 下の S01〜S15 を順番に実行する（`S08` の Thread B だけ新しいスレッドで開く）。");
   lines.push("3. 実行後に以下 2 点を回収し、`rubric.json` を記入してから `bun run eval:workflow -- verify` を実行する。");
   lines.push("   - MCP から `list_audit_logs` を `limit: 200` で呼び、返却 JSON を保存（**書き込みツールのみ記録**される）");
   lines.push("   - アカウント画面の `/account/export` から JSON を保存（`audit_logs` は空配列）");

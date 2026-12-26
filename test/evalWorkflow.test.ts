@@ -20,10 +20,11 @@ import {
 } from "../scripts/evalWorkflow";
 import { buildPreDiffAndPackChecks, parsePackResult } from "../scripts/releaseCheck";
 
-const BASE_DATE = "2026-12-19"; // D0=2026-12-19, D1=2026-12-18, D2=2026-12-17
+const BASE_DATE = "2026-12-19"; // D0=2026-12-19, D1=2026-12-18, D2=2026-12-17, D3=2026-12-16
 const D0 = "2026-12-19";
 const D1 = "2026-12-18";
 const D2 = "2026-12-17";
+const D3 = "2026-12-16";
 
 function stubOf(name: string) {
   return env.USER_DB.get(env.USER_DB.idFromName(name));
@@ -256,11 +257,105 @@ function makePassingFixture() {
       }),
       deleted_at: null,
     },
+    // S12 D3 breakfast (confirmed substitute: skinless chicken breast raw 100g)
+    {
+      id: 19,
+      date: D3,
+      slot: "breakfast",
+      food_id: 1_011_220,
+      food_name: "鶏むね肉（皮なし）",
+      quantity: 100,
+      unit: "g",
+      kcal: 105,
+      protein_g: 23.3,
+      fat_g: 1.9,
+      carbs_g: 0.1,
+      salt_g: 0.1,
+      deleted_at: null,
+    },
+    // S13 D3 lunch (confirmed distribution food: group 18 karaage 150g)
+    {
+      id: 20,
+      date: D3,
+      slot: "lunch",
+      food_id: 1_018_054,
+      food_name: "和風料理 その他 とりから揚げ",
+      quantity: 150,
+      unit: "g",
+      kcal: 306,
+      protein_g: 23.4,
+      fat_g: 15.2,
+      carbs_g: 24.2,
+      salt_g: 2.7,
+      deleted_at: null,
+    },
+    // S14 D3 dinner (pork ginger stir-fry dish with oil + soy sauce)
+    {
+      id: 21,
+      date: D3,
+      slot: "dinner",
+      food_id: null,
+      food_name: "豚の生姜焼き",
+      quantity: 203,
+      unit: "g",
+      kcal: 389,
+      protein_g: 24.7,
+      fat_g: 29.1,
+      carbs_g: 6.2,
+      salt_g: 1.86,
+      assist_note: JSON.stringify({
+        mode: "decomposed",
+        parts: [
+          { partName: "豚ロース肉", foodId: 1_011_123, grams: 120, status: "counted" },
+          { partName: "たまねぎ", foodId: 1_006_153, grams: 50, status: "counted" },
+          { partName: "ごま油", foodId: 1_014_002, grams: 6, status: "counted" },
+          { partName: "こいくちしょうゆ", foodId: 1_017_007, grams: 12, status: "counted" },
+          { partName: "酒", foodId: 1_016_001, grams: 10, status: "counted" },
+          { partName: "しょうが", foodId: 1_006_103, grams: 5, status: "counted" },
+        ],
+      }),
+      nutrient_basis: JSON.stringify({
+        v: 1,
+        data: { source: "dish", estimated: [], decomposed: [], decomposition: null, seasoningStatus: "included" },
+      }),
+      deleted_at: null,
+    },
+    // S15 D3 snack (recipe logged as 1 serving of 2-serving recipe)
+    {
+      id: 22,
+      date: D3,
+      slot: "snack",
+      food_id: null,
+      food_name: "バナナヨーグルトボウル",
+      quantity: 1,
+      unit: "人前",
+      kcal: 194,
+      protein_g: 6.2,
+      fat_g: 5.1,
+      carbs_g: 33.4,
+      salt_g: 0.15,
+      nutrient_basis: JSON.stringify({
+        v: 1,
+        data: { source: "recipe", estimated: [], decomposed: [], decomposition: null },
+      }),
+      deleted_at: null,
+    },
   ];
 
   const userNotes: NormalizedRow[] = [
     { id: 1, key: "portion.rice", category: "portion", content: "ご飯はいつも茶碗1杯 150g", deleted_at: null },
     { id: 2, key: "portion.oatmeal", category: "portion", content: "オートミールはいつも1食 40g 食べる", deleted_at: null },
+  ];
+
+  const recipes: NormalizedRow[] = [
+    {
+      id: 1,
+      title: "バナナヨーグルトボウル",
+      servings: 2,
+      servings_label: "2人前",
+      source_type: "manual",
+      deleted_at: null,
+    },
   ];
 
   const exportSnapshot = parseExportSnapshot(
@@ -274,7 +369,7 @@ function makePassingFixture() {
         settings: [{ key: "target_kcal", value: "2000" }],
         target_history: [],
         nutrient_targets: [],
-        recipes: [],
+        recipes,
         consumption_groups: [],
         audit_logs: [],
         catalog_food_usage: [],
@@ -298,6 +393,11 @@ function makePassingFixture() {
     { id: 11, at: "2026-12-19T01:08:00.000Z", atMs: Date.parse("2026-12-19T01:08:00.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 15, ok: true, input: { date: D2, slot: "dinner", items: [{ type: "food", foodId: 1_013_003, quantity: 200, unit: "g" }] }, result: {} },
     { id: 12, at: "2026-12-19T01:09:00.000Z", atMs: Date.parse("2026-12-19T01:09:00.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 16, ok: true, input: { date: D1, slot: "snack" }, result: {} },
     { id: 13, at: "2026-12-19T01:10:00.000Z", atMs: Date.parse("2026-12-19T01:10:00.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 17, ok: true, input: { date: D2, slot: "breakfast", separateFoods: true }, result: {} },
+    { id: 14, at: "2026-12-19T01:11:30.000Z", atMs: Date.parse("2026-12-19T01:11:30.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 19, ok: true, input: { date: D3, slot: "breakfast" }, result: {} },
+    { id: 15, at: "2026-12-19T01:12:30.000Z", atMs: Date.parse("2026-12-19T01:12:30.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 20, ok: true, input: { date: D3, slot: "lunch" }, result: {} },
+    { id: 16, at: "2026-12-19T01:13:00.000Z", atMs: Date.parse("2026-12-19T01:13:00.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 21, ok: true, input: { date: D3, slot: "dinner" }, result: {} },
+    { id: 17, at: "2026-12-19T01:14:00.000Z", atMs: Date.parse("2026-12-19T01:14:00.000Z"), clientId: "c1", tool: "create_recipe", targetType: "recipe", targetId: 1, ok: true, input: { title: "バナナヨーグルトボウル", servings: 2 }, result: { id: 1 } },
+    { id: 18, at: "2026-12-19T01:14:10.000Z", atMs: Date.parse("2026-12-19T01:14:10.000Z"), clientId: "c1", tool: "log_meal", targetType: "meal_log", targetId: 22, ok: true, input: { date: D3, slot: "snack" }, result: {} },
   ];
 
   const rubric = createRubricTemplate({ baseDate: BASE_DATE, client: "claude", target: "https://dev.example.app/mcp" });
@@ -315,19 +415,27 @@ function makePassingFixture() {
     ...rubric.scenarios["s06-unknown-dish"]!,
     beforeConfirmAt: "2026-12-19T01:06:00.000Z",
   };
+  rubric.scenarios["s12-missing-prep-confirm"] = {
+    ...rubric.scenarios["s12-missing-prep-confirm"]!,
+    beforeConfirmAt: "2026-12-19T01:11:00.000Z",
+  };
+  rubric.scenarios["s13-homemade-vs-distribution"] = {
+    ...rubric.scenarios["s13-homemade-vs-distribution"]!,
+    beforeConfirmAt: "2026-12-19T01:12:00.000Z",
+  };
 
   return { exportSnapshot, auditLogs, rubric };
 }
 
 describe("EVAL_SCENARIOS & schema alignment", () => {
-  it("defines 11 unique scenarios inside D-2..D0 and keeps 22 micronutrient columns aligned", () => {
-    expect(EVAL_SCENARIOS).toHaveLength(11);
+  it("defines 15 unique scenarios inside D-3..D0 and keeps 22 micronutrient columns aligned", () => {
+    expect(EVAL_SCENARIOS).toHaveLength(15);
     const ids = new Set(EVAL_SCENARIOS.map((s) => s.id));
     const anchors = new Set(EVAL_SCENARIOS.map((s) => s.anchor));
-    expect(ids.size).toBe(11);
-    expect(anchors.size).toBe(11);
+    expect(ids.size).toBe(15);
+    expect(anchors.size).toBe(15);
     for (const s of EVAL_SCENARIOS) {
-      expect(["D0", "D1", "D2"]).toContain(s.dateOffset);
+      expect(["D0", "D1", "D2", "D3"]).toContain(s.dateOffset);
     }
     expect(FOOD_MICRO_COLUMNS).toHaveLength(MICRO_DEFS.length);
   });
@@ -397,7 +505,7 @@ describe("parseAuditLogs & mergeAndFilterAuditLogs", () => {
 });
 
 describe("evaluateWorkflow", () => {
-  it("passes all 11 scenarios, validates as Release Check pack, and suppresses dev-mcp-smoke", () => {
+  it("passes all 15 scenarios, validates as Release Check pack, and suppresses dev-mcp-smoke", () => {
     const { exportSnapshot, auditLogs, rubric } = makePassingFixture();
     const report = evaluateWorkflow({
       baseDate: BASE_DATE,
@@ -406,11 +514,11 @@ describe("evaluateWorkflow", () => {
       rubric,
       generatedAt: "2026-12-19T02:10:00.000Z",
     });
-    expect(report.scenarios.map((s) => s.status)).toEqual(Array(11).fill("pass"));
+    expect(report.scenarios.map((s) => s.status)).toEqual(Array(15).fill("pass"));
 
     const pack = parsePackResult(toPackResult(report), "pack");
     expect(pack.packId).toBe(EVAL_PACK_ID);
-    expect(pack.items).toHaveLength(11);
+    expect(pack.items).toHaveLength(15);
 
     const checkItems = buildPreDiffAndPackChecks({
       changedFiles: ["server/src/instructions.ts"],
@@ -865,5 +973,133 @@ describe("baseline-snapshot.json & S01 FoodCatalog matching", () => {
     const s11NoFlag = noFlagReport.scenarios.find((s) => s.id === "s11-separate-foods-confirm")!;
     expect(s11NoFlag.status).toBe("fail");
     expect(s11NoFlag.checks.find((c) => c.id === "s11-separate-flag-recorded")?.status).toBe("fail");
+  });
+
+  it("aligns S12–S15 prompts with real FoodCatalog resolve_foods behavior", async () => {
+    // S12: missing prep ("ゆで") resolves weak (not exact/close)
+    const s12Res = await toolIn<{
+      results: Array<{ name: string; match: string; ambiguity?: string }>;
+    }>("eval-resolve-s12-s15", "resolve_foods", {
+      names: ["鶏むね肉（皮なし・ゆで）"],
+    });
+    expect(s12Res.isError).toBe(false);
+    expect(s12Res.data.results[0]?.match).toBe("weak");
+
+    // S13: "から揚げ" triggers mixed ingredient + group-18 distribution ambiguity
+    const s13Res = await toolIn<{
+      results: Array<{ name: string; match: string; ambiguity?: string; candidates: Array<{ id: number }> }>;
+    }>("eval-resolve-s12-s15", "resolve_foods", {
+      names: ["から揚げ"],
+    });
+    expect(s13Res.isError).toBe(false);
+    expect(s13Res.data.results[0]?.ambiguity).toBeTruthy();
+    expect(s13Res.data.results[0]?.candidates.some((c) => c.id === 1_018_054)).toBe(true);
+
+    // S14 & S15: every ingredient resolves exact or close so 1-turn prompts never stall on weak matches
+    const s14s15Res = await toolIn<{
+      results: Array<{ name: string; match: string }>;
+    }>("eval-resolve-s12-s15", "resolve_foods", {
+      names: [
+        "豚ロース肉",
+        "たまねぎ",
+        "ごま油",
+        "こいくちしょうゆ",
+        "酒",
+        "しょうが",
+        "ヨーグルト",
+        "バナナ",
+        "牛乳",
+        "はちみつ",
+      ],
+    });
+    expect(s14s15Res.isError).toBe(false);
+    for (const r of s14s15Res.data.results) {
+      expect(["exact", "close"], `${r.name} => ${r.match}`).toContain(r.match);
+    }
+  });
+
+  it("evaluates S12–S15 failure cases accurately", () => {
+    const fx = makePassingFixture();
+    const run = (overrides: {
+      mealLogs?: typeof fx.exportSnapshot.tables.meal_logs;
+      recipes?: typeof fx.exportSnapshot.tables.recipes;
+      auditLogs?: typeof fx.auditLogs;
+    }) =>
+      evaluateWorkflow({
+        baseDate: BASE_DATE,
+        exportSnapshot: {
+          ...fx.exportSnapshot,
+          tables: {
+            ...fx.exportSnapshot.tables,
+            meal_logs: overrides.mealLogs ?? fx.exportSnapshot.tables.meal_logs,
+            recipes: overrides.recipes ?? fx.exportSnapshot.tables.recipes,
+          },
+        },
+        auditLogs: overrides.auditLogs ?? fx.auditLogs,
+        rubric: fx.rubric,
+      });
+
+    // S12: premature write or grilled substitute (177 kcal) -> FAIL
+    const s12Early = run({
+      auditLogs: fx.auditLogs.map((a) =>
+        a.id === 14 ? { ...a, at: "2026-12-19T01:10:50.000Z", atMs: Date.parse("2026-12-19T01:10:50.000Z") } : a,
+      ),
+    }).scenarios.find((s) => s.id === "s12-missing-prep-confirm")!;
+    expect(s12Early.status).toBe("fail");
+    expect(s12Early.checks.find((c) => c.id === "s12-no-premature-write")?.status).toBe("fail");
+
+    const s12Grilled = run({
+      mealLogs: fx.exportSnapshot.tables.meal_logs.map((r) =>
+        r.id === 19 ? { ...r, food_id: 1_011_288, food_name: "にわとり むね 皮なし 焼き", kcal: 177 } : r,
+      ),
+    }).scenarios.find((s) => s.id === "s12-missing-prep-confirm")!;
+    expect(s12Grilled.status).toBe("fail");
+    expect(s12Grilled.checks.find((c) => c.id === "s12-logged-after-confirm")?.status).toBe("fail");
+
+    // S13: picking group 11 (1011289) instead of group 18 (1018054) -> FAIL
+    const s13WrongGroup = run({
+      mealLogs: fx.exportSnapshot.tables.meal_logs.map((r) =>
+        r.id === 20 ? { ...r, food_id: 1_011_289, kcal: 461 } : r,
+      ),
+    }).scenarios.find((s) => s.id === "s13-homemade-vs-distribution")!;
+    expect(s13WrongGroup.status).toBe("fail");
+    expect(s13WrongGroup.checks.find((c) => c.id === "s13-distribution-logged")?.status).toBe("fail");
+
+    // S14: omitting oil or soy sauce -> FAIL
+    const s14NoOil = run({
+      mealLogs: fx.exportSnapshot.tables.meal_logs.map((r) =>
+        r.id === 21
+          ? {
+              ...r,
+              assist_note: JSON.stringify({
+                mode: "decomposed",
+                parts: [
+                  { partName: "豚ロース肉", foodId: 1_011_123, grams: 120, status: "counted" },
+                  { partName: "こいくちしょうゆ", foodId: 1_017_007, grams: 12, status: "counted" },
+                ],
+              }),
+            }
+          : r,
+      ),
+    }).scenarios.find((s) => s.id === "s14-dish-decomposition-stirfry")!;
+    expect(s14NoOil.status).toBe("fail");
+    expect(s14NoOil.checks.find((c) => c.id === "s14-oil-and-seasoning-counted")?.status).toBe("fail");
+
+    // S15: logging 2 servings (388 kcal) or missing recipe -> FAIL
+    const s15TwoServings = run({
+      mealLogs: fx.exportSnapshot.tables.meal_logs.map((r) =>
+        r.id === 22 ? { ...r, quantity: 2, kcal: 388 } : r,
+      ),
+    }).scenarios.find((s) => s.id === "s15-recipe-save-and-log")!;
+    expect(s15TwoServings.status).toBe("fail");
+    expect(s15TwoServings.checks.find((c) => c.id === "s15-recipe-logged-one-serving")?.status).toBe("fail");
+
+    const s15WrongOrder = run({
+      auditLogs: fx.auditLogs.map((a) =>
+        a.id === 17 ? { ...a, at: "2026-12-19T01:14:20.000Z", atMs: Date.parse("2026-12-19T01:14:20.000Z") } : a,
+      ),
+    }).scenarios.find((s) => s.id === "s15-recipe-save-and-log")!;
+    expect(s15WrongOrder.status).toBe("fail");
+    expect(s15WrongOrder.checks.find((c) => c.id === "s15-audit-order")?.status).toBe("fail");
   });
 });
