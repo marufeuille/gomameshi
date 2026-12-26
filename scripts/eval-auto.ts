@@ -1,20 +1,29 @@
-// Automated Gemini runner for the GOMA-270 evaluation pack.
+// Automated multi-model runner for the GOMA-270 evaluation pack.
 //
 // Starts an isolated local `wrangler dev --local --test-scheduled` instance,
-// authorizes via OAuth 2.1 (ACCESS_DEV_BYPASS=1), runs the PR #97 scenarios
-// (S01, S02, S04 PNG, S05 PNG, S06, S07, S08 multi-thread, S09) with Gemini
-// Function Calling, triggers the scheduled backup to extract a real
-// UserSnapshot from local R2, scores everything via PR #97's evaluateWorkflow(),
-// and outputs a Release Check pack JSON (schemaVersion: 1).
+// authorizes via OAuth 2.1 (ACCESS_DEV_BYPASS=1), runs the 10 automatable
+// scenarios (S01, S02, S04 PNG, S05 PNG, S06, S07, S08 multi-thread, S09, S10,
+// S11) with Gemini Function Calling or an OpenAI-compatible Chat Completions
+// API (OpenRouter, OpenAI, or custom --base-url), triggers the scheduled backup
+// to extract a real UserSnapshot from local R2, scores everything via
+// evaluateWorkflow(), and outputs a Release Check pack JSON (schemaVersion: 1).
 //
 // Usage:
 //   bun scripts/eval-auto.ts [--out <file.json>] [--report-out <file.json>]
-//     [--model <name>] [--scenarios <id[,id...]>] [--date YYYY-MM-DD]
+//     [--provider <gemini|openrouter|openai|openai-compat>] [--base-url <url>]
+//     [--model <name>] [--thinking-level <MINIMAL|LOW|MEDIUM|HIGH|XHIGH>]
+//     [--scenarios <id[,id...]>] [--date YYYY-MM-DD] [--trace-all]
 //     [--smoke-only] [--no-fail-exit]
 //
 // Env:
-//   GEMINI_API_KEY   Google AI Studio API key (required unless --smoke-only)
-//   GEMINI_MODEL     Optional model override (default: gemini-helium)
+//   GEMINI_API_KEY       Google AI Studio API key (provider=gemini)
+//   OPENROUTER_API_KEY   OpenRouter API key (provider=openrouter)
+//   OPENAI_API_KEY       OpenAI API key (provider=openai)
+//   EVAL_API_KEY         Generic API key fallback for non-gemini providers
+//   EVAL_PROVIDER        Optional provider override (default: gemini)
+//   EVAL_BASE_URL        Optional OpenAI-compatible base URL (fallback: OPENAI_BASE_URL)
+//   EVAL_MODEL           Optional model override (fallback: GEMINI_MODEL)
+//   EVAL_THINKING_LEVEL  Optional thinking/reasoning level (fallback: GEMINI_THINKING_LEVEL)
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -32,12 +41,21 @@ import {
   formatScenarioTrace,
   formatTokenUsageLine,
   formatUsageSummaryReport,
+  isLoopbackHttpUrl,
+  parseEvalThinkingLevel,
   redactSecrets,
+  resolveProviderBaseUrl,
   runGeminiMultiTurn,
+  runOpenAICompatMultiTurn,
   sumGeminiTokenUsage,
   toAutoPackResult,
   toGeminiFunctionDeclarations,
+  toOpenAITools,
+  toReasoningEffort,
   validateGeminiModel,
+  validateOpenAIModel,
+  type EvalApiProvider,
+  type EvalThinkingLevel,
   type GeminiTokenUsage,
   type InlineImageData,
   type McpToolDefinition,
@@ -66,8 +84,11 @@ const USAGE = `usage: bun scripts/eval-auto.ts [options]
 Options:
   --out <file.json>              Write Release Check pack JSON (default: stdout)
   --report-out <file.json>       Write full PR #97 EvalReport JSON
-  --model <name>                 Gemini model (default: GEMINI_MODEL or ${DEFAULT_EVAL_AUTO_MODEL})
-  --scenarios <id[,id...]>       Comma-separated scenario IDs (default: 8 automatable scenarios)
+  --provider <name>              API provider: gemini | openrouter | openai | openai-compat (default: gemini)
+  --base-url <url>               OpenAI-compatible base URL (implies openai-compat if --provider omitted)
+  --model <name>                 Model ID (gemini default: ${DEFAULT_EVAL_AUTO_MODEL}; required for non-gemini)
+  --thinking-level <level>       Thinking / reasoning effort: MINIMAL | LOW | MEDIUM | HIGH | XHIGH
+  --scenarios <id[,id...]>       Comma-separated scenario IDs (default: 10 automatable scenarios)
   --date <YYYY-MM-DD>            Base date D0 in JST (default: today JST)
   --trace-all                    Print conversation and tool traces for all executed scenarios (default: fail/manual only)
   --smoke-only                   Verify local wrangler dev, OAuth, MCP, scheduled backup, and R2 snapshot only
@@ -432,10 +453,59 @@ function loadAttachment(attachmentPath: string): InlineImageData {
   return { mimeType, data };
 }
 
+const VALID_PROVIDERS = new Set<EvalApiProvider>([
+  "gemini",
+  "openrouter",
+  "openai",
+  "openai-compat",
+]);
+
+function resolveApiKey(provider: EvalApiProvider): string {
+  if (provider === "gemini") {
+    return process.env.GEMINI_API_KEY?.trim() || "";
+  }
+  if (provider === "openrouter") {
+    return (
+      process.env.OPENROUTER_API_KEY?.trim() ||
+      process.env.EVAL_API_KEY?.trim() ||
+      process.env.OPENAI_API_KEY?.trim() ||
+      ""
+    );
+  }
+  if (provider === "openai") {
+    return (
+      process.env.OPENAI_API_KEY?.trim() ||
+      process.env.EVAL_API_KEY?.trim() ||
+      ""
+    );
+  }
+  return (
+    process.env.EVAL_API_KEY?.trim() ||
+    process.env.OPENAI_API_KEY?.trim() ||
+    process.env.OPENROUTER_API_KEY?.trim() ||
+    ""
+  );
+}
+
+function requiredApiKeyHint(provider: EvalApiProvider): string {
+  if (provider === "gemini") return "GEMINI_API_KEY";
+  if (provider === "openrouter") return "OPENROUTER_API_KEY (or EVAL_API_KEY)";
+  if (provider === "openai") return "OPENAI_API_KEY (or EVAL_API_KEY)";
+  return "EVAL_API_KEY (or OPENAI_API_KEY / OPENROUTER_API_KEY)";
+}
+
 function parseArgs(argv: string[]) {
   let outPath: string | null = null;
   let reportOutPath: string | null = null;
-  let model = process.env.GEMINI_MODEL?.trim() || DEFAULT_EVAL_AUTO_MODEL;
+  let rawProvider = process.env.EVAL_PROVIDER?.trim().toLowerCase() || "";
+  let rawBaseUrl =
+    process.env.EVAL_BASE_URL?.trim() || process.env.OPENAI_BASE_URL?.trim() || "";
+  let rawModel =
+    process.env.EVAL_MODEL?.trim() || process.env.GEMINI_MODEL?.trim() || "";
+  let rawThinkingLevel =
+    process.env.EVAL_THINKING_LEVEL?.trim() ||
+    process.env.GEMINI_THINKING_LEVEL?.trim() ||
+    "";
   let rawScenarios: string | null = null;
   let baseDate = todayJst();
   let traceAll = false;
@@ -459,8 +529,14 @@ function parseArgs(argv: string[]) {
       outPath = argv[++i] ?? fail("missing value for --out");
     } else if (arg === "--report-out") {
       reportOutPath = argv[++i] ?? fail("missing value for --report-out");
+    } else if (arg === "--provider") {
+      rawProvider = (argv[++i] ?? fail("missing value for --provider")).trim().toLowerCase();
+    } else if (arg === "--base-url") {
+      rawBaseUrl = (argv[++i] ?? fail("missing value for --base-url")).trim();
     } else if (arg === "--model") {
-      model = (argv[++i] ?? fail("missing value for --model")).trim();
+      rawModel = (argv[++i] ?? fail("missing value for --model")).trim();
+    } else if (arg === "--thinking-level") {
+      rawThinkingLevel = (argv[++i] ?? fail("missing value for --thinking-level")).trim();
     } else if (arg === "--scenarios") {
       rawScenarios = argv[++i] ?? fail("missing value for --scenarios");
     } else if (arg === "--date") {
@@ -472,16 +548,61 @@ function parseArgs(argv: string[]) {
   if (!isValidIsoDate(baseDate)) {
     fail(`invalid --date (expected YYYY-MM-DD): ${baseDate}`);
   }
+
+  const effectiveProvider = (
+    rawProvider || (rawBaseUrl ? "openai-compat" : "gemini")
+  ) as EvalApiProvider;
+  if (!VALID_PROVIDERS.has(effectiveProvider)) {
+    fail(
+      `unknown --provider "${effectiveProvider}" (expected: gemini | openrouter | openai | openai-compat)`,
+    );
+  }
+
+  let baseUrl = "";
+  if (effectiveProvider !== "gemini") {
+    try {
+      baseUrl = resolveProviderBaseUrl(effectiveProvider, rawBaseUrl);
+    } catch (e) {
+      fail(e instanceof Error ? e.message : String(e));
+    }
+  } else if (rawBaseUrl) {
+    fail("--base-url cannot be used with --provider gemini (use openai-compat instead)");
+  }
+
+  const modelInput =
+    rawModel || (effectiveProvider === "gemini" ? DEFAULT_EVAL_AUTO_MODEL : "");
+  if (!modelInput) {
+    fail(
+      `--model (or EVAL_MODEL) is required when --provider is "${effectiveProvider}"`,
+    );
+  }
+
   let validatedModel: string;
   try {
-    validatedModel = validateGeminiModel(model);
+    validatedModel =
+      effectiveProvider === "gemini"
+        ? validateGeminiModel(modelInput)
+        : validateOpenAIModel(modelInput);
   } catch (e) {
     fail(e instanceof Error ? e.message : String(e));
   }
+
+  let thinkingLevel: EvalThinkingLevel | undefined;
+  if (rawThinkingLevel) {
+    try {
+      thinkingLevel = parseEvalThinkingLevel(rawThinkingLevel);
+    } catch (e) {
+      fail(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   return {
     outPath,
     reportOutPath,
+    provider: effectiveProvider,
+    baseUrl,
     model: validatedModel,
+    thinkingLevel,
     rawScenarios,
     baseDate,
     traceAll,
@@ -492,9 +613,13 @@ function parseArgs(argv: string[]) {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
-  if (!args.smokeOnly && !apiKey) {
-    fail("GEMINI_API_KEY is not set (use --smoke-only for local verification).");
+  const apiKey = resolveApiKey(args.provider);
+  const allowEmptyKey =
+    args.provider === "openai-compat" && isLoopbackHttpUrl(args.baseUrl);
+  if (!args.smokeOnly && !apiKey && !allowEmptyKey) {
+    fail(
+      `${requiredApiKeyHint(args.provider)} is not set (use --smoke-only for local verification).`,
+    );
   }
 
   const knownIds = new Set(EVAL_SCENARIOS.map((s) => s.id));
@@ -518,7 +643,14 @@ async function main(): Promise<void> {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "gomameshi-eval-"));
   const origin = `http://127.0.0.1:${port}`;
   const mcpUrl = `${origin}/mcp`;
-  const targetLabel = `local-wrangler-dev (${args.model})`;
+  const labelParts = [args.model];
+  if (args.provider !== "gemini") {
+    labelParts.push(args.provider);
+  }
+  if (args.thinkingLevel) {
+    labelParts.push(`thinking=${args.thinkingLevel}`);
+  }
+  const targetLabel = `local-wrangler-dev (${labelParts.join(", ")})`;
 
   let child: ChildProcess | null = null;
   let token = "";
@@ -561,6 +693,7 @@ async function main(): Promise<void> {
     const { instructions } = await client.initialize();
     const tools = await client.listTools();
     const functionDeclarations = toGeminiFunctionDeclarations(tools);
+    const openAiTools = toOpenAITools(tools);
     const profileRes = await client.callTool("get_profile", {});
     if (!profileRes.ok) {
       throw new Error(`get_profile smoke failed: ${JSON.stringify(profileRes.data)}`);
@@ -569,7 +702,7 @@ async function main(): Promise<void> {
     if (args.smokeOnly) {
       const snapshot = await exportLocalUserSnapshot(origin, tmpDir, wranglerCmd);
       console.error(
-        `Smoke OK: instructions=${instructions.length} chars, tools=${tools.length}, declarations=${functionDeclarations.length}, snapshotTables=${Object.keys(snapshot.tables).length}`,
+        `Smoke OK: provider=${args.provider}, instructions=${instructions.length} chars, tools=${tools.length}, declarations=${functionDeclarations.length}, openAiTools=${openAiTools.length}, snapshotTables=${Object.keys(snapshot.tables).length}`,
       );
       return;
     }
@@ -598,20 +731,42 @@ async function main(): Promise<void> {
             : {}),
         }));
 
-        await runGeminiMultiTurn({
-          apiKey,
-          model: args.model,
-          systemInstruction: instructions,
-          functionDeclarations,
-          userTurns,
-          executeTool: async (name, toolArgs) => client.callTool(name, toolArgs),
-          onUsage: (callUsage) => {
-            scenarioUsage = addGeminiTokenUsage(scenarioUsage, callUsage);
-          },
-          onTurnTrace: (trace) => {
-            scenarioTraces.push(trace);
-          },
-        });
+        if (args.provider === "gemini") {
+          await runGeminiMultiTurn({
+            apiKey,
+            model: args.model,
+            systemInstruction: instructions,
+            functionDeclarations,
+            userTurns,
+            executeTool: async (name, toolArgs) => client.callTool(name, toolArgs),
+            ...(args.thinkingLevel ? { thinkingLevel: args.thinkingLevel } : {}),
+            onUsage: (callUsage) => {
+              scenarioUsage = addGeminiTokenUsage(scenarioUsage, callUsage);
+            },
+            onTurnTrace: (trace) => {
+              scenarioTraces.push(trace);
+            },
+          });
+        } else {
+          await runOpenAICompatMultiTurn({
+            apiKey,
+            baseUrl: args.baseUrl,
+            model: args.model,
+            systemInstruction: instructions,
+            tools: openAiTools,
+            userTurns,
+            executeTool: async (name, toolArgs) => client.callTool(name, toolArgs),
+            ...(args.thinkingLevel
+              ? { reasoningEffort: toReasoningEffort(args.thinkingLevel) }
+              : {}),
+            onUsage: (callUsage) => {
+              scenarioUsage = addGeminiTokenUsage(scenarioUsage, callUsage);
+            },
+            onTurnTrace: (trace) => {
+              scenarioTraces.push(trace);
+            },
+          });
+        }
         if (scenario.supportsBeforeConfirmAt) {
           await new Promise((resolve) => setTimeout(resolve, 50));
         }

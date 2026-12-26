@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_AUTO_SCENARIO_IDS,
+  OPENAI_API_BASE,
+  OPENROUTER_API_BASE,
   buildAutoEvalReport,
   buildAutoRubric,
   buildGeminiTurnPayload,
@@ -8,16 +10,25 @@ import {
   estimateGeminiCostUsd,
   extractGeminiResponse,
   extractGeminiUsageMetadata,
+  extractOpenAIUsage,
   formatPackUsageSummary,
   formatScenarioTrace,
   formatUsageSummaryReport,
+  normalizeOpenAIBaseUrl,
+  parseEvalThinkingLevel,
   redactSecrets,
   resolveGeminiPricing,
+  resolveModelPricing,
+  resolveProviderBaseUrl,
   runGeminiMultiTurn,
+  runOpenAICompatMultiTurn,
   sanitizeJsonSchemaForGemini,
   toAutoPackResult,
   toGeminiFunctionDeclarations,
+  toOpenAITools,
+  toReasoningEffort,
   validateGeminiModel,
+  validateOpenAIModel,
   type ScenarioTurnTrace,
 } from "../scripts/evalAuto";
 import type { EvalReport } from "../scripts/evalWorkflow";
@@ -620,5 +631,225 @@ describe("Gemini usage, cost estimation, redaction, and trace formatting", () =>
     expect(summaryText).toContain("S08 [FAIL]");
     expect(summaryText).toContain("TOTAL");
     expect(formatPackUsageSummary(defaultAuto.autoRun.totalUsage, "gemini-helium")).toContain("model=gemini-helium");
+  });
+});
+
+describe("OpenAI-compatible multi-model runner, pricing, and thinking-level helpers", () => {
+  it("resolves pricing for newer Gemini and OpenRouter/Meta/OpenAI models", () => {
+    expect(resolveGeminiPricing("gemini-3.5-flash-lite")?.inputPerMillionUsd).toBe(0.3);
+    expect(resolveGeminiPricing("gemini-3.8-flash")?.outputPerMillionUsd).toBe(3.75);
+    expect(resolveGeminiPricing("gemini-3.1-flash-lite")?.inputPerMillionUsd).toBe(0.25);
+    expect(resolveModelPricing("meta/muse-spark-1.2")?.modelPrefix).toBe("muse-spark-1.2");
+    expect(resolveModelPricing("meta/muse-ember-1.1:free")?.modelPrefix).toBe("muse-ember-1.1");
+    expect(resolveModelPricing("openai/gpt-4.1-mini")?.modelPrefix).toBe("gpt-4.1-mini");
+    expect(resolveModelPricing("unknown-vendor/unknown-model")).toBeNull();
+    // Gemini-only resolver stays null for unknown models.
+    expect(resolveGeminiPricing("unknown-model")).toBeNull();
+  });
+
+  it("validates OpenAI-compatible models, base URLs, and thinking levels", () => {
+    expect(validateOpenAIModel("  meta/muse-spark-1.2  ")).toBe("meta/muse-spark-1.2");
+    expect(validateOpenAIModel("meta/muse-ember-1.1:free")).toBe("meta/muse-ember-1.1:free");
+    expect(() => validateOpenAIModel("")).toThrow(/empty/);
+    expect(() => validateOpenAIModel("bad model!")).toThrow(/Invalid model name/);
+
+    expect(normalizeOpenAIBaseUrl("https://openrouter.ai/api/v1")).toBe(
+      "https://openrouter.ai/api/v1/chat/completions",
+    );
+    expect(normalizeOpenAIBaseUrl("https://example.com/v1/chat/completions/")).toBe(
+      "https://example.com/v1/chat/completions",
+    );
+    expect(normalizeOpenAIBaseUrl("http://127.0.0.1:11434/v1")).toBe(
+      "http://127.0.0.1:11434/v1/chat/completions",
+    );
+    expect(() => normalizeOpenAIBaseUrl("http://example.com/v1")).toThrow(/Insecure base URL/);
+
+    expect(resolveProviderBaseUrl("openrouter")).toBe(`${OPENROUTER_API_BASE}/chat/completions`);
+    expect(resolveProviderBaseUrl("openai")).toBe(`${OPENAI_API_BASE}/chat/completions`);
+    expect(() => resolveProviderBaseUrl("openai-compat")).toThrow(/requires --base-url/);
+
+    expect(parseEvalThinkingLevel("minimal")).toBe("MINIMAL");
+    expect(parseEvalThinkingLevel("High")).toBe("HIGH");
+    expect(toReasoningEffort("MINIMAL")).toBe("minimal");
+    expect(() => parseEvalThinkingLevel("turbo")).toThrow(/Invalid thinking level/);
+  });
+
+  it("converts MCP tools to OpenAI tool definitions", () => {
+    expect(
+      toOpenAITools([
+        {
+          name: "get_profile",
+          description: "Read profile",
+          inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object" },
+        },
+      ]),
+    ).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "get_profile",
+          description: "Read profile",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+    ]);
+  });
+
+  it("parses OpenAI usage without double-counting reasoning tokens", () => {
+    const usage = extractOpenAIUsage({
+      usage: {
+        prompt_tokens: 1_000_000,
+        completion_tokens: 200_000,
+        total_tokens: 1_200_000,
+        prompt_tokens_details: { cached_tokens: 500_000 },
+        completion_tokens_details: { reasoning_tokens: 80_000 },
+      },
+    });
+    expect(usage).toEqual({
+      apiCalls: 1,
+      promptTokenCount: 1_000_000,
+      cachedContentTokenCount: 500_000,
+      candidatesTokenCount: 120_000,
+      thoughtsTokenCount: 80_000,
+      totalTokenCount: 1_200_000,
+    });
+
+    const est = estimateGeminiCostUsd(usage!, "meta/muse-spark-1.2");
+    expect(est).not.toBeNull();
+    expect(est!.outputTokens).toBe(200_000);
+    // 0.5M * $1.25 = $0.625, 0.5M * $0.15 = $0.075, 0.2M * $4.25 = $0.85 -> $1.55
+    expect(est!.totalCostUsd).toBeCloseTo(1.55, 8);
+    expect(extractOpenAIUsage({})).toBeNull();
+  });
+
+  it("runs OpenAI-compatible multi-turn with image_url, reasoning fields, invalid JSON recovery, newThread reset, and redaction", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    let callIdx = 0;
+    const fetcher = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      seenBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      callIdx++;
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  reasoning_content: "thinking...",
+                  tool_calls: [
+                    { id: "tc_bad", type: "function", function: { name: "log_meal", arguments: "{broken" } },
+                    { id: "tc_ok", type: "function", function: { name: "get_profile", arguments: "{}" } },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: `reply-${callIdx}` } }],
+          usage: { prompt_tokens: 120, completion_tokens: 10, total_tokens: 130 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const completed: string[] = [];
+    const executeTool = vi.fn(async () => ({ ok: true, data: { notes: [] } }));
+    const traces = await runOpenAICompatMultiTurn({
+      apiKey: "sk-test-secret",
+      baseUrl: OPENROUTER_API_BASE,
+      model: "meta/muse-spark-1.2",
+      systemInstruction: "sys-rules",
+      tools: toOpenAITools([{ name: "get_profile", description: "Profile", inputSchema: { type: "object" } }]),
+      reasoningEffort: "low",
+      userTurns: [
+        {
+          text: "写真です",
+          inlineImage: { mimeType: "image/png", data: "QUJD" },
+          onTurnComplete: (ts) => completed.push(ts),
+        },
+        { text: "新スレッド", newThread: true },
+      ],
+      executeTool,
+      fetcher,
+      nowIso: () => "2026-12-26T00:00:00.000Z",
+    });
+
+    expect(seenBodies[0]?.reasoning_effort).toBe("low");
+    const firstMsgs = seenBodies[0]?.messages as Array<{ role: string; content: unknown }>;
+    expect(firstMsgs[0]).toEqual({ role: "system", content: "sys-rules" });
+    expect(firstMsgs[1]?.content).toEqual([
+      { type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } },
+      { type: "text", text: "写真です" },
+    ]);
+
+    const round2Msgs = seenBodies[1]?.messages as Array<Record<string, unknown>>;
+    expect(round2Msgs[2]?.reasoning_content).toBe("thinking...");
+    expect(round2Msgs[3]).toMatchObject({ role: "tool", tool_call_id: "tc_bad" });
+    expect(String(round2Msgs[3]?.content)).toContain("Invalid JSON arguments");
+    expect(round2Msgs[4]).toMatchObject({ role: "tool", tool_call_id: "tc_ok" });
+
+    const newThreadMsgs = seenBodies[2]?.messages as Array<{ role: string; content: unknown }>;
+    expect(newThreadMsgs).toEqual([
+      { role: "system", content: "sys-rules" },
+      { role: "user", content: "新スレッド" },
+    ]);
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    expect(completed).toEqual(["2026-12-26T00:00:00.000Z"]);
+    expect(traces[0]?.toolCalls[0]?.ok).toBe(false);
+    expect(traces[0]?.toolCalls[1]?.ok).toBe(true);
+    expect(traces[1]?.newThread).toBe(true);
+  });
+
+  it("redacts API key on error and preserves partial traces in OpenAI-compatible runner", async () => {
+    let callIdx = 0;
+    const fetcher = vi.fn(async () => {
+      callIdx++;
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [{ id: "c1", type: "function", function: { name: "get_profile", arguments: "{}" } }],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("bad key MY_OR_SECRET_KEY", { status: 401 });
+    }) as unknown as typeof fetch;
+
+    const seenTraces: ScenarioTurnTrace[] = [];
+    await expect(
+      runOpenAICompatMultiTurn({
+        apiKey: "MY_OR_SECRET_KEY",
+        baseUrl: OPENROUTER_API_BASE,
+        model: "meta/muse-spark-1.2",
+        systemInstruction: "sys",
+        tools: [],
+        userTurns: [{ text: "hello" }],
+        executeTool: async () => ({ ok: true, data: {} }),
+        maxRetries: 1,
+        fetcher,
+        onTurnTrace: (t) => seenTraces.push(t),
+      }),
+    ).rejects.toThrow(/\[REDACTED\]/);
+
+    // 401 is non-retryable, so exactly 2 calls (round 1 + round 2).
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(seenTraces).toHaveLength(1);
+    expect(seenTraces[0]?.toolCalls).toHaveLength(1);
+    expect(seenTraces[0]?.usage.totalTokenCount).toBe(60);
   });
 });

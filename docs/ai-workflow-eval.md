@@ -249,29 +249,55 @@ rsvg-convert -w 800 docs/ai-workflow-eval/fixtures/s05-nutrition-label.svg -o do
 
 将来、API 経由の自動マルチターン評価ハーネスを導入する場合は、`.github/workflows/release.yml` 内で同じ `schemaVersion: 1` の結果 JSON を生成し、`bun scripts/release-check.ts --pack <file.json>` に渡すことでそのままリリーステストへ組み込めます。
 
-### Gemini 自動実行ランナー（`bun run eval:auto`）
+### 自動実行ランナー（`bun run eval:auto`）
 
-ローカルの `wrangler dev --local --test-scheduled`（一時ディレクトリ永続化・OAuth 2.1 + 本物の `UserDb`）を起動し、Gemini API（`GEMINI_API_KEY`、既定 `gemini-helium`）で Web 検索が必要な S03 を除く **10 シナリオ（S01, S02, S04 PNG 画像, S05 PNG 画像, S06, S07, S08 スレッド切替, S09, S10, S11）** を自動実行し、上記の `evaluateWorkflow()` で採点します。
+ローカルの `wrangler dev --local --test-scheduled`（一時ディレクトリ永続化・OAuth 2.1 + 本物の `UserDb`）を起動し、Gemini API（`GEMINI_API_KEY`、既定 `gemini-helium`）または OpenAI 互換 Chat Completions API（OpenRouter / OpenAI / 任意の `--base-url`）で Web 検索が必要な S03 を除く **10 シナリオ（S01, S02, S04 PNG 画像, S05 PNG 画像, S06, S07, S08 スレッド切替, S09, S10, S11）** を自動実行し、上記の `evaluateWorkflow()` で採点します。
 
 ```sh
-# 起動・OAuth・MCP・scheduled バックアップ・R2 スナップショット回収の疎通のみ（GEMINI_API_KEY 不要）
+# 起動・OAuth・MCP・scheduled バックアップ・R2 スナップショット回収の疎通のみ（API キー不要）
 bun run eval:auto -- --smoke-only
 
-# 10 シナリオを自動実行し、Release Check 取り込み用 JSON を出力
+# 10 シナリオを自動実行し、Release Check 取り込み用 JSON を出力（Gemini 既定）
 GEMINI_API_KEY=... bun run eval:auto -- --out /tmp/ai-workflow-eval.json
 bun run release:check -- --phase pre --pack /tmp/ai-workflow-eval.json
 
-# モデル切替・全シナリオの会話/ツールトレース出力・詳細レポート JSON 保存
+# Gemini のモデル切替・思考レベル指定・全シナリオトレース・詳細レポート JSON 保存
 GEMINI_API_KEY=... bun run eval:auto -- \
-  --model gemini-2.5-flash \
+  --model gemini-3.5-flash-lite \
+  --thinking-level MINIMAL \
   --trace-all \
   --out /tmp/ai-workflow-eval.json \
   --report-out /tmp/ai-workflow-eval-report.json
+
+# OpenRouter 経由で他社モデル（例: Meta Muse Spark / Muse Ember）を評価
+OPENROUTER_API_KEY=... bun run eval:auto -- \
+  --provider openrouter \
+  --model meta/muse-spark-1.2 \
+  --out /tmp/ai-workflow-eval-muse.json
+
+OPENROUTER_API_KEY=... bun run eval:auto -- \
+  --provider openrouter \
+  --model meta/muse-ember-1.1 \
+  --out /tmp/ai-workflow-eval-ember.json
+
+# 任意の OpenAI 互換エンドポイント（--base-url 指定時は openai-compat 扱い）
+EVAL_API_KEY=... bun run eval:auto -- \
+  --base-url https://api.example.com/v1 \
+  --model my-model \
+  --out /tmp/ai-workflow-eval-custom.json
 ```
+
+主なオプション・環境変数:
+
+- `--provider <gemini|openrouter|openai|openai-compat>`（環境変数 `EVAL_PROVIDER`、既定 `gemini`。`--base-url` のみ指定時は `openai-compat`）
+- `--base-url <url>`（環境変数 `EVAL_BASE_URL` / `OPENAI_BASE_URL`。`https://` のみ許可し、`http://` は `localhost` / `127.0.0.1` / `[::1]` のみ可）
+- `--model <name>`（環境変数 `EVAL_MODEL` / `GEMINI_MODEL`。`gemini` 以外は必須）
+- `--thinking-level <MINIMAL|LOW|MEDIUM|HIGH|XHIGH>`（環境変数 `EVAL_THINKING_LEVEL` / `GEMINI_THINKING_LEVEL`。OpenAI 互換では小文字の `reasoning_effort` として送信）
+- API キー: `gemini` は `GEMINI_API_KEY`、`openrouter` は `OPENROUTER_API_KEY`、`openai` は `OPENAI_API_KEY`、`openai-compat` は `EVAL_API_KEY`（各非 Gemini プロバイダは `EVAL_API_KEY` でも代用可）
 
 標準エラー出力には次が出力されます（`--out` 省略時の標準出力はパック JSON のみ）。
 
-- シナリオ単位および全体の `usageMetadata` 集計（`promptTokenCount` / `cachedContentTokenCount`・キャッシュヒット率 / `candidatesTokenCount` / `thoughtsTokenCount` / `totalTokenCount`）と、モデル単価テーブル（Standard Paid Tier）から算出した概算コスト（USD）
+- シナリオ単位および全体のトークン集計（`promptTokenCount` / `cachedContentTokenCount`・キャッシュヒット率 / `candidatesTokenCount` / `thoughtsTokenCount` / `totalTokenCount`）と、モデル単価テーブル（Standard Paid Tier）から算出した概算コスト（USD）
 - `FAIL` または `MANUAL` となったシナリオの会話・ツール呼び出しトレース（シークレット・`Bearer` トークンはマスク済み。`--trace-all` 指定時は全実行シナリオを出力）
 - パック JSON の `summary` フィールドにも合計トークン数・概算コストの 1 行要約が入り、Release Check の「取り込んだ評価パック」欄に表示されます（毎回の実測スコアや金額はリポジトリへコミットしないでください）
 

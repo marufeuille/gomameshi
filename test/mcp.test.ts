@@ -533,6 +533,7 @@ describe("OAuth + MCP", () => {
             originalText: "わかめの味噌汁",
             rationale: "標準的な1杯",
             seasoningStatus: "included",
+            seasoningConfirmed: true,
             parts: [
               { partName: "白米（代用テスト）", foodId: rice.id, grams: 10, rationale: "テスト", status: "counted" },
               { partName: "だし", foodId: null, grams: 150, rationale: "計算外", status: "excluded" },
@@ -618,7 +619,7 @@ describe("OAuth + MCP", () => {
           dishName: "だし除外テスト汁",
           originalText: "だし除外テスト汁",
           rationale: "excluded/unmatched が集計に含まれないことを確認",
-          seasoningStatus: "included",
+          seasoningStatus: "none",
           parts: [
             { partName: "ご飯", foodId: RICE_ID, grams: 10, rationale: "計上", status: "counted" },
             { partName: "かつおだし", foodId: DASHI_ID, grams: 180, rationale: "だしは除外", status: "excluded" },
@@ -3266,9 +3267,269 @@ describe("pre-save seasoning confirmation and meal salt totals (GOMA-329)", () =
     expect(logMealTool).toBeDefined();
     expect(logMealTool!.description).toContain("すべて counted に含めた");
     expect(logMealTool!.description).toContain("'included' にせず 'unknown' にする");
+    expect(logMealTool!.description).toContain("ラベル確認待ち");
+    expect(logMealTool!.description).toContain("確定済みの残り品目だけ先に log_meal で記録");
     const schemaJson = JSON.stringify(logMealTool!.inputSchema);
     expect(schemaJson).toContain("すべて counted に含めた");
     expect(schemaJson).toContain('\\"included\\" にせず \\"unknown\\" にする');
+    expect(schemaJson).toContain("excluded");
+    expect(schemaJson).toContain("かつおだし");
+    expect(schemaJson).toContain("seasoningConfirmed");
+  });
+
+  it("blocks plain unsalted liquid broth in counted parts without saving or leaking names, and allows excluded or granulated dashi", async () => {
+    const user = "goma329-plain-broth-guard";
+    const TOFU_ID = 1_004_032; // 木綿豆腐
+    const WAKAME_ID = 1_009_040; // わかめ 乾燥わかめ 素干し
+    const MISO_ID = 1_017_045; // 米みそ 淡色辛みそ
+    const PLAIN_DASHI_ID = 1_017_019; // かつおだし 荒節
+    const GRANULATED_DASHI_ID = 1_017_028; // 顆粒和風だし
+
+    const blocked = await callScoped<ConfirmationRes>(user, ["write"], "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [
+        {
+          type: "dish",
+          dishName: "秘密の豆腐とわかめの味噌汁",
+          originalText: "味噌汁",
+          rationale: "テスト",
+          seasoningStatus: "included",
+          parts: [
+            { partName: "木綿豆腐", foodId: TOFU_ID, grams: 50, rationale: "具", status: "counted" },
+            { partName: "乾燥わかめ", foodId: WAKAME_ID, grams: 1, rationale: "具", status: "counted" },
+            { partName: "米みそ", foodId: MISO_ID, grams: 15, rationale: "調味料", status: "counted" },
+            { partName: "かつおだし", foodId: PLAIN_DASHI_ID, grams: 180, rationale: "誤ってcounted", status: "counted" },
+          ],
+        },
+      ],
+    });
+    expect(blocked.isError, blocked.text).toBe(false);
+    expect(blocked.data!.saved).toBe(false);
+    expect(blocked.data!.status).toBe("confirmation_required");
+    expect(blocked.data!.loggedCount).toBe(0);
+    expect(blocked.data!.reasons.map((r) => r.code)).toEqual(["counted_plain_broth"]);
+    expect(blocked.data!.reasons[0]!.itemIndices).toEqual([0]);
+    expect(blocked.text).not.toContain("秘密の豆腐とわかめの味噌汁");
+    expect(blocked.data!.howToResend.join(" ")).toContain('status: "excluded"');
+
+    const countBefore = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE deleted_at IS NULL",
+    );
+    expect(countBefore[0]!.n).toBe(0);
+
+    // Resending with plain dashi as excluded succeeds.
+    const fixed = await callScoped<{ entries: Array<{ id: number }> }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "dinner",
+        items: [
+          {
+            type: "dish",
+            dishName: "豆腐とわかめの味噌汁",
+            originalText: "味噌汁",
+            rationale: "修正後",
+            seasoningStatus: "included",
+            parts: [
+              { partName: "木綿豆腐", foodId: TOFU_ID, grams: 50, rationale: "具", status: "counted" },
+              { partName: "乾燥わかめ", foodId: WAKAME_ID, grams: 1, rationale: "具", status: "counted" },
+              { partName: "米みそ", foodId: MISO_ID, grams: 15, rationale: "調味料", status: "counted" },
+              { partName: "かつおだし", foodId: PLAIN_DASHI_ID, grams: 180, rationale: "除外", status: "excluded" },
+            ],
+          },
+        ],
+      },
+    );
+    expect(fixed.isError, fixed.text).toBe(false);
+    expect(fixed.data!.entries).toHaveLength(1);
+
+    // High-salt granulated dashi in counted is allowed.
+    const granulatedOk = await callScoped<{ entries: Array<{ id: number }> }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "lunch",
+        items: [
+          {
+            type: "dish",
+            dishName: "顆粒だしスープ",
+            originalText: "顆粒だしスープ",
+            rationale: "塩分のある顆粒だし",
+            seasoningStatus: "included",
+            parts: [
+              { partName: "木綿豆腐", foodId: TOFU_ID, grams: 50, rationale: "具", status: "counted" },
+              { partName: "顆粒和風だし", foodId: GRANULATED_DASHI_ID, grams: 2, rationale: "調味料", status: "counted" },
+            ],
+          },
+        ],
+      },
+    );
+    expect(granulatedOk.isError, granulatedOk.text).toBe(false);
+    expect(granulatedOk.data!.entries).toHaveLength(1);
+  });
+
+  it("blocks broth/noodle dish marked included without broth seasoning and allows unknown, mentsuyu, seasoningConfirmed, or non-soup dishes", async () => {
+    const user = "goma329-unconfirmed-broth-seasoning";
+    const MENTSUYU_ID = 1_017_029; // めんつゆ ストレート
+
+    const blocked = await callScoped<ConfirmationRes>(user, ["write"], "log_meal", {
+      date: today,
+      slot: "snack",
+      items: [
+        {
+          type: "dish",
+          dishName: "カレーそば",
+          originalText: "そば・豚もも・たまねぎ・カレールウ",
+          rationale: "ルウのみ",
+          seasoningStatus: "included",
+          parts: [
+            { partName: "そば（ゆで）", foodId: SOBA_ID, grams: 220, rationale: "麺", status: "counted" },
+            { partName: "豚もも", foodId: PORK_ID, grams: 80, rationale: "肉", status: "counted" },
+            { partName: "たまねぎ", foodId: ONION_ID, grams: 50, rationale: "野菜", status: "counted" },
+            { partName: "カレールウ", foodId: CURRY_ROUX_ID, grams: 15, rationale: "ルウ", status: "counted" },
+          ],
+        },
+      ],
+    });
+    expect(blocked.isError, blocked.text).toBe(false);
+    expect(blocked.data!.saved).toBe(false);
+    expect(blocked.data!.status).toBe("confirmation_required");
+    expect(blocked.data!.loggedCount).toBe(0);
+    expect(blocked.data!.reasons.map((r) => r.code)).toEqual(["unconfirmed_broth_seasoning"]);
+    expect(blocked.data!.reasons[0]!.itemIndices).toEqual([0]);
+    expect(blocked.text).not.toContain("カレーそば");
+
+    const countBefore = await sqlIn<{ n: number }>(
+      user,
+      "SELECT count(*) AS n FROM meal_logs WHERE deleted_at IS NULL",
+    );
+    expect(countBefore[0]!.n).toBe(0);
+
+    // Path 1: seasoningStatus: "unknown"
+    const asUnknown = await callScoped<{ entries: Array<{ id: number; basis: { seasoningStatus?: string } | null }> }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "snack",
+        items: [
+          {
+            type: "dish",
+            dishName: "カレーそば",
+            originalText: "つゆ不明",
+            rationale: "つゆ未申告",
+            seasoningStatus: "unknown",
+            parts: [
+              { partName: "そば（ゆで）", foodId: SOBA_ID, grams: 220, rationale: "麺", status: "counted" },
+              { partName: "豚もも", foodId: PORK_ID, grams: 80, rationale: "肉", status: "counted" },
+              { partName: "たまねぎ", foodId: ONION_ID, grams: 50, rationale: "野菜", status: "counted" },
+              { partName: "カレールウ", foodId: CURRY_ROUX_ID, grams: 15, rationale: "ルウ", status: "counted" },
+            ],
+          },
+        ],
+      },
+    );
+    expect(asUnknown.isError, asUnknown.text).toBe(false);
+    expect(asUnknown.data!.entries[0]!.basis?.seasoningStatus).toBe("unknown");
+
+    // Path 2: include mentsuyu in counted
+    const withMentsuyu = await callScoped<{ entries: Array<{ id: number }> }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "lunch",
+        items: [
+          {
+            type: "dish",
+            dishName: "カレーそば",
+            originalText: "めんつゆ込み",
+            rationale: "つゆあり",
+            seasoningStatus: "included",
+            parts: [
+              { partName: "そば（ゆで）", foodId: SOBA_ID, grams: 220, rationale: "麺", status: "counted" },
+              { partName: "カレールウ", foodId: CURRY_ROUX_ID, grams: 15, rationale: "ルウ", status: "counted" },
+              { partName: "めんつゆ", foodId: MENTSUYU_ID, grams: 30, rationale: "つゆ", status: "counted" },
+            ],
+          },
+        ],
+      },
+    );
+    expect(withMentsuyu.isError, withMentsuyu.text).toBe(false);
+    expect(withMentsuyu.data!.entries).toHaveLength(1);
+
+    // Path 3: seasoningConfirmed: true
+    const confirmed = await callScoped<{ entries: Array<{ id: number }> }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "dinner",
+        items: [
+          {
+            type: "dish",
+            dishName: "カレーそば",
+            originalText: "つゆ無し確認済み",
+            rationale: "確認済み",
+            seasoningStatus: "included",
+            seasoningConfirmed: true,
+            parts: [
+              { partName: "そば（ゆで）", foodId: SOBA_ID, grams: 220, rationale: "麺", status: "counted" },
+              { partName: "カレールウ", foodId: CURRY_ROUX_ID, grams: 15, rationale: "ルウ", status: "counted" },
+            ],
+          },
+        ],
+      },
+    );
+    expect(confirmed.isError, confirmed.text).toBe(false);
+    expect(confirmed.data!.entries).toHaveLength(1);
+
+    // Non-soup dishes (焼きそば, カレーライス) are not blocked.
+    const nonSoup = await callScoped<{ entries: Array<{ id: number }> }>(
+      user,
+      ["read", "write"],
+      "log_meal",
+      {
+        date: today,
+        slot: "breakfast",
+        items: [
+          {
+            type: "dish",
+            dishName: "焼きそば",
+            originalText: "焼きそば",
+            rationale: "汁無し麺",
+            seasoningStatus: "included",
+            parts: [
+              { partName: "そば（ゆで）", foodId: SOBA_ID, grams: 200, rationale: "麺", status: "counted" },
+              { partName: "豚もも", foodId: PORK_ID, grams: 60, rationale: "肉", status: "counted" },
+              { partName: "たまねぎ", foodId: ONION_ID, grams: 40, rationale: "野菜", status: "counted" },
+            ],
+          },
+          {
+            type: "dish",
+            dishName: "カレーライス",
+            originalText: "カレーライス",
+            rationale: "非麺類・非汁物",
+            seasoningStatus: "included",
+            parts: [
+              { partName: "ご飯", foodId: RICE_ID, grams: 200, rationale: "飯", status: "counted" },
+              { partName: "カレールウ", foodId: CURRY_ROUX_ID, grams: 30, rationale: "ルウ", status: "counted" },
+            ],
+          },
+        ],
+      },
+    );
+    expect(nonSoup.isError, nonSoup.text).toBe(false);
+    expect(nonSoup.data!.entries).toHaveLength(2);
   });
 });
 

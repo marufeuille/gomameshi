@@ -54,6 +54,59 @@ export function isCatalogIngredientFoodId(id: number): boolean {
   return (group >= 1 && group <= 14) || group === 17;
 }
 
+// MEXT 2023 unsalted liquid broths (0–0.5g salt/100g). Excludes granulated/solid
+// broths (17027/17092/17093/17028), だししょうゆ (17087), だし入りみそ (17120/17145),
+// めんつゆ (17029/17141/17030), なべつゆ (17140), and ramen soups (17142/17143).
+const PLAIN_BROTH_TABLE_NOS = new Set([
+  "17130", // あごだし
+  "17019", // かつおだし 荒節
+  "17131", // かつおだし 本枯れ節
+  "17020", // 昆布だし 水出し
+  "17132", // 昆布だし 煮出し
+  "17021", // かつお・昆布だし 荒節・昆布だし
+  "17148", // かつお・昆布だし 本枯れ節・昆布だし
+  "17022", // しいたけだし
+  "17023", // 煮干しだし
+  "17024", // 鶏がらだし
+  "17025", // 中華だし
+  "17026", // 洋風だし
+]);
+
+// MEXT 2023 soup/broth/base seasonings expected in noodle/soup dishes.
+// Deliberately excludes カレールウ (17051), ハヤシルウ (17052), plain broths,
+// vinegars, and spices so partial roux-only declarations still trigger review.
+const BROTH_SEASONING_TABLE_NOS = new Set([
+  // Soy sauces
+  "17007", "17086", "17008", "17139", "17009", "17010", "17011", "17087", "17088",
+  // Salts
+  "17012", "17013", "17146", "17147", "17014", "17089",
+  // Solid / granulated broths & bouillon
+  "17027", "17092", "17093", "17028",
+  // Tsuyu & ramen soup
+  "17140", "17029", "17141", "17030", "17142", "17143",
+  // Fish sauces / ponzu / savory soup sauces
+  "17031", "17133", "17134", "17135", "17107", "17098", "17108", "17110", "17137",
+  "17112", "17113", "17004", "17106",
+  // Misos
+  "17044", "17045", "17046", "17120", "17145", "17047", "17048", "17119", "17049", "17050",
+  // Instant soup / ochazuke / kimchi / tomato / white-sauce bases
+  "17125", "17136", "17126", "17034", "17035", "17036", "17037", "17109",
+]);
+
+/** Whether a food ID is a MEXT 2023 unsalted liquid broth (should be excluded in dishes). */
+export function isCatalogPlainBrothFoodId(id: number): boolean {
+  if (!isCatalogFoodId(id)) return false;
+  const food = FoodCatalog.getById(id);
+  return food?.dataset === "mext2023" && food.tableNo != null && PLAIN_BROTH_TABLE_NOS.has(food.tableNo);
+}
+
+/** Whether a food ID is a MEXT 2023 broth/soup/base seasoning. */
+export function isCatalogBrothSeasoningFoodId(id: number): boolean {
+  if (!isCatalogFoodId(id)) return false;
+  const food = FoodCatalog.getById(id);
+  return food?.dataset === "mext2023" && food.tableNo != null && BROTH_SEASONING_TABLE_NOS.has(food.tableNo);
+}
+
 export interface CatalogFood extends FoodRow {
   /** Dataset-qualified key, e.g. "mext2023:06153". */
   catalogKey: string;
