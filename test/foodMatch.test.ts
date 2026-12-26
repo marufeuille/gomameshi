@@ -10,6 +10,7 @@ import {
   foodCores,
   queryVariants,
   scoreFoodMatches,
+  stripPrepTokens,
   topFoodMatches,
   type MatchableFood,
 } from "../server/src/foodMatch";
@@ -59,9 +60,14 @@ describe("normalization", () => {
     expect(coreMatchKey("（魚介類） あさり 生")).toBe("あさり生");
   });
 
-  it("makes bracketed aliases findable", () => {
+  it("makes bracketed aliases findable and drops qualifier-only brackets", () => {
     expect(foodCores("鮭（しろざけ・生）")).toEqual(["鮭しろざけ生", "しろざけ生"]);
+    expect(foodCores("さば（まさば・生）")).toEqual(["さばまさば生", "まさば生"]);
     expect(foodCores("ねぎ（葉）")).toEqual(["ねぎ葉"]);
+    expect(foodCores("うどん（ゆで）")).toEqual(["うどんゆで"]);
+    expect(foodCores("りんご（皮つき）")).toEqual(["りんご皮つき"]);
+    expect(foodCores("鶏むね肉（皮なし）")).toEqual(["鶏むね肉皮なし"]);
+    expect(foodCores("（その他） 黒蜜")).toEqual(["その他黒蜜"]);
   });
 
   it("tries alias rewrites first and always keeps the raw form", () => {
@@ -212,5 +218,43 @@ describe("the shared composition table", () => {
     const toriOnly = scoredKaraage("とりから揚げ");
     expect(toriOnly.map((m) => m.food.tableNo)).toEqual(["18054"]);
     expect(toriOnly[0]?.strength).toBe("weak");
+  });
+
+  it("handles mid-string meat suffixes, multi-token queries, and missing prep words", () => {
+    expect(top("鶏むね肉（皮なし・焼き）")).toEqual({
+      name: "にわとり ［若どり・主品目］ むね 皮なし 焼き",
+      strength: "exact",
+    });
+    expect(top("鶏もも肉 皮つき 焼き")).toEqual({
+      name: "にわとり ［若どり・主品目］ もも 皮つき 焼き",
+      strength: "exact",
+    });
+    expect(scoreFoodMatches("鶏むね肉 ゆで", rows, cores)).toEqual([]);
+
+    const porkMomo = scoreFoodMatches("豚肉 もも", rows, cores)[0]?.food.name ?? "";
+    expect(porkMomo).toContain("ぶた");
+    expect(porkMomo).toContain("もも");
+
+    const porkMomoRaw = scoreFoodMatches("豚もも肉 生", rows, cores)[0]?.food.name ?? "";
+    expect(porkMomoRaw).toContain("ぶた");
+    expect(porkMomoRaw).toContain("もも");
+    expect(porkMomoRaw).toContain("生");
+
+    expect(scoreFoodMatches("たまねぎ 生", rows, cores)[0]?.food.name).toBe("たまねぎ りん茎 生");
+
+    const toriBoiled = scoreFoodMatches("鶏 ゆで", rows, cores);
+    expect(toriBoiled.some((m) => m.food.name.includes("にわとり") && m.food.name.includes("ゆで"))).toBe(true);
+    expect(toriBoiled.some((m) => m.food.name === "うどん（ゆで）")).toBe(false);
+
+    expect(stripPrepTokens("鶏むね肉 ゆで")).toEqual({
+      reducedQuery: "鶏むね肉",
+      droppedPrepTokens: ["ゆで"],
+    });
+    expect(stripPrepTokens("鶏むね肉（皮なし・ゆで）")).toEqual({
+      reducedQuery: "鶏むね肉 皮なし",
+      droppedPrepTokens: ["ゆで"],
+    });
+    expect(stripPrepTokens("鶏むね肉")).toBe(null);
+    expect(stripPrepTokens("ゆで")).toBe(null);
   });
 });

@@ -3553,6 +3553,8 @@ describe("pre-save seasoning confirmation and meal salt totals (GOMA-329)", () =
     expect(blocked.data!.loggedCount).toBe(0);
     expect(blocked.data!.reasons.map((r) => r.code)).toEqual(["unconfirmed_broth_seasoning"]);
     expect(blocked.data!.reasons[0]!.itemIndices).toEqual([0]);
+    expect(blocked.data!.howToResend[0]).toContain('seasoningStatus: "unknown"');
+    expect(blocked.data!.howToResend[0]).toContain("推測で調味料を追加せず");
     expect(blocked.text).not.toContain("カレーそば");
 
     const countBefore = await sqlIn<{ n: number }>(
@@ -3680,6 +3682,30 @@ describe("pre-save seasoning confirmation and meal salt totals (GOMA-329)", () =
     );
     expect(nonSoup.isError, nonSoup.text).toBe(false);
     expect(nonSoup.data!.entries).toHaveLength(2);
+  });
+
+  it("falls back to base ingredient in search_foods when prep is missing and handles pork thigh queries", async () => {
+    const user = "search-foods-prep-fallback";
+    const chickenRes = await callScoped<{ foods: Array<{ id: number; name: string }>; total: number }>(
+      user,
+      ["read"],
+      "search_foods",
+      { query: "鶏むね肉 ゆで" },
+    );
+    expect(chickenRes.isError, chickenRes.text).toBe(false);
+    const chickenNames = chickenRes.data!.foods.map((f) => f.name);
+    expect(chickenNames).toContain("鶏むね肉（皮なし）");
+    expect(chickenNames).toContain("にわとり ［若どり・主品目］ むね 皮なし 焼き");
+    expect(chickenNames).not.toContain("うどん（ゆで）");
+
+    const porkRes = await callScoped<{ foods: Array<{ id: number; name: string }>; total: number }>(
+      user,
+      ["read"],
+      "search_foods",
+      { query: "豚肉 もも" },
+    );
+    expect(porkRes.isError, porkRes.text).toBe(false);
+    expect(porkRes.data!.foods.some((f) => f.name.includes("ぶた") && f.name.includes("もも"))).toBe(true);
   });
 });
 

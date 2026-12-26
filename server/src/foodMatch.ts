@@ -363,10 +363,13 @@ export function queryVariants(
     ...rewritten.map((text) => ({ text, alias: true })),
     ...(base ? [{ text: base, alias: false }] : []),
   ];
-  // Recipe style "鶏もも肉" vs table style "にわとり もも": a trailing
-  // 肉 is packaging, not identity.
+  // Recipe style "鶏もも肉" / "鶏むね肉（皮なし・焼き）" / "豚肉 もも" vs
+  // table style "にわとり もも": packaging 肉 is not identity.
   for (const v of [...ordered]) {
-    if (v.text.length > 2 && v.text.endsWith("肉")) {
+    const stripped = v.text.replace(MEAT_PACKAGING_RE, "$1");
+    if (stripped !== v.text && stripped.length >= 2) {
+      ordered.push({ text: stripped, alias: v.alias });
+    } else if (v.text.length > 2 && v.text.endsWith("肉")) {
       ordered.push({ text: v.text.slice(0, -1), alias: v.alias });
     }
   }
@@ -382,6 +385,103 @@ export function queryVariants(
     .slice(0, MAX_QUERY_VARIANTS);
 }
 
+const MEAT_PACKAGING_RE =
+  /(にわとり|ぶた|うし|鶏|豚|牛|とり|もも|むね|胸|ばら|ろーす|ひれ|かた|ささみ)肉/g;
+
+/**
+ * Pure state, cooking, or shelf qualifiers that sometimes appear in
+ * brackets （うどん（ゆで）, 鶏むね肉（皮なし）, （その他）黒蜜).
+ * They must not become standalone match cores or queries like
+ * "鶏むね肉 ゆで" would hit うどん（ゆで）.
+ */
+const BRACKET_QUALIFIER_WORDS = [
+  "皮下脂肪なし",
+  "電子れんじ調理",
+  "油いため",
+  "水さらし",
+  "脂身つき",
+  "脂身なし",
+  "皮つき",
+  "皮なし",
+  "素揚げ",
+  "その他",
+  "ゆで",
+  "焼き",
+  "蒸し",
+  "揚げ",
+  "水煮",
+  "缶詰",
+  "塩蔵",
+  "干し",
+  "乾燥",
+  "冷凍",
+  "生",
+  "乾",
+];
+
+function isBracketQualifierOnly(alt: string): boolean {
+  let r = alt;
+  while (r.length > 0) {
+    const w = BRACKET_QUALIFIER_WORDS.find((s) => r.startsWith(s));
+    if (!w) return false;
+    r = r.slice(w.length);
+  }
+  return true;
+}
+
+const PREP_SEARCH_TOKENS = new Set([
+  "ゆで",
+  "焼き",
+  "蒸し",
+  "揚げ",
+  "油いため",
+  "素揚げ",
+  "水煮",
+  "缶詰",
+  "塩蔵",
+  "干し",
+  "乾燥",
+  "冷凍",
+  "電子れんじ調理",
+  "水さらし",
+  "生",
+  "乾",
+]);
+
+/** Split a free-text food query into non-empty tokens. */
+export function splitQueryTokens(rawQuery: string): string[] {
+  return rawQuery
+    .split(/[\s　・,、（）()]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+}
+
+/**
+ * Drop pure cooking/state tokens from a multi-token search query so callers
+ * like `search_foods` can fall back to the base ingredient when the asked-for
+ * preparation is absent from the catalog (e.g. "鶏むね肉 ゆで" -> "鶏むね肉").
+ */
+export function stripPrepTokens(
+  rawQuery: string,
+): { reducedQuery: string; droppedPrepTokens: string[] } | null {
+  const tokens = splitQueryTokens(rawQuery);
+  if (tokens.length < 2) return null;
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  for (const t of tokens) {
+    const key = coreMatchKey(t);
+    if (PREP_SEARCH_TOKENS.has(key)) {
+      dropped.push(key);
+    } else {
+      kept.push(t);
+    }
+  }
+  if (dropped.length === 0 || kept.length === 0) return null;
+  const reducedQuery = kept.join(" ");
+  if (coreMatchKey(reducedQuery).length < 2) return null;
+  return { reducedQuery, droppedPrepTokens: dropped };
+}
+
 /**
  * All match cores for a food name: the full core plus each bracketed
  * alias spelled out in the name — 鮭（しろざけ・生）must be findable as
@@ -391,7 +491,9 @@ export function foodCores(name: string): string[] {
   const cores = [coreMatchKey(name)];
   for (const m of name.matchAll(/[（(]([^）)]+)[）)]/g)) {
     const alt = coreMatchKey(m[1] ?? "");
-    if (alt.length >= 2 && !cores.includes(alt)) cores.push(alt);
+    if (alt.length >= 2 && !isBracketQualifierOnly(alt) && !cores.includes(alt)) {
+      cores.push(alt);
+    }
   }
   return cores;
 }
@@ -423,6 +525,7 @@ export interface MatchDetail {
  * per food and core (the results are the same). */
 interface PreparedQuery {
   variants: Array<{ text: string; alias: boolean }>;
+  tokenVariants: string[][];
   rawQuery: string;
   rawFolded: string;
   rawCore: string;
@@ -432,8 +535,20 @@ const PREP_MARKERS_FOLDED = PREP_MARKERS.map(foldKana);
 const PART_MARKERS_FOLDED = PART_MARKERS.map(foldKana);
 
 function prepareQuery(rawQuery: string): PreparedQuery {
+  const tokens = splitQueryTokens(rawQuery);
+  let tokenVariants: string[][] = [];
+  if (tokens.length >= 2 && tokens.length <= 6) {
+    const mapped = tokens.map((t) => queryVariants(t).map((v) => v.text));
+    if (
+      mapped.every((tvs) => tvs.length > 0) &&
+      mapped.some((tvs) => tvs.some((tv) => tv.length >= 2))
+    ) {
+      tokenVariants = mapped;
+    }
+  }
   return {
     variants: queryVariants(rawQuery),
+    tokenVariants,
     rawQuery,
     rawFolded: foldKana(rawQuery),
     rawCore: coreMatchKey(rawQuery),
@@ -527,6 +642,40 @@ function scoreForCore(
     if (best == null || score < best.score) {
       best = { score, tier, penalized: prepPenalty > 0 || sweetsPenalty > 0 };
     }
+  }
+  if (
+    best == null &&
+    isPrimaryCore &&
+    q.tokenVariants.length >= 2 &&
+    q.tokenVariants.every((tvs) => tvs.some((tv) => foodCore.includes(tv)))
+  ) {
+    const prepPenalty = PREP_MARKERS_FOLDED.some(
+      (fm) => foodCore.includes(fm) && !q.rawFolded.includes(fm),
+    )
+      ? 500
+      : 0;
+    const partPenalty = PART_MARKERS_FOLDED.some(
+      (fm) => foodCore.includes(fm) && !q.rawFolded.includes(fm),
+    )
+      ? 50
+      : 0;
+    const sweetsPenalty =
+      tableNo != null &&
+      tableNo.startsWith("15") &&
+      !/ケーキ|クッキー|チョコ|あめ|飴|菓子|せんべい|あられ|ビスケット|プリン|ゼリー|アイス/.test(
+        rawQuery,
+      )
+        ? 1500
+        : 0;
+    const specialtyPenalty = foodName.includes("［親") ? 50 : 0;
+    const score =
+      3 * 1000 +
+      prepPenalty +
+      partPenalty +
+      sweetsPenalty +
+      specialtyPenalty +
+      foodCore.length;
+    best = { score, tier: 3, penalized: prepPenalty > 0 || sweetsPenalty > 0 };
   }
   return best;
 }

@@ -43,6 +43,7 @@ import {
   coreMatchKey,
   foodCores,
   scoreFoodMatches,
+  stripPrepTokens,
   type MatchStrength,
 } from "./foodMatch";
 
@@ -2558,13 +2559,39 @@ export const Actions = {
       // folding katakana, dropping the table's shelf brackets and trying
       // aliases （玉ねぎ → たまねぎ). The plain substring of the old search
       // is kept as a fallback, so the change can only add hits.
-      const ranked = scoreFoodMatches(q, rows, coresOf(rows)).map((m) => m.food);
+      const cores = coresOf(rows);
+      const ranked = scoreFoodMatches(q, rows, cores).map((m) => m.food);
       const seen = new Set(ranked.map((r) => r.id));
       const nq = normName(q);
       const substring = rows.filter(
         (r) => !seen.has(r.id) && normName(r.name).includes(nq),
       );
+      for (const r of substring) seen.add(r.id);
       const ordered = [...ranked, ...substring];
+      // When a multi-token search includes a cooking/state word that is
+      // absent from every hit (e.g. "鶏むね肉 ゆで"), append matches for
+      // the base ingredient so callers can see existing preparations.
+      const prepStripped = stripPrepTokens(q);
+      if (prepStripped) {
+        const hasMatchingPrep = ordered.some((r) => {
+          const primaryCore = coreMatchKey(r.name);
+          return prepStripped.droppedPrepTokens.every((p) =>
+            primaryCore.includes(p),
+          );
+        });
+        if (!hasMatchingPrep) {
+          for (const m of scoreFoodMatches(
+            prepStripped.reducedQuery,
+            rows,
+            cores,
+          )) {
+            if (!seen.has(m.food.id)) {
+              seen.add(m.food.id);
+              ordered.push(m.food);
+            }
+          }
+        }
+      }
       return {
         foods: ordered.slice(offset, offset + limit).map(toFoodOut),
         total: ordered.length,
