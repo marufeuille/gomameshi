@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26-3",
+    title: "食品の表記ゆれと途中の状態語を挟む食品名の照合を改善しました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "「鶏から揚げ」「鶏もも唐揚げ」「鶏ももから揚げ」など、料理名・食材名の表記ゆれや成分表の名前の途中にある状態語（皮つき等）を挟む場合でも、成分表のから揚げ等の食品が候補に表示されるよう resolve_foods の照合を改善しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-26-2",
     title: "MCP の共通ルールに画像生成代用の禁止と根拠回答順を追加しました",
     scope: "all",
