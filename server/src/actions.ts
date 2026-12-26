@@ -17,7 +17,9 @@ import {
   FoodCatalog,
   catalogFoodDataBasis,
   catalogFoodGroup,
+  hasMixedIngredientAndDistributionCandidates,
   isCatalogFoodId,
+  RESOLVE_FOODS_AMBIGUITY_MESSAGE,
   type CatalogFood,
   type FoodRow,
 } from "./catalog";
@@ -2583,6 +2585,7 @@ export const Actions = {
           name: z.string(),
           match: z.enum(["exact", "close", "weak", "none"]),
           candidates: z.array(resolvedFoodOut),
+          ambiguity: z.string().optional(),
         }),
       ),
     }),
@@ -2601,7 +2604,13 @@ export const Actions = {
             match: m.strength,
           }));
           const match: MatchStrength | "none" = candidates[0]?.match ?? "none";
-          return { name, match, candidates };
+          const hasAmbiguity = hasMixedIngredientAndDistributionCandidates(candidates);
+          return {
+            name,
+            match,
+            candidates,
+            ...(hasAmbiguity ? { ambiguity: RESOLVE_FOODS_AMBIGUITY_MESSAGE } : {}),
+          };
         }),
       };
     },

@@ -101,6 +101,47 @@ export function catalogFoodDataBasis(
   return group?.code === "18" ? CATALOG_DISTRIBUTION_DATA_BASIS : null;
 }
 
+export const RESOLVE_FOODS_AMBIGUITY_MESSAGE =
+  "同じ料理名で食品群の違う候補があります。手作りか惣菜・外食か（揚げ物なら皮の有無も）を本人に確かめてから選ぶ。手作りなら成分表の調理済み食材か dish 分解、惣菜・外食なら 18 群か create_food。";
+
+/**
+ * Returns whether a food group belongs to composition-table ingredient groups
+ * (01–14 and 17). Excludes confectionery (15), beverages (16), prepared distribution
+ * foods (18), and non-catalog foods.
+ */
+export function isCatalogIngredientGroup(
+  group: CatalogFoodGroup | null | undefined,
+): boolean {
+  if (!group) return false;
+  const num = Number.parseInt(group.code, 10);
+  return (num >= 1 && num <= 14) || group.code === "17";
+}
+
+/**
+ * Checks whether candidate foods contain both composition-table ingredient groups
+ * (01–14, 17) and prepared distribution foods (group 18).
+ */
+export function hasMixedIngredientAndDistributionCandidates(
+  candidates: readonly ({ id?: number | null; tableNo?: string | null } | null | undefined)[],
+): boolean {
+  let hasIngredient = false;
+  let hasDistribution = false;
+  for (const c of candidates) {
+    const group = catalogFoodGroup(c);
+    if (!group) continue;
+    if (group.code === "18") {
+      hasDistribution = true;
+    } else if (isCatalogIngredientGroup(group)) {
+      hasIngredient = true;
+    }
+    if (hasIngredient && hasDistribution) {
+      return true;
+    }
+  }
+  return false;
+}
+
+
 /**
  * Whether a food ID belongs to a composition-table ingredient group
  * (MEXT 2023 groups 01xxx–14xxx and 17xxx; excludes 15xxx 菓子類,

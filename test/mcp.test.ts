@@ -24,6 +24,7 @@ import {
   type ReleaseNote,
 } from "../server/src/releaseNotes";
 import * as schema from "../server/src/schema";
+import { RESOLVE_FOODS_AMBIGUITY_MESSAGE } from "../server/src/catalog";
 import { mcpAuthInfo } from "../server/src/worker";
 
 const ORIGIN = new URL(env.MCP_RESOURCE_URL).origin;
@@ -953,6 +954,83 @@ describe("OAuth + MCP", () => {
     expect(getUserFood).toBeDefined();
     expect("foodGroup" in getUserFood!).toBe(false);
     expect("dataBasis" in getUserFood!).toBe(false);
+  });
+
+  it("attaches ambiguity when both ingredient (01-14, 17) and distribution (18) groups are present in resolve_foods candidates", async () => {
+    type Candidate = {
+      id: number;
+      name: string;
+      tableNo?: string;
+      foodGroup?: { code: string; name: string };
+      dataBasis?: string;
+    };
+    type ResolveItem = {
+      name: string;
+      match: string;
+      candidates: Candidate[];
+      ambiguity?: string;
+    };
+
+    // 1. resolve_foods for から揚げ contains both ingredient group (11 肉類 etc) and group 18 (調理済み流通食品類)
+    const karaageRes = await tool<{ results: ResolveItem[] }>(token, "resolve_foods", {
+      names: ["から揚げ"],
+      limit: 10,
+    });
+    expect(karaageRes.isError).toBe(false);
+    const karaage = karaageRes.data.results[0]!;
+    expect(karaage.name).toBe("から揚げ");
+    expect(karaage.ambiguity).toBe(RESOLVE_FOODS_AMBIGUITY_MESSAGE);
+
+    // 2. Candidates with only ingredient foods (e.g. 豆腐 -> groups 04, 12, no group 18) do not have ambiguity
+    const tofuRes = await tool<{ results: ResolveItem[] }>(token, "resolve_foods", {
+      names: ["豆腐"],
+      limit: 5,
+    });
+    expect(tofuRes.isError).toBe(false);
+    const tofu = tofuRes.data.results[0]!;
+    expect(tofu.candidates.length).toBeGreaterThan(0);
+    for (const c of tofu.candidates) {
+      if (c.foodGroup) {
+        expect(c.foodGroup.code).not.toBe("18");
+      }
+    }
+    expect(tofu.ambiguity).toBeUndefined();
+    expect("ambiguity" in tofu).toBe(false);
+
+    // 3. Candidates with only group 18 foods (e.g. 青菜の白和え -> group 18 only) do not have ambiguity
+    const aemonoRes = await tool<{ results: ResolveItem[] }>(token, "resolve_foods", {
+      names: ["青菜の白和え"],
+      limit: 5,
+    });
+    expect(aemonoRes.isError).toBe(false);
+    const aemono = aemonoRes.data.results[0]!;
+    expect(aemono.candidates.length).toBeGreaterThan(0);
+    for (const c of aemono.candidates) {
+      if (c.foodGroup) {
+        expect(c.foodGroup.code).toBe("18");
+      }
+    }
+    expect(aemono.ambiguity).toBeUndefined();
+    expect("ambiguity" in aemono).toBe(false);
+
+    // 4. User-registered food only (いつものプロテイン) does not have ambiguity
+    const userRes = await tool<{ results: ResolveItem[] }>(token, "resolve_foods", {
+      names: ["いつものプロテイン"],
+      limit: 1,
+    });
+    expect(userRes.isError).toBe(false);
+    const userFood = userRes.data.results[0]!;
+    expect(userFood.ambiguity).toBeUndefined();
+    expect("ambiguity" in userFood).toBe(false);
+
+    // 5. Descriptions check: resolve_foods mentions ambiguity, log_meal mentions create_recipe
+    const { json } = await rpc(token, "tools/list");
+    const tools = json.result.tools as Array<{ name: string; description: string }>;
+    const resolveFoodsTool = tools.find((t) => t.name === "resolve_foods");
+    expect(resolveFoodsTool?.description).toContain("ambiguity");
+
+    const logMealTool = tools.find((t) => t.name === "log_meal");
+    expect(logMealTool?.description).toContain("create_recipe");
   });
 
   it("search_foods folds kana and ranks the closest name first", async () => {

@@ -51,6 +51,18 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26-5",
+    title: "食品候補に手作りと流通品が並んだ場合の確認誘導を追加しました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "improved",
+        text: "resolve_foods で手作り（成分表食材）と流通品（18群）の両方が候補に並んだ品目に確認を促す案内（ambiguity）を付与し、log_meal に手作り料理のレシピ化案内を追加しました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-26-4",
     title: "食品の候補に八訂食品群と流通品の前提タグを追加しました",
     scope: "all",
