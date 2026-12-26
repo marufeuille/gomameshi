@@ -1340,9 +1340,11 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "書き込みの履歴",
       description:
-        "MCP からの書き込み（どのクライアントが、どのツールで、何を渡し、どうなったか）を新しい順に返す（直近90日分を保持）。since（YYYY-MM-DD、JST）以降に絞れる。limit は既定50・最大200。",
+        "MCP からの書き込み（どのクライアントが、どのツールで、何を渡し、どうなったか）を新しい順に返す（直近90日分を保持）。since（YYYY-MM-DD、JST）以降や targetType・targetId で対象を絞れる。limit は既定50・最大200。",
       inputSchema: z.object({
         since: dateStr.optional(),
+        targetType: z.string().optional(),
+        targetId: z.number().int().positive().optional(),
         limit: z.number().int().positive().max(200).optional(),
       }),
       annotations: readOnly,
@@ -1352,10 +1354,20 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
         const sinceMs = args.since
           ? Date.parse(`${args.since}T00:00:00+09:00`)
           : null;
+        const conds = [];
+        if (sinceMs != null) {
+          conds.push(gte(schema.auditLogs.at, new Date(sinceMs)));
+        }
+        if (args.targetType != null) {
+          conds.push(eq(schema.auditLogs.targetType, args.targetType));
+        }
+        if (args.targetId != null) {
+          conds.push(eq(schema.auditLogs.targetId, args.targetId));
+        }
         const rows = await db
           .select()
           .from(schema.auditLogs)
-          .where(sinceMs != null ? gte(schema.auditLogs.at, new Date(sinceMs)) : undefined)
+          .where(conds.length > 0 ? and(...conds) : undefined)
           .orderBy(desc(schema.auditLogs.id))
           .limit(args.limit ?? 50);
         return {
@@ -1700,7 +1712,7 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食事記録を修正",
       description:
-        "記録1件の日付・食事枠・量・外食フラグ・分解を直す。食品そのものの変更や food ↔ dish の切替はできないため、delete_meal_log ＋ log_meal で差し替える。量を変えると、その記録の栄養値（と分解の量）を新旧の量の比で計算し直す（記録したときの基準を保つ）。decomposition を渡すと、食品の記録の分解を置き換え、食品に無い値を埋め直す（量は直したあとの食べた量に対して書く。直した分解は、次に同じ食品を記録するときに引き継がれる）。修正前も修正後も6日前〜今日の記録だけ。結果の meal・day をそのまま使って報告する。",
+        "記録1件の日付・食事枠・量・外食フラグ・分解を直す。食品そのものの変更や food ↔ dish の切替はできないため、delete_meal_log ＋ log_meal で差し替える。量を変えると、その記録の栄養値（と分解の量）を新旧の量の比で計算し直す（記録したときの基準を保つ）。decomposition を渡すと、食品の記録の分解を置き換え、食品に無い値を埋め直す（量は直したあとの食べた量に対して書く。直した分解は、次に同じ食品を記録するときに引き継がれる）。修正前も修正後も6日前〜今日の記録だけ。量や枠を直すときは reason に直した理由を短く書く。病名・健診や検査の結果・医師などの指導は書かない。結果の meal・day をそのまま使って報告する。",
       inputSchema: Actions.updateMealLog.request,
       annotations: changing,
     },
@@ -1737,12 +1749,13 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
     {
       title: "食事記録を削除",
       description:
-        "記録1件を論理削除する（6日前〜今日の記録だけ）。合計からは除かれる。結果の meal・day をそのまま使って報告する。",
-      inputSchema: z.object({ id: z.number().int().positive() }),
+        "記録1件を論理削除する（6日前〜今日の記録だけ）。合計からは除かれる。取り消すときは reason に理由を短く書ける。病名・健診や検査の結果・医師などの指導は書かない。結果の meal・day をそのまま使って報告する。",
+      inputSchema: Actions.deleteMealLog.request,
       annotations: changing,
     },
-    (args) =>
-      write("delete_meal_log", args, "meal_log", async () => {
+    (raw) => {
+      const args = sanitize(raw) as typeof raw;
+      return write("delete_meal_log", args, "meal_log", async () => {
         const row = await loadLiveLog(args.id);
         assertRecentDate(row.date);
         await call("deleteMealLog", args);
@@ -1753,7 +1766,8 @@ export function buildServer(grant: Grant, db: UserDatabase, opts?: McpServerOpti
           result: { ok: true, deleted: row, ...extra },
           targetId: args.id,
         };
-      }),
+      });
+    },
   );
 
   const foodFields = Actions.upsertFood.request.omit({ id: true });
