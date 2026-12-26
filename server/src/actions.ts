@@ -3402,7 +3402,10 @@ export const Actions = {
 
   deleteMealLog: defineAction({
     description: "Deletes one meal log entry, undoing that record.",
-    request: z.object({ id: z.number().int().positive() }),
+    request: z.object({
+      id: z.number().int().positive(),
+      reason: z.string().max(200).optional(),
+    }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -3429,6 +3432,7 @@ export const Actions = {
       quantity: z.number().positive().max(100000).optional(),
       eatingOut: z.boolean().optional(),
       decomposition: decompositionIn.optional(),
+      reason: z.string().max(200).optional(),
     }),
     response: z.object({ entry: logOut, before: logOut }),
     async handler(ctx, args) {

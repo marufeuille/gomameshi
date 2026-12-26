@@ -51,6 +51,22 @@ export const RELEASE_SCOPE_LABELS: Record<ReleaseScope, string> = {
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    id: "2026-12-26-8",
+    title: "食事記録の修正・削除に理由を残せるようにし、監査ログの対象絞り込みを追加しました",
+    scope: "all",
+    announce: false,
+    items: [
+      {
+        kind: "added",
+        text: "update_meal_log および delete_meal_log の入力に任意の reason（修正・削除理由、200字以内）を追加し、監査ログに残せるようにしました。病名や健診結果・医師の指導内容は書き込めません。",
+      },
+      {
+        kind: "improved",
+        text: "list_audit_logs に targetType と targetId による絞り込みパラメータを追加し、特定の食事記録などの変更履歴を新しい順に取得できるようにしました。",
+      },
+    ],
+  },
+  {
     id: "2026-12-26-7",
     title: "食事記録の修正・削除結果に食事の合計と1日の累計・残りを追加しました",
     scope: "all",

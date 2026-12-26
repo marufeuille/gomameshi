@@ -4433,3 +4433,181 @@ describe("update_meal_log and delete_meal_log meal and day reports (GOMA-338)", 
   });
 });
 
+describe("update_meal_log / delete_meal_log correction reason and list_audit_logs filter (GOMA-339)", () => {
+  async function callTool<T = Record<string, unknown>>(
+    userName: string,
+    name: string,
+    args: unknown,
+    scopes: string[] = ["read", "write"],
+  ): Promise<{ isError: boolean; text: string; data: T | null }> {
+    const stub = env.USER_DB.get(env.USER_DB.idFromName(userName));
+    return runInDurableObject(stub, async (_instance, state) => {
+      const db = drizzle(state.storage, { schema });
+      const handler = createUserMcpHandler(db);
+      const authInfo = mcpAuthInfo(
+        {
+          token: "tok",
+          clientId: "goma339-test",
+          audience: "https://test.example/mcp",
+          scope: scopes,
+        },
+        { userId: userName },
+      );
+      const res = await handler.fetch(
+        new Request("https://test.example/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        { authInfo },
+      );
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      const json = res.headers.get("content-type")?.includes("text/event-stream")
+        ? body
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => JSON.parse(l.slice(5)) as Record<string, unknown>)
+            .find((m) => "result" in m || "error" in m)
+        : (JSON.parse(body) as Record<string, unknown>);
+      const r = json as {
+        result?: { content: Array<{ text: string }>; isError?: boolean };
+        error?: { message: string };
+      };
+      if (r.error) {
+        return { isError: true, text: r.error.message, data: null };
+      }
+      const text = r.result!.content[0]!.text;
+      return {
+        isError: r.result!.isError === true,
+        text,
+        data: (r.result!.isError ? null : JSON.parse(text)) as T | null,
+      };
+    });
+  }
+
+  interface AuditEntry {
+    id: number;
+    at: string;
+    clientId: string;
+    tool: string;
+    targetType: string | null;
+    targetId: number | null;
+    ok: boolean;
+    input: Record<string, unknown>;
+    result: unknown;
+  }
+
+  it("records reason in audit logs for update_meal_log and delete_meal_log, sanitizes control chars", async () => {
+    const user = `goma339-reason-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    const logged1 = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 200, unit: "g" }],
+    });
+    const logId1 = logged1.data!.entries[0]!.id;
+
+    const logged2 = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "dinner",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 150, unit: "g" }],
+    });
+    const logId2 = logged2.data!.entries[0]!.id;
+
+    const updateRes = await callTool(user, "update_meal_log", {
+      id: logId1,
+      quantity: 140,
+      reason: "本人の申告で\u0007 140g に訂正",
+    });
+    expect(updateRes.isError, updateRes.text).toBe(false);
+
+    const updateRes2 = await callTool(user, "update_meal_log", {
+      id: logId1,
+      quantity: 100,
+      reason: "残した分を反映",
+    });
+    expect(updateRes2.isError, updateRes2.text).toBe(false);
+
+    const updateRes3 = await callTool(user, "update_meal_log", {
+      id: logId2,
+      quantity: 120,
+    });
+    expect(updateRes3.isError, updateRes3.text).toBe(false);
+
+    const deleteRes = await callTool(user, "delete_meal_log", {
+      id: logId2,
+      reason: "誤って二重登録したため削除",
+    });
+    expect(deleteRes.isError, deleteRes.text).toBe(false);
+
+    const filterLog1 = await callTool<{ logs: AuditEntry[] }>(user, "list_audit_logs", {
+      targetType: "meal_log",
+      targetId: logId1,
+    });
+    expect(filterLog1.isError).toBe(false);
+    expect(filterLog1.data!.logs.length).toBe(2);
+    expect(filterLog1.data!.logs[0]!.tool).toBe("update_meal_log");
+    expect(filterLog1.data!.logs[0]!.input.reason).toBe("残した分を反映");
+    expect(filterLog1.data!.logs[1]!.tool).toBe("update_meal_log");
+    expect(filterLog1.data!.logs[1]!.input.reason).toBe("本人の申告で 140g に訂正");
+
+    const filterLog2 = await callTool<{ logs: AuditEntry[] }>(user, "list_audit_logs", {
+      targetType: "meal_log",
+      targetId: logId2,
+    });
+    expect(filterLog2.isError).toBe(false);
+    expect(filterLog2.data!.logs.length).toBe(2);
+    expect(filterLog2.data!.logs[0]!.tool).toBe("delete_meal_log");
+    expect(filterLog2.data!.logs[0]!.input.reason).toBe("誤って二重登録したため削除");
+    expect(filterLog2.data!.logs[1]!.tool).toBe("update_meal_log");
+    expect(filterLog2.data!.logs[1]!.input.reason).toBeUndefined();
+
+    const filterSince = await callTool<{ logs: AuditEntry[] }>(user, "list_audit_logs", {
+      targetType: "meal_log",
+      targetId: logId1,
+      since: today,
+      limit: 1,
+    });
+    expect(filterSince.isError).toBe(false);
+    expect(filterSince.data!.logs.length).toBe(1);
+    expect(filterSince.data!.logs[0]!.input.reason).toBe("残した分を反映");
+  });
+
+  it("rejects reason longer than 200 characters", async () => {
+    const user = `goma339-toolong-${crypto.randomUUID()}`;
+    const today = todayJst();
+
+    const logged = await callTool<{ entries: Array<{ id: number }> }>(user, "log_meal", {
+      date: today,
+      slot: "lunch",
+      items: [{ type: "food", foodId: RICE_ID, quantity: 100, unit: "g" }],
+    });
+    const logId = logged.data!.entries[0]!.id;
+
+    const longReason = "あ".repeat(201);
+    const updateRes = await callTool(user, "update_meal_log", {
+      id: logId,
+      quantity: 120,
+      reason: longReason,
+    });
+    expect(updateRes.isError).toBe(true);
+
+    const deleteRes = await callTool(user, "delete_meal_log", {
+      id: logId,
+      reason: longReason,
+    });
+    expect(deleteRes.isError).toBe(true);
+  });
+});
+
